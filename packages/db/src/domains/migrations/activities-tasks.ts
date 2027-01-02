@@ -3,6 +3,7 @@ import type {
   MigrationV2Source,
   ParsedIncumbentActivity,
 } from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import { resolvePeopleByEmailIdentitiesTx } from '../../suppressions.js';
 import {
   pushJobItem,
@@ -16,7 +17,7 @@ import {
   upsertSourceIdentitiesTx,
   type SourceIdentityEntry,
 } from './source-identities.js';
-import type { MigrationJobItemRecordInput, MigrationTxContext } from './types.js';
+import type { MigrationDedupeStrategy, MigrationJobItemRecordInput, MigrationTxContext } from './types.js';
 
 export interface ResolvedAssociationTarget {
   objectSlug: 'deal' | 'person' | 'company';
@@ -34,20 +35,50 @@ export interface ResolvedActivityTargetItem {
 
 export interface TaskDispositionDecision {
   item: ResolvedActivityTargetItem;
-  action: 'create' | 'skip';
-  reasonCode: 'duplicate_in_batch' | 'duplicate_existing_task' | null;
+  action: 'create' | 'skip' | 'fail';
+  reasonCode: 'duplicate_in_batch' | 'duplicate_existing_task' | 'dedupe_conflict' | null;
   errorMessage: string | null;
   existingRecordId: string | null;
   existingUpdatedAt: string | null;
+  matchReason: 'external_id' | 'fallback_signature' | 'new_record';
+  matchKey: string | null;
 }
 
 export interface ActivityDispositionDecision {
   item: ResolvedActivityTargetItem;
-  action: 'create' | 'skip';
-  reasonCode: 'duplicate_in_batch' | 'duplicate_existing_activity' | null;
+  action: 'create' | 'skip' | 'fail';
+  reasonCode: 'duplicate_in_batch' | 'duplicate_existing_activity' | 'dedupe_conflict' | null;
   errorMessage: string | null;
   existingRecordId: string | null;
   existingUpdatedAt: string | null;
+  matchReason: 'external_id' | 'fallback_signature' | 'new_record';
+  matchKey: string | null;
+}
+
+/**
+ * Deterministic fallback signature for unkeyed historical activities lacking an authoritative
+ * external source record ID:
+ *   normalized (source, entity_type, target_object_slug, target_record_id, kind,
+ *               occurred_at_iso, normalized_summary, sha256(normalized_body_text))
+ * Re-importing identical unkeyed calls/emails/meetings/notes produces 0 duplicates in BOTH Plan and Commit.
+ */
+export function buildUnkeyedActivityFallbackSignature(input: {
+  source: string;
+  entityType?: 'activity';
+  objectSlug: string;
+  targetKey: string;
+  kind: string;
+  occurredAt: string | null;
+  summary: string;
+  bodyText: string | null;
+}): string {
+  const srcKey = input.source.trim().toLowerCase();
+  const entityKey = input.entityType ?? 'activity';
+  const occKey = input.occurredAt ? new Date(input.occurredAt).toISOString() : '';
+  const summaryKey = input.summary.trim().toLowerCase();
+  const bodyNorm = (input.bodyText ?? '').replace(/\r\n/g, '\n').trim();
+  const bodyHash = sha256Hex(bodyNorm);
+  return `${srcKey}::${entityKey}::${input.objectSlug}::${input.targetKey}::${input.kind}::occ=${occKey}::summary=${summaryKey}::body=${bodyHash}`;
 }
 
 /**
@@ -83,19 +114,31 @@ export function buildUnkeyedTaskFallbackSignature(input: {
  *   `seenFallbackTaskSigs`. Re-importing the exact same CSV produces 0 duplicates.
  * - Keyed activities: matched by existing `crm_activities (source_vendor, source_external_id)`
  *   / `crm_migration_source_identities` + evolving in-batch `seenActivitySourceIds`.
+ * - Unkeyed activities: matched by deterministic fallback signature
+ *   `(source, 'activity', objectSlug, targetKey, kind, occurred_at_iso, summary, sha256(body_text))`
+ *   across BOTH within-batch AND existing DB rows.
+ * - Existing DB duplicates obey `dedupeStrategy` (`'skip' | 'update' | 'fail'`) consistently.
  */
 export function computeActivityAndTaskDispositions(input: {
+  source?: string;
+  dedupeStrategy?: MigrationDedupeStrategy;
   resolvedActivities: readonly ResolvedActivityTargetItem[];
   resolvedTasks: readonly ResolvedActivityTargetItem[];
   existingActivitiesByExtId: ReadonlyMap<string, { id: string; updatedAt: string | null }>;
+  existingActivitiesByFallbackSig?: ReadonlyMap<string, { id: string; updatedAt: string | null }>;
   existingTasksByExtId: ReadonlyMap<string, { id: string; updatedAt: string | null }>;
   existingTasksByFallbackSig: ReadonlyMap<string, { id: string; updatedAt: string | null }>;
 }): {
   activityDecisions: ActivityDispositionDecision[];
   taskDecisions: TaskDispositionDecision[];
 } {
+  const source = (input.source ?? 'generic').trim().toLowerCase();
+  const dedupeStrategy: MigrationDedupeStrategy = input.dedupeStrategy ?? 'update';
+  const existingActivitiesByFallbackSig = input.existingActivitiesByFallbackSig ?? new Map();
+
   const activityDecisions: ActivityDispositionDecision[] = [];
   const seenActivitySourceIds = new Set<string>();
+  const seenInBatchFallbackActivitySigs = new Set<string>();
 
   for (const item of input.resolvedActivities) {
     const ext = item.activity.source_external_id?.trim() || null;
@@ -108,23 +151,105 @@ export function computeActivityAndTaskDispositions(input: {
           errorMessage: `Duplicate activity external ID "${ext}" within batch`,
           existingRecordId: null,
           existingUpdatedAt: null,
+          matchReason: 'external_id',
+          matchKey: `external_id:${ext}`,
         });
         continue;
       }
       seenActivitySourceIds.add(ext);
       const existing = input.existingActivitiesByExtId.get(ext);
       if (existing) {
+        if (dedupeStrategy === 'fail') {
+          activityDecisions.push({
+            item,
+            action: 'fail',
+            reasonCode: 'dedupe_conflict',
+            errorMessage: `Duplicate activity external ID "${ext}" matched existing activity ${existing.id} under dedupe_strategy=fail`,
+            existingRecordId: existing.id,
+            existingUpdatedAt: existing.updatedAt,
+            matchReason: 'external_id',
+            matchKey: `external_id:${ext}`,
+          });
+        } else {
+          activityDecisions.push({
+            item,
+            action: 'skip',
+            reasonCode: 'duplicate_existing_activity',
+            errorMessage: `Activity external ID "${ext}" already exists`,
+            existingRecordId: existing.id,
+            existingUpdatedAt: existing.updatedAt,
+            matchReason: 'external_id',
+            matchKey: `external_id:${ext}`,
+          });
+        }
+        continue;
+      }
+      activityDecisions.push({
+        item,
+        action: 'create',
+        reasonCode: null,
+        errorMessage: null,
+        existingRecordId: null,
+        existingUpdatedAt: null,
+        matchReason: 'new_record',
+        matchKey: null,
+      });
+      continue;
+    }
+
+    const sig = buildUnkeyedActivityFallbackSignature({
+      source,
+      entityType: 'activity',
+      objectSlug: item.objectSlug,
+      targetKey: item.targetKey,
+      kind: item.activity.kind,
+      occurredAt: item.activity.occurred_at,
+      summary: item.activity.summary,
+      bodyText: item.activity.body_text,
+    });
+    if (seenInBatchFallbackActivitySigs.has(sig)) {
+      activityDecisions.push({
+        item,
+        action: 'skip',
+        reasonCode: 'duplicate_in_batch',
+        errorMessage: `Duplicate unkeyed ${item.activity.kind} "${item.activity.summary.slice(0, 120)}" within batch`,
+        existingRecordId: null,
+        existingUpdatedAt: null,
+        matchReason: 'fallback_signature',
+        matchKey: 'fallback_signature',
+      });
+      continue;
+    }
+    seenInBatchFallbackActivitySigs.add(sig);
+
+    const existing = existingActivitiesByFallbackSig.get(sig);
+    if (existing) {
+      if (dedupeStrategy === 'fail') {
+        activityDecisions.push({
+          item,
+          action: 'fail',
+          reasonCode: 'dedupe_conflict',
+          errorMessage: `Duplicate unkeyed ${item.activity.kind} "${item.activity.summary.slice(0, 120)}" matched existing activity ${existing.id} under dedupe_strategy=fail`,
+          existingRecordId: existing.id,
+          existingUpdatedAt: existing.updatedAt,
+          matchReason: 'fallback_signature',
+          matchKey: 'fallback_signature',
+        });
+      } else {
         activityDecisions.push({
           item,
           action: 'skip',
           reasonCode: 'duplicate_existing_activity',
-          errorMessage: `Activity external ID "${ext}" already exists`,
+          errorMessage: `Unkeyed ${item.activity.kind} "${item.activity.summary.slice(0, 120)}" already exists on target record`,
           existingRecordId: existing.id,
           existingUpdatedAt: existing.updatedAt,
+          matchReason: 'fallback_signature',
+          matchKey: 'fallback_signature',
         });
-        continue;
       }
+      continue;
     }
+
     activityDecisions.push({
       item,
       action: 'create',
@@ -132,12 +257,14 @@ export function computeActivityAndTaskDispositions(input: {
       errorMessage: null,
       existingRecordId: null,
       existingUpdatedAt: null,
+      matchReason: 'new_record',
+      matchKey: null,
     });
   }
 
   const taskDecisions: TaskDispositionDecision[] = [];
   const seenTaskSourceIds = new Set<string>();
-  const seenFallbackTaskSigs = new Set<string>(input.existingTasksByFallbackSig.keys());
+  const seenInBatchFallbackTaskSigs = new Set<string>();
 
   for (const item of input.resolvedTasks) {
     const ext = item.activity.source_external_id?.trim() || null;
@@ -150,20 +277,37 @@ export function computeActivityAndTaskDispositions(input: {
           errorMessage: `Duplicate task external ID "${ext}" within batch`,
           existingRecordId: null,
           existingUpdatedAt: null,
+          matchReason: 'external_id',
+          matchKey: `external_id:${ext}`,
         });
         continue;
       }
       seenTaskSourceIds.add(ext);
       const existing = input.existingTasksByExtId.get(ext);
       if (existing) {
-        taskDecisions.push({
-          item,
-          action: 'skip',
-          reasonCode: 'duplicate_existing_task',
-          errorMessage: `Task external ID "${ext}" already exists`,
-          existingRecordId: existing.id,
-          existingUpdatedAt: existing.updatedAt,
-        });
+        if (dedupeStrategy === 'fail') {
+          taskDecisions.push({
+            item,
+            action: 'fail',
+            reasonCode: 'dedupe_conflict',
+            errorMessage: `Duplicate task external ID "${ext}" matched existing task ${existing.id} under dedupe_strategy=fail`,
+            existingRecordId: existing.id,
+            existingUpdatedAt: existing.updatedAt,
+            matchReason: 'external_id',
+            matchKey: `external_id:${ext}`,
+          });
+        } else {
+          taskDecisions.push({
+            item,
+            action: 'skip',
+            reasonCode: 'duplicate_existing_task',
+            errorMessage: `Task external ID "${ext}" already exists`,
+            existingRecordId: existing.id,
+            existingUpdatedAt: existing.updatedAt,
+            matchReason: 'external_id',
+            matchKey: `external_id:${ext}`,
+          });
+        }
         continue;
       }
       taskDecisions.push({
@@ -173,6 +317,8 @@ export function computeActivityAndTaskDispositions(input: {
         errorMessage: null,
         existingRecordId: null,
         existingUpdatedAt: null,
+        matchReason: 'new_record',
+        matchKey: null,
       });
       continue;
     }
@@ -185,21 +331,49 @@ export function computeActivityAndTaskDispositions(input: {
       occurredAt: item.activity.occurred_at,
       description: item.activity.body_text,
     });
-    if (seenFallbackTaskSigs.has(sig)) {
-      const existing = input.existingTasksByFallbackSig.get(sig);
+    if (seenInBatchFallbackTaskSigs.has(sig)) {
       taskDecisions.push({
         item,
         action: 'skip',
-        reasonCode: existing ? 'duplicate_existing_task' : 'duplicate_in_batch',
-        errorMessage: existing
-          ? `Task "${item.activity.summary}" already exists on target record`
-          : `Duplicate unkeyed task "${item.activity.summary}" within batch`,
-        existingRecordId: existing?.id ?? null,
-        existingUpdatedAt: existing?.updatedAt ?? null,
+        reasonCode: 'duplicate_in_batch',
+        errorMessage: `Duplicate unkeyed task "${item.activity.summary.slice(0, 120)}" within batch`,
+        existingRecordId: null,
+        existingUpdatedAt: null,
+        matchReason: 'fallback_signature',
+        matchKey: 'fallback_signature',
       });
       continue;
     }
-    seenFallbackTaskSigs.add(sig);
+    seenInBatchFallbackTaskSigs.add(sig);
+
+    const existing = input.existingTasksByFallbackSig.get(sig);
+    if (existing) {
+      if (dedupeStrategy === 'fail') {
+        taskDecisions.push({
+          item,
+          action: 'fail',
+          reasonCode: 'dedupe_conflict',
+          errorMessage: `Duplicate unkeyed task "${item.activity.summary.slice(0, 120)}" matched existing task ${existing.id} under dedupe_strategy=fail`,
+          existingRecordId: existing.id,
+          existingUpdatedAt: existing.updatedAt,
+          matchReason: 'fallback_signature',
+          matchKey: 'fallback_signature',
+        });
+      } else {
+        taskDecisions.push({
+          item,
+          action: 'skip',
+          reasonCode: 'duplicate_existing_task',
+          errorMessage: `Task "${item.activity.summary.slice(0, 120)}" already exists on target record`,
+          existingRecordId: existing.id,
+          existingUpdatedAt: existing.updatedAt,
+          matchReason: 'fallback_signature',
+          matchKey: 'fallback_signature',
+        });
+      }
+      continue;
+    }
+
     taskDecisions.push({
       item,
       action: 'create',
@@ -207,6 +381,8 @@ export function computeActivityAndTaskDispositions(input: {
       errorMessage: null,
       existingRecordId: null,
       existingUpdatedAt: null,
+      matchReason: 'new_record',
+      matchKey: null,
     });
   }
 
@@ -518,6 +694,62 @@ export async function migrateActivitiesAndTasksTx(
     }
   }
 
+  const unkeyedActivitiesWithRecordId = resolvedActivities.filter(
+    (a) => !(a.activity.source_external_id?.trim()) && Boolean(a.recordId),
+  );
+  const existingActivitiesByFallbackSig = new Map<string, { id: string; updatedAt: string | null }>();
+  if (unkeyedActivitiesWithRecordId.length > 0) {
+    const actRecordIds = [...new Set(unkeyedActivitiesWithRecordId.map((a) => a.recordId!))];
+    const exActFallbackRes = await client.query<{
+      id: string;
+      object_slug: string;
+      record_id: string;
+      kind: string;
+      summary: string;
+      body_text: string | null;
+      source_vendor: string | null;
+      occurred_at: string;
+      created_at: string;
+    }>(
+      `SELECT id, object_slug, record_id, kind, summary, body_text, source_vendor, occurred_at::text, created_at::text
+       FROM public.crm_activities
+       WHERE source_vendor = $1
+         AND source_external_id IS NULL
+         AND record_id = ANY($2::uuid[])`,
+      [input.source, actRecordIds],
+    );
+    for (const r of exActFallbackRes.rows) {
+      const sig = buildUnkeyedActivityFallbackSignature({
+        source: r.source_vendor ?? input.source,
+        entityType: 'activity',
+        objectSlug: r.object_slug,
+        targetKey: r.record_id,
+        kind: r.kind,
+        occurredAt: r.occurred_at,
+        summary: r.summary,
+        bodyText: r.body_text,
+      });
+      if (!existingActivitiesByFallbackSig.has(sig)) {
+        existingActivitiesByFallbackSig.set(sig, { id: r.id, updatedAt: r.created_at });
+      }
+      if (r.occurred_at === r.created_at) {
+        const datelessSig = buildUnkeyedActivityFallbackSignature({
+          source: r.source_vendor ?? input.source,
+          entityType: 'activity',
+          objectSlug: r.object_slug,
+          targetKey: r.record_id,
+          kind: r.kind,
+          occurredAt: null,
+          summary: r.summary,
+          bodyText: r.body_text,
+        });
+        if (!existingActivitiesByFallbackSig.has(datelessSig)) {
+          existingActivitiesByFallbackSig.set(datelessSig, { id: r.id, updatedAt: r.created_at });
+        }
+      }
+    }
+  }
+
   const keyedTaskIds = [
     ...new Set(
       resolvedTasks
@@ -585,10 +817,14 @@ export async function migrateActivitiesAndTasksTx(
   }
 
   // 4. Execute the EXACT SAME unified disposition engine for BOTH Plan and Commit!
+  const dedupeStrategy = txCtx.dedupeStrategy ?? input.dedupeStrategy ?? 'update';
   const { activityDecisions, taskDecisions } = computeActivityAndTaskDispositions({
+    source: input.source,
+    dedupeStrategy,
     resolvedActivities,
     resolvedTasks,
     existingActivitiesByExtId,
+    existingActivitiesByFallbackSig,
     existingTasksByExtId,
     existingTasksByFallbackSig,
   });
@@ -600,58 +836,138 @@ export async function migrateActivitiesAndTasksTx(
 
   if (dryRun) {
     for (const d of activityDecisions) {
-      if (d.action === 'skip') {
+      const act = d.item.activity;
+      if (d.action === 'fail') {
+        if (d.existingRecordId) {
+          txCtx.dedupeConflicts?.push({
+            entity_type: 'activity',
+            source_row_number: act.source_row_number,
+            source_external_id: act.source_external_id,
+            matched_record_id: d.existingRecordId,
+            match_key: d.matchKey ?? 'fallback_signature',
+            reason: 'duplicate_record',
+            message: d.errorMessage ?? 'Duplicate existing activity under dedupe_strategy=fail',
+          });
+        }
+        pushJobItem(txCtx, {
+          entityType: 'activity',
+          action: 'rejected',
+          recordId: d.existingRecordId,
+          sourceRowNumber: act.source_row_number,
+          sourceExternalId: act.source_external_id,
+          reasonCode: 'dedupe_conflict',
+          errorMessage: d.errorMessage,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+          targetUpdatedAt: d.existingUpdatedAt,
+          matchReason: d.matchReason,
+          warnings: act.warnings,
+          originalBodyLength: act.original_body_length,
+          storedBodyLength: act.stored_body_length,
+          contentPreserved: act.content_preserved,
+        });
+      } else if (d.action === 'skip') {
         activitiesSkipped += 1;
         pushJobItem(txCtx, {
           entityType: 'activity',
           action: 'skipped',
           recordId: d.existingRecordId,
-          sourceRowNumber: d.item.activity.source_row_number,
-          sourceExternalId: d.item.activity.source_external_id,
+          sourceRowNumber: act.source_row_number,
+          sourceExternalId: act.source_external_id,
           reasonCode: d.reasonCode,
           errorMessage: d.errorMessage,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: d.existingUpdatedAt,
+          matchReason: d.matchReason,
+          warnings: act.warnings,
+          originalBodyLength: act.original_body_length,
+          storedBodyLength: act.stored_body_length,
+          contentPreserved: act.content_preserved,
         });
       } else {
         activitiesCreated += 1;
         pushPlanDisposition(txCtx, {
           entityType: 'activity',
           action: 'created',
-          sourceRowNumber: d.item.activity.source_row_number,
-          sourceExternalId: d.item.activity.source_external_id,
+          sourceRowNumber: act.source_row_number,
+          sourceExternalId: act.source_external_id,
           targetRecordId: d.item.recordId ?? null,
           targetUpdatedAt: null,
           reasonCode: null,
+          matchReason: d.matchReason,
+          warnings: act.warnings,
+          originalBodyLength: act.original_body_length,
+          storedBodyLength: act.stored_body_length,
+          contentPreserved: act.content_preserved,
         });
       }
     }
     for (const d of taskDecisions) {
-      if (d.action === 'skip') {
+      const act = d.item.activity;
+      if (d.action === 'fail') {
+        if (d.existingRecordId) {
+          txCtx.dedupeConflicts?.push({
+            entity_type: 'task',
+            source_row_number: act.source_row_number,
+            source_external_id: act.source_external_id,
+            matched_record_id: d.existingRecordId,
+            match_key: d.matchKey ?? 'fallback_signature',
+            reason: 'duplicate_record',
+            message: d.errorMessage ?? 'Duplicate existing task under dedupe_strategy=fail',
+          });
+        }
+        pushJobItem(txCtx, {
+          entityType: 'task',
+          action: 'rejected',
+          recordId: d.existingRecordId,
+          sourceRowNumber: act.source_row_number,
+          sourceExternalId: act.source_external_id,
+          reasonCode: 'dedupe_conflict',
+          errorMessage: d.errorMessage,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+          targetUpdatedAt: d.existingUpdatedAt,
+          matchReason: d.matchReason,
+          warnings: act.warnings,
+          originalBodyLength: act.original_body_length,
+          storedBodyLength: act.stored_body_length,
+          contentPreserved: act.content_preserved,
+        });
+      } else if (d.action === 'skip') {
         tasksSkipped += 1;
         pushJobItem(txCtx, {
           entityType: 'task',
           action: 'skipped',
           recordId: d.existingRecordId,
-          sourceRowNumber: d.item.activity.source_row_number,
-          sourceExternalId: d.item.activity.source_external_id,
+          sourceRowNumber: act.source_row_number,
+          sourceExternalId: act.source_external_id,
           reasonCode: d.reasonCode,
           errorMessage: d.errorMessage,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: d.existingUpdatedAt,
+          matchReason: d.matchReason,
+          warnings: act.warnings,
+          originalBodyLength: act.original_body_length,
+          storedBodyLength: act.stored_body_length,
+          contentPreserved: act.content_preserved,
         });
       } else {
         tasksCreated += 1;
         pushPlanDisposition(txCtx, {
           entityType: 'task',
           action: 'created',
-          sourceRowNumber: d.item.activity.source_row_number,
-          sourceExternalId: d.item.activity.source_external_id,
+          sourceRowNumber: act.source_row_number,
+          sourceExternalId: act.source_external_id,
           targetRecordId: d.item.recordId ?? null,
           targetUpdatedAt: null,
           reasonCode: null,
+          matchReason: d.matchReason,
+          warnings: act.warnings,
+          originalBodyLength: act.original_body_length,
+          storedBodyLength: act.stored_body_length,
+          contentPreserved: act.content_preserved,
         });
       }
     }
@@ -665,7 +981,7 @@ export async function migrateActivitiesAndTasksTx(
     };
   }
 
-  // 5. Commit path: execute the exact decided creates + record skips, source identities, & secondary links
+  // 5. Commit path: execute the exact decided creates + record skips/conflicts, source identities, & secondary links
   const sourceIdentitiesToUpsert: Array<{
     entry: SourceIdentityEntry;
     item: MigrationJobItemRecordInput | null;
@@ -674,7 +990,30 @@ export async function migrateActivitiesAndTasksTx(
   const toCreateUnkeyedActivities: ResolvedActivityTargetItem[] = [];
 
   for (const d of activityDecisions) {
-    if (d.action === 'skip') {
+    if (d.action === 'fail') {
+      if (d.existingRecordId) {
+        txCtx.dedupeConflicts?.push({
+          entity_type: 'activity',
+          source_row_number: d.item.activity.source_row_number,
+          source_external_id: d.item.activity.source_external_id,
+          matched_record_id: d.existingRecordId,
+          match_key: d.matchKey ?? 'fallback_signature',
+          reason: 'duplicate_record',
+          message: d.errorMessage ?? 'Duplicate existing activity under dedupe_strategy=fail',
+        });
+      }
+      pushJobItem(txCtx, {
+        entityType: 'activity',
+        action: 'rejected',
+        recordId: d.existingRecordId,
+        sourceRowNumber: d.item.activity.source_row_number,
+        sourceExternalId: d.item.activity.source_external_id,
+        reasonCode: 'dedupe_conflict',
+        errorMessage: d.errorMessage,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+    } else if (d.action === 'skip') {
       activitiesSkipped += 1;
       pushJobItem(txCtx, {
         entityType: 'activity',
@@ -831,7 +1170,30 @@ export async function migrateActivitiesAndTasksTx(
 
   const toInsertTasks: ResolvedActivityTargetItem[] = [];
   for (const d of taskDecisions) {
-    if (d.action === 'skip') {
+    if (d.action === 'fail') {
+      if (d.existingRecordId) {
+        txCtx.dedupeConflicts?.push({
+          entity_type: 'task',
+          source_row_number: d.item.activity.source_row_number,
+          source_external_id: d.item.activity.source_external_id,
+          matched_record_id: d.existingRecordId,
+          match_key: d.matchKey ?? 'fallback_signature',
+          reason: 'duplicate_record',
+          message: d.errorMessage ?? 'Duplicate existing task under dedupe_strategy=fail',
+        });
+      }
+      pushJobItem(txCtx, {
+        entityType: 'task',
+        action: 'rejected',
+        recordId: d.existingRecordId,
+        sourceRowNumber: d.item.activity.source_row_number,
+        sourceExternalId: d.item.activity.source_external_id,
+        reasonCode: 'dedupe_conflict',
+        errorMessage: d.errorMessage,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+    } else if (d.action === 'skip') {
       tasksSkipped += 1;
       pushJobItem(txCtx, {
         entityType: 'task',

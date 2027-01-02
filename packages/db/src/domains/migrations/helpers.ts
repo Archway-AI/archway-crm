@@ -21,6 +21,25 @@ function resolveOriginEntity(entityType: MigrationV2ItemEntityType): MigrationV2
   return null;
 }
 
+export function normalizeMatchReason(matchKey: string | null | undefined): string | null {
+  if (!matchKey) return null;
+  const trimmed = matchKey.trim();
+  if (!trimmed) return null;
+  const colonIdx = trimmed.indexOf(':');
+  const prefix = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).trim().toLowerCase();
+  if (!prefix) return null;
+  if (prefix === 'ext' || prefix === 'external_id' || prefix === 'source_external_id' || prefix === 'record_id') {
+    return 'external_id';
+  }
+  if (prefix === 'email' || prefix === 'primary_email' || prefix === 'email_identity') return 'email';
+  if (prefix === 'domain' || prefix === 'domain_norm') return 'domain';
+  if (prefix === 'name') return 'name';
+  if (prefix === 'title') return 'title';
+  if (prefix === 'fallback_signature') return 'fallback_signature';
+  if (prefix === 'list_membership') return 'list_membership';
+  return prefix;
+}
+
 export function pushPlanDisposition(
   txCtx: MigrationTxContext,
   input: {
@@ -32,6 +51,14 @@ export function pushPlanDisposition(
     targetRecordId: string | null;
     targetUpdatedAt: string | null;
     reasonCode?: string | null;
+    errorMessage?: string | null;
+    matchReason?: string | null;
+    changedFields?: string[];
+    warnings?: string[];
+    consentEffect?: string | null;
+    originalBodyLength?: number | null;
+    storedBodyLength?: number | null;
+    contentPreserved?: boolean | null;
   },
 ): void {
   if (!txCtx.planDispositions) return;
@@ -52,6 +79,19 @@ export function pushPlanDisposition(
     target_record_id: input.targetRecordId ?? null,
     target_updated_at: input.targetUpdatedAt ?? null,
     reason_code: input.reasonCode ?? null,
+    error_message: input.errorMessage ?? null,
+    match_reason:
+      input.matchReason !== undefined
+        ? input.matchReason
+        : input.action === 'created'
+          ? 'new_record'
+          : null,
+    changed_fields: input.changedFields ? [...input.changedFields] : [],
+    warnings: input.warnings ? [...input.warnings] : [],
+    consent_effect: input.consentEffect ?? null,
+    ...(input.originalBodyLength !== undefined ? { original_body_length: input.originalBodyLength } : {}),
+    ...(input.storedBodyLength !== undefined ? { stored_body_length: input.storedBodyLength } : {}),
+    ...(input.contentPreserved !== undefined ? { content_preserved: input.contentPreserved } : {}),
   });
 }
 
@@ -77,6 +117,19 @@ export function pushJobItem(
       target_record_id: item.recordId ?? null,
       target_updated_at: item.targetUpdatedAt ?? null,
       reason_code: item.reasonCode ?? null,
+      error_message: item.errorMessage ?? null,
+      match_reason:
+        item.matchReason !== undefined
+          ? item.matchReason
+          : item.action === 'created'
+            ? 'new_record'
+            : null,
+      changed_fields: item.changedFields ? [...item.changedFields] : [],
+      warnings: item.warnings ? [...item.warnings] : [],
+      consent_effect: item.consentEffect ?? null,
+      ...(item.originalBodyLength !== undefined ? { original_body_length: item.originalBodyLength } : {}),
+      ...(item.storedBodyLength !== undefined ? { stored_body_length: item.storedBodyLength } : {}),
+      ...(item.contentPreserved !== undefined ? { content_preserved: item.contentPreserved } : {}),
     });
   }
   if (!txCtx.jobItems) return null;
@@ -169,6 +222,38 @@ function stableJsonEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Returns the exact list of keys in `incomingRaw` whose values differ from `existingRaw`
+ * (optionally ignoring specified internal metadata keys).
+ */
+export function listChangedJsonObjectKeys(
+  existingRaw: Record<string, unknown> | null | undefined,
+  incomingRaw: Record<string, unknown> | null | undefined,
+  opts?: { ignoreKeys?: ReadonlySet<string> },
+): string[] {
+  if (!incomingRaw || typeof incomingRaw !== 'object' || Array.isArray(incomingRaw)) return [];
+  const existing = existingRaw && typeof existingRaw === 'object' && !Array.isArray(existingRaw) ? existingRaw : {};
+  const changed: string[] = [];
+  for (const [k, v] of Object.entries(incomingRaw)) {
+    if (v === undefined) continue;
+    if (opts?.ignoreKeys?.has(k)) continue;
+    if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const exRefs =
+        existing.external_refs && typeof existing.external_refs === 'object' && !Array.isArray(existing.external_refs)
+          ? (existing.external_refs as Record<string, unknown>)
+          : {};
+      if (jsonObjectMergeWouldChange(exRefs, v as Record<string, unknown>)) {
+        changed.push(k);
+      }
+      continue;
+    }
+    if (!stableJsonEqual(existing[k], v)) {
+      changed.push(k);
+    }
+  }
+  return changed;
+}
+
+/**
  * Returns true if shallow-merging `incoming` (with nested `external_refs` merge)
  * into `existing` would modify at least one key/value.
  */
@@ -176,21 +261,7 @@ export function jsonObjectMergeWouldChange(
   existingRaw: Record<string, unknown> | null | undefined,
   incomingRaw: Record<string, unknown> | null | undefined,
 ): boolean {
-  if (!incomingRaw || typeof incomingRaw !== 'object' || Array.isArray(incomingRaw)) return false;
-  const existing = existingRaw && typeof existingRaw === 'object' && !Array.isArray(existingRaw) ? existingRaw : {};
-  for (const [k, v] of Object.entries(incomingRaw)) {
-    if (v === undefined) continue;
-    if (k === 'external_refs' && v && typeof v === 'object' && !Array.isArray(v)) {
-      const exRefs =
-        existing.external_refs && typeof existing.external_refs === 'object' && !Array.isArray(existing.external_refs)
-          ? (existing.external_refs as Record<string, unknown>)
-          : {};
-      if (jsonObjectMergeWouldChange(exRefs, v as Record<string, unknown>)) return true;
-      continue;
-    }
-    if (!stableJsonEqual(existing[k], v)) return true;
-  }
-  return false;
+  return listChangedJsonObjectKeys(existingRaw, incomingRaw).length > 0;
 }
 
 export function recordWonRevenue(

@@ -248,7 +248,24 @@ function evaluatePreviewMigrationChunks(
     );
     parsedActivities = combinedActivity.csvText.trim()
       ? parseIncumbentActivitiesCsv(parserSource, combinedActivity.csvText, { dateFormat })
-      : { source: parserSource, activities: [], unmappedOwners: [], skippedRows: [], conflicts: [], warnings: [] };
+      : {
+          source: parserSource,
+          activities: [],
+          unmappedOwners: [],
+          skippedRows: [],
+          conflicts: [],
+          warnings: [],
+          contentFidelity: {
+            total_rows_with_body: 0,
+            preserved_rows: 0,
+            rejected_over_limit_rows: 0,
+            original_body_length: 0,
+            stored_body_length: 0,
+            max_original_body_length: 0,
+            max_stored_body_length: 0,
+            content_preserved: true,
+          },
+        };
   } catch (err) {
     if (err instanceof CsvMalformedError) {
       return { error: noStoreError(422, 'MALFORMED_CSV', err.message) };

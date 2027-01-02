@@ -16,9 +16,10 @@ import {
   assertNetNewQuota,
   collectExternalIds,
   hasAnyExternalId,
-  jsonObjectMergeWouldChange,
+  listChangedJsonObjectKeys,
   mergeObj,
   mergeUniqueIds,
+  normalizeMatchReason,
   pushJobItem,
   pushOrphanedAssociation,
   pushPlanDisposition,
@@ -79,39 +80,63 @@ function mergePerson(prev: PreparedPerson, next: PreparedPerson): PreparedPerson
   };
 }
 
-function personWouldChange(
+function computePersonChangedFields(
   existing: ExistingPersonRow,
   incoming: PreparedPerson,
   nextCompanyId: string | null,
   nextConsentParam: MigrationConsentState | null,
-): boolean {
-  if (incoming.first_name !== null && incoming.first_name !== existing.first_name) return true;
-  if (incoming.last_name !== null && incoming.last_name !== existing.last_name) return true;
-  if (incoming.primary_email_norm !== null && incoming.primary_email_norm !== existing.primary_email_norm) return true;
-  if (incoming.title !== null && incoming.title !== existing.title) return true;
-  if (nextCompanyId !== null && nextCompanyId !== existing.company_id) return true;
-  if (incoming.owner_id !== null && incoming.owner_id !== (existing.owner_id ?? null)) return true;
-  if (nextConsentParam !== null && nextConsentParam !== existing.consent_state) return true;
+): string[] {
+  const changed: string[] = [];
+  if (incoming.first_name !== null && incoming.first_name !== existing.first_name) changed.push('first_name');
+  if (incoming.last_name !== null && incoming.last_name !== existing.last_name) changed.push('last_name');
+  if (incoming.primary_email_norm !== null && incoming.primary_email_norm !== existing.primary_email_norm) {
+    changed.push('primary_email_norm');
+  }
+  if (incoming.title !== null && incoming.title !== existing.title) changed.push('title');
+  if (nextCompanyId !== null && nextCompanyId !== existing.company_id) changed.push('company_id');
+  if (incoming.owner_id !== null && incoming.owner_id !== (existing.owner_id ?? null)) changed.push('owner_id');
+  if (nextConsentParam !== null && nextConsentParam !== existing.consent_state) changed.push('consent_state');
   const existingEmails = new Set(
     (Array.isArray(existing.emails_json) ? existing.emails_json : [])
       .map((e) => (typeof e === 'string' ? e.trim().toLowerCase() : ''))
       .filter(Boolean),
   );
   if (existing.primary_email_norm) existingEmails.add(existing.primary_email_norm.toLowerCase());
-  for (const em of incoming.emails_json) {
-    if (!existingEmails.has(em.toLowerCase())) return true;
+  if (incoming.emails_json.some((em) => !existingEmails.has(em.toLowerCase()))) {
+    changed.push('emails_json');
   }
   const existingPhones = new Set(
     (Array.isArray(existing.phones_json) ? existing.phones_json : [])
       .map((ph) => (typeof ph === 'string' ? ph.trim() : ''))
       .filter(Boolean),
   );
-  for (const ph of incoming.phones_json) {
-    if (ph.trim() && !existingPhones.has(ph.trim())) return true;
+  if (incoming.phones_json.some((ph) => ph.trim() && !existingPhones.has(ph.trim()))) {
+    changed.push('phones_json');
   }
-  if (jsonObjectMergeWouldChange(existing.custom_fields, incoming.custom_fields)) return true;
-  if (incoming.secondaryCompanyIds.some((cid) => cid !== (nextCompanyId ?? existing.company_id))) return true;
-  return false;
+  for (const key of listChangedJsonObjectKeys(existing.custom_fields, incoming.custom_fields)) {
+    changed.push(`custom_fields.${key}`);
+  }
+  if (incoming.secondaryCompanyIds.some((cid) => cid !== (nextCompanyId ?? existing.company_id))) {
+    changed.push('secondary_company_links');
+  }
+  return changed;
+}
+
+function resolvePersonConsentEffect(
+  existingConsent: MigrationConsentState | null,
+  effectiveConsent: MigrationConsentState,
+  nextConsentParam: MigrationConsentState | null,
+): string | null {
+  if (existingConsent === 'withdrawn') {
+    return 'preserved_withdrawn';
+  }
+  if (effectiveConsent === 'withdrawn') {
+    return 'withdrawn_suppressed';
+  }
+  if (nextConsentParam === 'granted' || (existingConsent === null && effectiveConsent === 'granted')) {
+    return 'granted';
+  }
+  return null;
 }
 
 export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
@@ -499,6 +524,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         nextCompanyId: string | null;
         effectiveConsent: MigrationConsentState;
         nextConsentParam: MigrationConsentState | null;
+        matchReason: string | null;
       }
     >();
     const peopleToInsert: Array<{
@@ -513,6 +539,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     const claimedEmailTargets = new Map<string, string>();
 
     const stagePersonUpdate = (existing: ExistingPersonRow, p: PreparedPerson, matchKey: string) => {
+      const matchReason = normalizeMatchReason(matchKey);
       if (existing.primary_email_norm) {
         personIdByEmail.set(existing.primary_email_norm.toLowerCase(), existing.id);
       }
@@ -550,6 +577,12 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: existing.updated_at ?? null,
+          matchReason,
+          consentEffect: mustWithdraw
+            ? existing.consent_state === 'withdrawn'
+              ? 'preserved_withdrawn'
+              : 'withdrawn_suppressed'
+            : null,
         });
         return;
       }
@@ -576,6 +609,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: existing.updated_at ?? null,
+          matchReason,
         });
         return;
       }
@@ -592,6 +626,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: `Merged duplicate contact update targeting existing person ${existing.id}`,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          matchReason,
         });
       }
       const mergedP = !prevStaged
@@ -631,6 +666,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         nextCompanyId,
         effectiveConsent,
         nextConsentParam,
+        matchReason: prevStaged?.matchReason ?? matchReason,
       });
     };
 
@@ -957,11 +993,12 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     }
 
     const stagedPeopleUpdates = [...peopleUpdatesById.values()];
-    const peopleToUpdate: typeof stagedPeopleUpdates = [];
+    const peopleToUpdate: Array<(typeof stagedPeopleUpdates)[number] & { changedFields: string[] }> = [];
     const peopleUnchangedList: typeof stagedPeopleUpdates = [];
     for (const x of stagedPeopleUpdates) {
-      if (personWouldChange(x.existing, x.person, x.nextCompanyId, x.nextConsentParam)) {
-        peopleToUpdate.push(x);
+      const changedFields = computePersonChangedFields(x.existing, x.person, x.nextCompanyId, x.nextConsentParam);
+      if (changedFields.length > 0) {
+        peopleToUpdate.push({ ...x, changedFields });
       } else {
         peopleUnchangedList.push(x);
         peopleUnchanged += 1;
@@ -976,6 +1013,9 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
           targetUpdatedAt: x.existing.updated_at ?? null,
+          matchReason: x.matchReason,
+          changedFields: [],
+          consentEffect: resolvePersonConsentEffect(x.existing.consent_state, x.effectiveConsent, x.nextConsentParam),
         });
       }
     }
@@ -1037,6 +1077,9 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           targetRecordId: x.existing.id,
           targetUpdatedAt: x.existing.updated_at ?? null,
           reasonCode: null,
+          matchReason: x.matchReason,
+          changedFields: x.changedFields,
+          consentEffect: resolvePersonConsentEffect(x.existing.consent_state, x.effectiveConsent, x.nextConsentParam),
         });
       }
       peopleToInsert.forEach((x, idx) => {
@@ -1051,6 +1094,8 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           targetRecordId: null,
           targetUpdatedAt: null,
           reasonCode: null,
+          matchReason: 'new_record',
+          consentEffect: resolvePersonConsentEffect(null, x.effectiveConsent, null),
         });
       });
     } else {

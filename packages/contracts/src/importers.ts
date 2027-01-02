@@ -27,6 +27,9 @@ export interface InferredCustomFieldMetadata {
   options?: string[];
 }
 
+export const MAX_MIGRATION_ACTIVITY_BODY_CHARS = 1_048_576;
+export const MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS = 4_000;
+
 export type ParsedIncumbentActivityKind = 'note' | 'call' | 'email' | 'meeting' | 'task' | 'task_done';
 
 export interface ParsedIncumbentActivity {
@@ -49,6 +52,23 @@ export interface ParsedIncumbentActivity {
   company_domain: string | null;
   deal_external_id: string | null;
   deal_external_ids: string[];
+  original_body_length: number;
+  stored_body_length: number;
+  original_summary_length: number;
+  stored_summary_length: number;
+  content_preserved: boolean;
+  warnings?: string[];
+}
+
+export interface MigrationContentFidelitySummary {
+  total_rows_with_body: number;
+  preserved_rows: number;
+  rejected_over_limit_rows: number;
+  original_body_length: number;
+  stored_body_length: number;
+  max_original_body_length: number;
+  max_stored_body_length: number;
+  content_preserved: boolean;
 }
 
 export interface SkippedMigrationRow {
@@ -66,6 +86,7 @@ export interface ParsedIncumbentActivitiesResult<S extends MigrationImportSource
   skippedRows: SkippedMigrationRow[];
   conflicts: MigrationParseConflict[];
   warnings: string[];
+  contentFidelity: MigrationContentFidelitySummary;
 }
 
 export type MigrationNumberFormat = 'auto' | 'us' | 'eu';
@@ -105,6 +126,8 @@ export interface MigrationParseConflict {
     | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
     | 'invalid_amount'
     | 'ambiguous_date'
+    | 'invalid_timestamp'
+    | 'content_exceeds_limit'
     | 'unmapped_stage'
     | 'ambiguous_stage'
     | 'malformed_csv_row';
@@ -1113,7 +1136,7 @@ function unwrapMultiValueRaw(raw: string): string[] {
   return [trimmed];
 }
 
-function extractAllDomains(raw: unknown): string[] {
+export function extractAllDomains(raw: unknown): string[] {
   if (typeof raw !== 'string') return [];
   const out: string[] = [];
   const seen = new Set<string>();
@@ -3060,27 +3083,171 @@ export function parseImportTimestamp(
   return { ok: true, iso };
 }
 
-function classifyActivityKind(
-  rawKind: string,
-  rawSubType: string,
-  hasTaskSignals: boolean,
-  taskStatus: 'open' | 'completed' | 'cancelled',
-): ParsedIncumbentActivityKind {
-  const combined = `${rawSubType} ${rawKind}`.trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (/\b(?:call|phone_call|logged_call|voicemail|dial)\b/.test(combined) || combined === 'call') return 'call';
-  if (/\b(?:email|incoming_email|outgoing_email|forwarded_email|mail|message)\b/.test(combined) || combined === 'email') {
-    return 'email';
+const GENERIC_ACTIVITY_CONTAINER_TYPES = new Set([
+  'engagement',
+  'engagements',
+  'activity',
+  'activities',
+  'timeline',
+  'timeline_event',
+  'record',
+  'item',
+]);
+
+function matchActivityKindToken(raw: string): ParsedIncumbentActivityKind | null {
+  const norm = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  if (!norm) return null;
+  if (/^(?:task done|completed task)$/.test(norm) || /\b(?:task done|completed task)\b/.test(norm)) {
+    return 'task_done';
   }
-  if (/\b(?:meeting|event|calendar_event|demo|appointment|video_call)\b/.test(combined) || combined === 'meeting') {
+  if (
+    /^(?:meeting|meetings|event|calendar event|demo|appointment|video call|zoom|conference)$/.test(norm) ||
+    /\b(?:meeting|meetings|calendar event|demo|appointment|video call|zoom)\b/.test(norm) ||
+    /\bevent\b/.test(norm)
+  ) {
     return 'meeting';
   }
-  if (/\b(?:task_done|completed_task)\b/.test(combined)) return 'task_done';
-  if (/\b(?:task|to_do|todo|follow_up|reminder)\b/.test(combined) || combined === 'task') {
+  if (
+    /^(?:call|calls|phone call|logged call|voicemail|dial|cold call|sales call|inbound call|outbound call)$/.test(
+      norm,
+    ) ||
+    /\b(?:call|calls|phone call|logged call|voicemail|dial)\b/.test(norm)
+  ) {
+    return 'call';
+  }
+  if (
+    /^(?:email|emails|incoming email|outgoing email|forwarded email|mail|email message|sent email|received email|message)$/.test(
+      norm,
+    ) ||
+    /\b(?:email|emails|incoming email|outgoing email|forwarded email|mail|message)\b/.test(norm)
+  ) {
+    return 'email';
+  }
+  if (
+    /^(?:task|tasks|to do|todo|follow up|followup|reminder|action item)$/.test(norm) ||
+    /\b(?:task|tasks|to do|todo|follow up|followup|reminder|action item)\b/.test(norm)
+  ) {
     return 'task';
   }
-  if (/\b(?:note|comment|memo|interaction)\b/.test(combined) || combined === 'note') return 'note';
-  if (hasTaskSignals && taskStatus !== 'completed') return 'task';
-  return 'note';
+  if (/^(?:note|notes|comment|memo|interaction)$/.test(norm) || /\b(?:note|notes|comment|memo|interaction)\b/.test(norm)) {
+    return 'note';
+  }
+  return null;
+}
+
+const VENDOR_TASK_SIGNAL_KEYS = [
+  'hs_task_body',
+  'hs_task_subject',
+  'hs_task_status',
+  'hs_task_id',
+  'hs_task_due_date',
+  'hs_task_type',
+] as const;
+const VENDOR_EMAIL_SIGNAL_KEYS = [
+  'hs_email_text',
+  'hs_email_html',
+  'hs_email_subject',
+  'hs_email_id',
+  'hs_email_direction',
+  'hs_email_status',
+  'hs_email_from_email',
+  'hs_email_to_email',
+] as const;
+const VENDOR_CALL_SIGNAL_KEYS = [
+  'hs_call_body',
+  'hs_call_duration',
+  'hs_call_title',
+  'hs_call_id',
+  'hs_call_disposition',
+  'hs_call_direction',
+  'hs_call_status',
+  'hs_call_recording_url',
+] as const;
+const VENDOR_MEETING_SIGNAL_KEYS = [
+  'hs_meeting_body',
+  'hs_meeting_title',
+  'hs_meeting_id',
+  'hs_meeting_outcome',
+  'hs_meeting_start_time',
+  'hs_meeting_end_time',
+  'hs_meeting_location',
+] as const;
+const VENDOR_NOTE_SIGNAL_KEYS = ['hs_note_body', 'hs_note_id'] as const;
+
+/**
+ * Priority-based historical activity & task classifier:
+ *   1. Explicit source object / engagement type (`hs_object_type`, `object_type`, `entity_type`, `record_type`, `hs_engagement_type`, `engagement_type`)
+ *   2. Vendor-specific presence fields (`hs_email_text`/`hs_email_subject`, `hs_call_body`/`hs_call_duration`, `hs_meeting_body`/`hs_meeting_title`, `hs_task_body`/`hs_task_subject`/`hs_task_status`, `hs_note_body`)
+ *   3. Normalized explicit `type` / `kind` column evaluated INDEPENDENTLY of `channel` / `subtype`
+ *   4. Recognized `subtype` / `channel` (or generic task due/id signals) only when Priorities 1-3 did not resolve
+ *   5. Default to `'note'` ONLY when truly untyped or unknown, emitting an explicit `unknown_activity_type` warning when an unrecognized explicit type was supplied.
+ *
+ * Task completion (`COMPLETED`/`DONE`/`CLOSED`) NEVER overrides task classification into `'note'`.
+ */
+function classifyActivityRow(input: {
+  row: Record<string, unknown>;
+  rawObjectType: string;
+  rawKind: string;
+  rawSubType: string;
+  hasGenericTaskSignals: boolean;
+}): { kind: ParsedIncumbentActivityKind; unknownTypeValue?: string } {
+  const { row, rawObjectType, rawKind, rawSubType, hasGenericTaskSignals } = input;
+
+  // Priority 1: Explicit source object / engagement type
+  if (rawObjectType) {
+    const matched = matchActivityKindToken(rawObjectType);
+    if (matched) return { kind: matched };
+  }
+
+  // Priority 2: Vendor-specific presence fields
+  if (firstNonEmpty(row, VENDOR_TASK_SIGNAL_KEYS)) return { kind: 'task' };
+  if (firstNonEmpty(row, VENDOR_EMAIL_SIGNAL_KEYS)) return { kind: 'email' };
+  if (firstNonEmpty(row, VENDOR_CALL_SIGNAL_KEYS)) return { kind: 'call' };
+  if (firstNonEmpty(row, VENDOR_MEETING_SIGNAL_KEYS)) return { kind: 'meeting' };
+  if (firstNonEmpty(row, VENDOR_NOTE_SIGNAL_KEYS)) return { kind: 'note' };
+
+  // Priority 3: Normalized explicit `type` / `kind` column (evaluated independently of channel/subtype!)
+  if (rawKind) {
+    const matched = matchActivityKindToken(rawKind);
+    if (matched) return { kind: matched };
+  }
+
+  // Priority 4: Recognized `subtype` / `channel` (and generic task signals) when Priorities 1-3 did not classify
+  if (rawSubType) {
+    const matched = matchActivityKindToken(rawSubType);
+    if (matched) return { kind: matched };
+  }
+  if (hasGenericTaskSignals) {
+    return { kind: 'task' };
+  }
+
+  // Priority 5: Default to 'note'; emit explicit unknown_activity_type warning if an unrecognized explicit type was supplied
+  const explicitUnrecognized = [rawObjectType, rawKind]
+    .map((v) => v.trim())
+    .find((v) => {
+      if (!v) return false;
+      const norm = v.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+      return !GENERIC_ACTIVITY_CONTAINER_TYPES.has(norm);
+    });
+  return {
+    kind: 'note',
+    ...(explicitUnrecognized ? { unknownTypeValue: explicitUnrecognized } : {}),
+  };
+}
+
+function firstNonEmptyVerbatim(row: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const val = row[key];
+    if (val !== undefined && val !== null) {
+      const s = String(val);
+      if (s.trim().length > 0) return s;
+    }
+  }
+  return '';
 }
 
 function normalizeTaskStatus(raw: string): 'open' | 'completed' | 'cancelled' {
@@ -3103,9 +3270,9 @@ function normalizeTaskPriority(raw: string): 'low' | 'normal' | 'high' | 'urgent
 /**
  * Parses historical CRM activities, engagements, interactions, notes, calls, emails, meetings,
  * and tasks exported from HubSpot, Salesforce, Folk, Attio, Apollo, or Generic CSVs.
- * Preserves original timestamps (`occurred_at` / `due_at`), owner mappings, vendor external IDs,
- * and association keys (`contact_external_id`, `contact_email`, `company_external_id`,
- * `company_domain`, `deal_external_id`).
+ * Preserves full untruncated bodies (up to 1 MiB) and explicit subjects (up to 4,000 chars),
+ * quarantines oversized content or invalid timestamps explicitly, classifies types via strict
+ * priority rules, and preserves original timestamps, owner mappings, external IDs, and associations.
  */
 export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = MigrationImportSource>(
   source: S,
@@ -3119,8 +3286,27 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   const conflicts: MigrationParseConflict[] = [];
   const warnings: string[] = [];
 
+  const emptyFidelity = (): MigrationContentFidelitySummary => ({
+    total_rows_with_body: 0,
+    preserved_rows: 0,
+    rejected_over_limit_rows: 0,
+    original_body_length: 0,
+    stored_body_length: 0,
+    max_original_body_length: 0,
+    max_stored_body_length: 0,
+    content_preserved: true,
+  });
+
   if (!csvText.trim()) {
-    return { source, activities, unmappedOwners: [], skippedRows, conflicts, warnings };
+    return {
+      source,
+      activities,
+      unmappedOwners: [],
+      skippedRows,
+      conflicts,
+      warnings,
+      contentFidelity: emptyFidelity(),
+    };
   }
 
   const colMap = opts.columnMaps?.activity ? { ...opts.columnMaps.activity } : undefined;
@@ -3154,9 +3340,10 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     'hs_engagement_id', 'hs_note_id', 'hs_call_id', 'hs_meeting_id', 'hs_email_id',
     'engagement_id', 'activity_id', 'note_id', 'task_id', 'event_id', 'interaction_id', 'record_id', 'id',
   ] as const;
-  const kindKeys = [
-    'kind', 'activity_type', 'engagement_type', 'hs_engagement_type', 'type', 'interaction_type', 'object_type',
+  const objectTypeKeys = [
+    'hs_object_type', 'object_type', 'entity_type', 'record_type', 'hs_engagement_type', 'engagement_type',
   ] as const;
+  const kindKeys = ['kind', 'activity_type', 'type', 'interaction_type'] as const;
   const subTypeKeys = ['tasksubtype', 'task_subtype', 'subtype', 'channel'] as const;
   const summaryKeys = [
     'summary', 'subject', 'title', 'hs_email_subject', 'hs_meeting_title', 'hs_task_subject',
@@ -3164,7 +3351,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   ] as const;
   const bodyKeys = [
     'body_text', 'body', 'description', 'content', 'notes', 'note', 'note_body', 'hs_note_body',
-    'hs_call_body', 'hs_email_text', 'hs_meeting_body', 'hs_task_body', 'comments', 'text',
+    'hs_call_body', 'hs_email_text', 'hs_email_html', 'hs_meeting_body', 'hs_task_body', 'comments', 'text',
   ] as const;
   const occurredAtKeys = [
     'occurred_at', 'hs_timestamp', 'activity_date', 'activitydate', 'startdatetime', 'start_date_time',
@@ -3204,6 +3391,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   const tsOpts = opts.timezone ? { timezone: opts.timezone } : undefined;
   const recognizedKeys = new Set<string>([
     ...extIdKeys,
+    ...objectTypeKeys,
     ...kindKeys,
     ...subTypeKeys,
     ...summaryKeys,
@@ -3218,15 +3406,22 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     ...companyExtIdKeys,
     ...companyDomainKeys,
     ...dealExtIdKeys,
+    ...VENDOR_TASK_SIGNAL_KEYS,
+    ...VENDOR_EMAIL_SIGNAL_KEYS,
+    ...VENDOR_CALL_SIGNAL_KEYS,
+    ...VENDOR_MEETING_SIGNAL_KEYS,
+    ...VENDOR_NOTE_SIGNAL_KEYS,
     'whatid',
     'what_id',
   ]);
   const unmappedActivityColumns = new Set<string>();
+  const fidelity = emptyFidelity();
 
   for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
     const r = parsed.rows[rowIdx]!;
     const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
     const lineNumber = parsed.rowLineNumbers[rowIdx];
+    const rowWarnings: string[] = [];
 
     for (const [colKey, colVal] of Object.entries(r)) {
       if (recognizedKeys.has(colKey)) continue;
@@ -3236,6 +3431,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     }
 
     const extId = firstNonEmpty(r, extIdKeys) || null;
+    const rawObjectType = firstNonEmpty(r, objectTypeKeys);
     const rawKind = firstNonEmpty(r, kindKeys);
     const rawSubType = firstNonEmpty(r, subTypeKeys);
     const rawStatus = firstNonEmpty(r, statusKeys);
@@ -3243,22 +3439,27 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     const taskStatus = normalizeTaskStatus(rawStatus);
     const taskPriority = normalizeTaskPriority(rawPriority);
     const dueRaw = firstNonEmpty(r, dueAtKeys);
-    const hasTaskSignals = Boolean(
-      dueRaw ||
-        firstNonEmpty(r, ['hs_task_id', 'hs_task_subject', 'hs_task_body', 'hs_task_status', 'task_id']),
+    const hasGenericTaskSignals = Boolean(
+      dueRaw || firstNonEmpty(r, ['task_id', 'task_status', 'task_due_date']),
     );
-    const kind = classifyActivityKind(rawKind, rawSubType, hasTaskSignals, taskStatus);
+    const classified = classifyActivityRow({
+      row: r,
+      rawObjectType,
+      rawKind,
+      rawSubType,
+      hasGenericTaskSignals,
+    });
+    const kind = classified.kind;
+    if (classified.unknownTypeValue) {
+      const warnMsg = `${source}: unknown_activity_type "${classified.unknownTypeValue}" at row ${sourceRowNumber}; defaulted to note`;
+      warnings.push(warnMsg);
+      rowWarnings.push(warnMsg);
+    }
 
-    const bodyTextRaw = firstNonEmpty(r, bodyKeys);
-    const bodyText = bodyTextRaw ? bodyTextRaw.slice(0, 16000) : null;
+    const bodyTextRaw = firstNonEmptyVerbatim(r, bodyKeys);
     const summaryRaw = firstNonEmpty(r, summaryKeys);
-    const summary = (
-      summaryRaw ||
-      (bodyText ? bodyText.split(/\r?\n/)[0]!.trim().slice(0, 120) : '') ||
-      `Imported ${kind.replace('_', ' ')}`
-    ).slice(0, 300);
 
-    if (!summaryRaw && !bodyText && !extId) {
+    if (!summaryRaw && !bodyTextRaw && !extId) {
       const msg = `${source}: skipped empty activity row ${sourceRowNumber}`;
       warnings.push(msg);
       skippedRows.push({
@@ -3271,6 +3472,60 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       continue;
     }
 
+    if (bodyTextRaw.length > MAX_MIGRATION_ACTIVITY_BODY_CHARS) {
+      fidelity.total_rows_with_body += 1;
+      fidelity.rejected_over_limit_rows += 1;
+      fidelity.original_body_length += bodyTextRaw.length;
+      fidelity.max_original_body_length = Math.max(fidelity.max_original_body_length, bodyTextRaw.length);
+      fidelity.content_preserved = false;
+      const msg = `${source}: activity body at row ${sourceRowNumber} is ${bodyTextRaw.length} chars, exceeding maximum ${MAX_MIGRATION_ACTIVITY_BODY_CHARS} chars (quarantined to prevent silent truncation)`;
+      warnings.push(msg);
+      conflicts.push({
+        object: kind === 'task' ? 'task' : 'activity',
+        reason: 'content_exceeds_limit',
+        incoming_title: (summaryRaw || bodyTextRaw.slice(0, 120)).slice(0, 200),
+        incoming_external_id: extId,
+        source_row_number: sourceRowNumber,
+        line: lineNumber,
+        message: msg,
+        matched_ids: [],
+        existing_external_ids: [],
+        action: 'skipped',
+      });
+      continue;
+    }
+
+    if (summaryRaw.length > MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS) {
+      if (bodyTextRaw.length > 0) {
+        fidelity.total_rows_with_body += 1;
+        fidelity.original_body_length += bodyTextRaw.length;
+        fidelity.max_original_body_length = Math.max(fidelity.max_original_body_length, bodyTextRaw.length);
+      }
+      fidelity.rejected_over_limit_rows += 1;
+      fidelity.content_preserved = false;
+      const msg = `${source}: activity subject/summary at row ${sourceRowNumber} is ${summaryRaw.length} chars, exceeding maximum ${MAX_MIGRATION_ACTIVITY_SUMMARY_CHARS} chars (quarantined to prevent silent truncation)`;
+      warnings.push(msg);
+      conflicts.push({
+        object: kind === 'task' ? 'task' : 'activity',
+        reason: 'content_exceeds_limit',
+        incoming_title: summaryRaw.slice(0, 200),
+        incoming_external_id: extId,
+        source_row_number: sourceRowNumber,
+        line: lineNumber,
+        message: msg,
+        matched_ids: [],
+        existing_external_ids: [],
+        action: 'skipped',
+      });
+      continue;
+    }
+
+    const bodyText = bodyTextRaw || null;
+    const summary =
+      summaryRaw ||
+      (bodyText ? bodyText.split(/\r?\n/)[0]!.trim().slice(0, 120) : '') ||
+      `Imported ${kind.replace('_', ' ')}`;
+
     const occurredRaw = firstNonEmpty(r, occurredAtKeys);
     let occurredAt: string | null = null;
     if (occurredRaw) {
@@ -3278,7 +3533,9 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       if (parsedTs.ok) {
         occurredAt = parsedTs.iso ?? null;
         if (parsedTs.warning) {
-          warnings.push(`${source}: row ${sourceRowNumber}: ${parsedTs.warning}`);
+          const warnMsg = `${source}: row ${sourceRowNumber}: ${parsedTs.warning}`;
+          warnings.push(warnMsg);
+          rowWarnings.push(warnMsg);
         }
       } else if (parsedTs.code === 'AMBIGUOUS_DATE_FORMAT') {
         const msg = `${source}: ambiguous activity date "${occurredRaw}" at row ${sourceRowNumber} (${parsedTs.message ?? 'select mdy or dmy'})`;
@@ -3287,7 +3544,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
           object: kind === 'task' ? 'task' : 'activity',
           reason: 'ambiguous_date',
           code: 'AMBIGUOUS_DATE_FORMAT',
-          incoming_title: summary,
+          incoming_title: summary.slice(0, 200),
           incoming_external_id: extId,
           incoming_close_date: occurredRaw,
           source_row_number: sourceRowNumber,
@@ -3299,7 +3556,22 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
         });
         continue;
       } else {
-        warnings.push(`${source}: invalid activity timestamp "${occurredRaw}" at row ${sourceRowNumber}`);
+        const msg = `${source}: invalid activity timestamp "${occurredRaw}" at row ${sourceRowNumber} (${parsedTs.message ?? 'unparseable timestamp'}; quarantined rather than defaulting to now())`;
+        warnings.push(msg);
+        conflicts.push({
+          object: kind === 'task' ? 'task' : 'activity',
+          reason: 'invalid_timestamp',
+          incoming_title: summary.slice(0, 200),
+          incoming_external_id: extId,
+          incoming_close_date: occurredRaw,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: msg,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
       }
     }
 
@@ -3310,7 +3582,9 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       if (parsedDue.ok) {
         dueAt = parsedDue.iso ?? null;
         if (parsedDue.warning) {
-          warnings.push(`${source}: row ${sourceRowNumber}: ${parsedDue.warning}`);
+          const warnMsg = `${source}: row ${sourceRowNumber}: ${parsedDue.warning}`;
+          warnings.push(warnMsg);
+          rowWarnings.push(warnMsg);
         }
       } else if (parsedDue.code === 'AMBIGUOUS_DATE_FORMAT') {
         const msg = `${source}: ambiguous task due date "${effectiveDueRaw}" at row ${sourceRowNumber} (${parsedDue.message ?? 'select mdy or dmy'})`;
@@ -3319,7 +3593,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
           object: 'task',
           reason: 'ambiguous_date',
           code: 'AMBIGUOUS_DATE_FORMAT',
-          incoming_title: summary,
+          incoming_title: summary.slice(0, 200),
           incoming_external_id: extId,
           incoming_close_date: effectiveDueRaw,
           source_row_number: sourceRowNumber,
@@ -3331,7 +3605,22 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
         });
         continue;
       } else {
-        warnings.push(`${source}: invalid due_at "${effectiveDueRaw}" at row ${sourceRowNumber}`);
+        const msg = `${source}: invalid due_at timestamp "${effectiveDueRaw}" at row ${sourceRowNumber} (${parsedDue.message ?? 'unparseable timestamp'}; quarantined)`;
+        warnings.push(msg);
+        conflicts.push({
+          object: kind === 'task' ? 'task' : 'activity',
+          reason: 'invalid_timestamp',
+          incoming_title: summary.slice(0, 200),
+          incoming_external_id: extId,
+          incoming_close_date: effectiveDueRaw,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: msg,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
       }
     }
 
@@ -3369,6 +3658,23 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       }
     }
 
+    const originalBodyLength = bodyTextRaw.length;
+    const storedBodyLength = bodyText ? bodyText.length : 0;
+    const originalSummaryLength = summaryRaw ? summaryRaw.length : summary.length;
+    const storedSummaryLength = summary.length;
+    const contentPreserved =
+      storedBodyLength === originalBodyLength && storedSummaryLength === originalSummaryLength;
+
+    if (originalBodyLength > 0) {
+      fidelity.total_rows_with_body += 1;
+      if (contentPreserved) fidelity.preserved_rows += 1;
+      else fidelity.content_preserved = false;
+      fidelity.original_body_length += originalBodyLength;
+      fidelity.stored_body_length += storedBodyLength;
+      fidelity.max_original_body_length = Math.max(fidelity.max_original_body_length, originalBodyLength);
+      fidelity.max_stored_body_length = Math.max(fidelity.max_stored_body_length, storedBodyLength);
+    }
+
     activities.push({
       source_row_number: sourceRowNumber,
       source_external_id: extId,
@@ -3389,6 +3695,12 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       company_domain: companyDomain,
       deal_external_id: dealExtIds[0] ?? null,
       deal_external_ids: dealExtIds,
+      original_body_length: originalBodyLength,
+      stored_body_length: storedBodyLength,
+      original_summary_length: originalSummaryLength,
+      stored_summary_length: storedSummaryLength,
+      content_preserved: contentPreserved,
+      ...(rowWarnings.length > 0 ? { warnings: rowWarnings } : {}),
     });
   }
 
@@ -3406,5 +3718,6 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     skippedRows,
     conflicts,
     warnings,
+    contentFidelity: fidelity,
   };
 }
