@@ -749,6 +749,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
             'multiple_external_id_matches',
             'multiple_name_matches',
             'identity_conflict',
+            'consent_conflict',
+            'duplicate_deal_conflict',
             'invalid_currency',
             'currency_conflict',
             'CURRENCY_CHANGE_REQUIRES_AMOUNT',

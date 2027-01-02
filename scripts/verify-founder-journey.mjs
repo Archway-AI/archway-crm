@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Production-backed 56-Journey Founder Acceptance Suite for Archway CRM.
+ * Production-backed 60-Journey Founder Acceptance Suite for Archway CRM.
  *
- * Runs all 56 founder & production-readiness journeys (1-12 core day-one flows,
+ * Runs all 60 founder & production-readiness journeys (1-12 core day-one flows,
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
  * in Journey 26 covering 11/11 core tables, 28-33 Astra Round 3 P0 & Section 5
  * hardening proofs, 34-38 Astra Round 4 P0 & Section 5 hardening proofs,
@@ -14,11 +14,18 @@
  * enforcement, Apollo confidence, quote pricing parity, atomic chunked imports,
  * SES uncertain initial quote delivery, terminal quote guards, won_at UTC
  * anchoring, MCP 2025-06-18 object structuredContent & 94/94 Zod provenance,
- * SDK cursor pagination, and strict OpenAPI contracts, and 53-56 Astra Round 8
+ * SDK cursor pagination, and strict OpenAPI contracts, 53-56 Astra Round 8
  * P0/P1 buyer-room deal protection, unified SaaS billing intervals, typed Ask
  * proposal execution & exactly-once receipts, reliable inbound opt-out &
  * metadata-only privacy review, historical won_at attribution, HubSpot internal
- * headers, create-only CSV reload resume, and OpenAPI raw document schemas)
+ * headers, create-only CSV reload resume, and OpenAPI raw document schemas, and
+ * 57-60 Astra Round 9 P0/P1 unified migration email identities, consent-first
+ * conflict suppression, order-independent duplicate deal quarantine, whole-pipeline
+ * SQL Ask aggregation with multi-currency separation and RBAC visibility_scope,
+ * canonical SaaS ARR & renewal dedupe & quote write-through & period-scoped
+ * executive digest, expanded opt-out compliance, Gmail DRAFT exclusion, Apollo
+ * ID conflict/confidence guards, atomic internal proposal TXs, deterministic
+ * Google Calendar IDs, and safe self-hosted reply-to/BCC routing)
  * against real PostgreSQL 18
  * (least-privilege NOSUPERUSER
  * NOBYPASSRLS role, FORCE ROW LEVEL SECURITY) through live loopback HTTP TCP
@@ -110,6 +117,7 @@ import {
   buildM365DeltaSelect,
   buildQuoteProposalEmail,
   CalendarProviderError,
+  computeDeterministicGoogleCalendarEventId,
   DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   GmailWorkspaceAdapter,
   GoogleCalendarAdapter,
@@ -118,6 +126,8 @@ import {
   Microsoft365GraphAdapter,
   SandboxMailTransport,
   ShadowSinkMailTransport,
+  verifySignedBccAddress,
+  verifySignedRecordReplyTo,
 } from '../packages/mail/dist/index.js';
 import {
   advanceRepCadenceStep,
@@ -12156,6 +12166,1075 @@ async function main() {
       } finally {
         await j56Srv.close();
         activeExtraServers.delete(j56Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 57: R9 P0-1 & P0-2 Unified Migration Email Identities, Consent-First
+    // Conflict Suppression, and Order-Independent Duplicate Deal Quarantine
+    // -------------------------------------------------------------------------
+    await runJourney(57, 'R9 P0-1 & P0-2 Unified migration email identities, consent-first conflicts & order-independent deal quarantine', async () => {
+      const j57Org = `org_j57_${SUFFIX}`;
+      const j57FwdOrg = `org_j57_fwd_${SUFFIX}`;
+      const j57RevOrg = `org_j57_rev_${SUFFIX}`;
+      for (const o of [j57Org, j57FwdOrg, j57RevOrg]) {
+        await bootstrapWorkspace(appPool, { orgId: o, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      }
+      const j57Repo = new CrmRepository(appPool);
+      const j57Phase2 = new CrmPhase2Repository(appPool, j57Repo);
+      const j57Ctx = {
+        orgId: j57Org,
+        actorId: 'usr_j57_founder',
+        actorKind: 'person',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+      const j57Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j57Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j57Srv);
+      const j57Http = createHttpCaller(j57Srv.baseUrl);
+
+      try {
+        // 1. Dry-run + apply with Email, Billing Email, Backup Email, Unsubscribed=true -> all 3 suppressed
+        const multiEmailCsv = [
+          'Email,Billing Email,Backup Email,Unsubscribed',
+          'a@j57.example,b@j57.example,c@j57.example,true',
+        ].join('\n');
+        const dry1 = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57Org,
+          body: { source: 'hubspot', dry_run: true, people_csv: multiEmailCsv },
+        });
+        assert.equal(dry1.status, 200, JSON.stringify(dry1.json));
+        assert.equal(dry1.json.suppressed_contacts, 1);
+        assert.deepEqual(dry1.json.suppressed_emails, ['a@j57.example', 'b@j57.example', 'c@j57.example']);
+
+        const apply1 = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57Org,
+          body: { source: 'hubspot', dry_run: false, people_csv: multiEmailCsv },
+        });
+        assert.equal(apply1.status, 201, JSON.stringify(apply1.json));
+        assert.equal(apply1.json.suppressed_contacts, 1);
+        assert.deepEqual(apply1.json.suppressed_emails, ['a@j57.example', 'b@j57.example', 'c@j57.example']);
+
+        // Re-import attempting to flip Unsubscribed=false must NOT lift suppression on any of the 3 addresses
+        const reimportRes = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57Org,
+          body: {
+            source: 'hubspot',
+            dry_run: false,
+            people_csv: 'Email,Billing Email,Backup Email,Unsubscribed\na@j57.example,b@j57.example,c@j57.example,false',
+          },
+        });
+        assert.equal(reimportRes.status, 201, JSON.stringify(reimportRes.json));
+
+        // 2. Conflicting duplicate person rows (Unsubscribed=false vs Unsubscribed=true) -> consent_conflict + suppression preserved
+        const conflictPersonCsv = [
+          'Record ID,Email,Unsubscribed',
+          '1,conflict@j57.example,false',
+          ',conflict@j57.example,true',
+        ].join('\n');
+        const dryConflict = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57Org,
+          body: { source: 'hubspot', dry_run: true, people_csv: conflictPersonCsv },
+        });
+        assert.equal(dryConflict.status, 200, JSON.stringify(dryConflict.json));
+        assert.ok(
+          dryConflict.json.conflicts.some((c) => c.reason === 'consent_conflict' && c.code === 'CONSENT_WITHDRAWN_CONFLICT'),
+          JSON.stringify(dryConflict.json.conflicts),
+        );
+
+        const applyConflict = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57Org,
+          body: { source: 'hubspot', dry_run: false, people_csv: conflictPersonCsv },
+        });
+        assert.equal(applyConflict.status, 201, JSON.stringify(applyConflict.json));
+        assert.equal(applyConflict.json.suppressed_contacts, 1);
+        assert.deepEqual(applyConflict.json.suppressed_emails, ['conflict@j57.example']);
+        assert.ok(
+          applyConflict.json.conflicts.some((c) => c.reason === 'consent_conflict' && c.code === 'CONSENT_WITHDRAWN_CONFLICT'),
+        );
+
+        // Verify all 4 addresses are durably suppressed and blocked from outbound cadence sends (0 sends)
+        let j57SentCalls = 0;
+        const j57GuardAdapter = {
+          provider: 'gmail',
+          async sync() {
+            return { messages: [], nextCursor: {} };
+          },
+          async send() {
+            j57SentCalls += 1;
+            throw new Error('Suppressed address must never receive outbound email');
+          },
+        };
+        const mb = await j57Phase2.createMailbox(j57Ctx, {
+          email_address: 'rep-j57@archway.example',
+          provider: 'gmail',
+          connect_binding_ref: 'env:J57_GMAIL',
+          privacy_tier: 'full_content',
+          daily_send_cap: 50,
+        });
+        await withOrgTx(appPool, j57Org, (client) =>
+          client.query(
+            `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1::uuid`,
+            [mb.id, JSON.stringify({ syncHealth: 'healthy', lastHealthySyncAt: new Date().toISOString() })],
+          ),
+        );
+
+        for (const addr of ['a@j57.example', 'b@j57.example', 'c@j57.example', 'conflict@j57.example']) {
+          assert.equal((await checkEmailSuppression(appPool, j57Org, addr)).suppressed, true, `Expected ${addr} suppressed`);
+          const pId = await withOrgTx(appPool, j57Org, async (client) => {
+            const existing = await client.query(
+              `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+              [addr],
+            );
+            if (existing.rows[0]) return existing.rows[0].id;
+            const ins = await client.query(
+              `INSERT INTO public.crm_people (org_id, first_name, primary_email_norm, consent_state, owner_id, visibility_scope)
+               VALUES ($1, 'Check', $2, 'granted', 'usr_j57_founder', 'org') RETURNING id`,
+              [j57Org, addr],
+            );
+            return ins.rows[0].id;
+          });
+          const runId = await withOrgTx(appPool, j57Org, async (client) => {
+            const r = await client.query(
+              `INSERT INTO public.crm_cadence_runs
+                 (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+               VALUES ($1, 'j57_sup_guard', $2, $3, 'active', 0, $4::jsonb, now() - interval '1 minute', 'usr_j57_founder')
+               RETURNING id`,
+              [j57Org, mb.id, pId, JSON.stringify([{ delay_hours: 0, subject: 'Hi', body_text: 'Checking in' }])],
+            );
+            return r.rows[0].id;
+          });
+          const adv = await advanceRepCadenceStep(
+            {
+              pool: appPool,
+              repo: j57Repo,
+              phase2: j57Phase2,
+              adapters: { gmail: j57GuardAdapter },
+              resolveConnectToken: async () => 'tok_unused',
+            },
+            j57Ctx,
+            String(runId),
+            { env: { CRM_DISABLE_AUTOMATED_OUTBOUND: '0' } },
+          );
+          assert.equal(adv.outcome, 'stopped_consent', `Cadence to ${addr} must stop for consent`);
+        }
+        assert.equal(j57SentCalls, 0);
+
+        // 3. Conflicting duplicate deal rows ($10,000 USD Closed Won vs JPY Closed Lost) in forward & reversed order
+        const dealsFwdCsv = [
+          'Record ID,Deal Name,Amount,Currency,Deal Stage',
+          '1,Acme,10000,USD,Closed Won',
+          '1,Beta,,JPY,Closed Lost',
+        ].join('\n');
+        const dealsRevCsv = [
+          'Record ID,Deal Name,Amount,Currency,Deal Stage',
+          '1,Beta,,JPY,Closed Lost',
+          '1,Acme,10000,USD,Closed Won',
+        ].join('\n');
+        const fwdDry = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57FwdOrg,
+          body: { source: 'hubspot', dry_run: true, deals_csv: dealsFwdCsv },
+        });
+        const revDry = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57RevOrg,
+          body: { source: 'hubspot', dry_run: true, deals_csv: dealsRevCsv },
+        });
+        assert.equal(fwdDry.status, 200, JSON.stringify(fwdDry.json));
+        assert.equal(revDry.status, 200, JSON.stringify(revDry.json));
+        assert.deepEqual(fwdDry.json.conflicts, revDry.json.conflicts);
+        assert.equal(fwdDry.json.conflicts[0]?.reason, 'duplicate_deal_conflict');
+
+        const fwdApply = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57FwdOrg,
+          body: { source: 'hubspot', dry_run: false, deals_csv: dealsFwdCsv },
+        });
+        const revApply = await j57Http('POST', '/v1/import/migrate', {
+          orgId: j57RevOrg,
+          body: { source: 'hubspot', dry_run: false, deals_csv: dealsRevCsv },
+        });
+        assert.equal(fwdApply.status, 201, JSON.stringify(fwdApply.json));
+        assert.equal(revApply.status, 201, JSON.stringify(revApply.json));
+        assert.equal(fwdApply.json.imported.deals, 0);
+        assert.equal(revApply.json.imported.deals, 0);
+        assert.deepEqual(fwdApply.json.conflicts, revApply.json.conflicts);
+        assert.equal(fwdApply.json.conflicts[0]?.reason, 'duplicate_deal_conflict');
+        assert.equal(fwdApply.json.conflicts[0]?.code, 'DUPLICATE_DEAL_CONFLICT');
+
+        for (const o of [j57FwdOrg, j57RevOrg]) {
+          const dealList = await j57Http('POST', '/v1/objects/deal/query', { orgId: o, body: { limit: 20 } });
+          assert.equal(dealList.status, 200);
+          assert.equal(dealList.json.rows.length, 0, `Org ${o} must persist 0 synthesized deals on conflict`);
+        }
+
+        return '3 email identities + consent_conflict suppressed (0 cadence sends across re-import), duplicate_deal_conflict identical fwd/rev (0 deals created)';
+      } finally {
+        await j57Srv.close();
+        activeExtraServers.delete(j57Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 58: R9 P0-3 Whole-Pipeline SQL Ask Aggregation, Multi-Currency
+    // Separation, and RBAC visibility_scope
+    // -------------------------------------------------------------------------
+    await runJourney(58, 'R9 P0-3 Whole-pipeline SQL Ask aggregation, multi-currency separation & RBAC visibility_scope', async () => {
+      const j58Org = `org_j58_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j58Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j58Repo = new CrmRepository(appPool);
+      const j58Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j58Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j58Srv);
+      const j58Http = createHttpCaller(j58Srv.baseUrl);
+
+      try {
+        // Seed 45 open deals:
+        // - 1 x $100,000 USD (older updated_at -> page 2 beyond limit=40)
+        // - 40 x $100 USD in qualification ($4,000)
+        // - 1 x $100 USD + 1 x ¥25,000 JPY in proposal (same stage!)
+        // - 2 x restricted owner_only deals owned by usr_j58_founder ($250,000 + $150,000 USD)
+        // Visible to rep_j58: 43 deals = exact $104,100 USD + ¥25,000 JPY. Visible to admin: all 45 deals.
+        let megaDealId;
+        await withOrgTx(appPool, j58Org, async (client) => {
+          const mega = await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, visibility_scope, created_at, updated_at)
+             VALUES ($1, 'Page-2 Enterprise Mega Deal', 'sales', 'negotiation', 'open', 10000000, 'USD', 7000, 'rep_j58', 'org', now() - interval '10 days', now() - interval '10 days')
+             RETURNING id`,
+            [j58Org],
+          );
+          megaDealId = mega.rows[0].id;
+
+          await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, visibility_scope, created_at, updated_at)
+             SELECT $1, 'Small Qual Deal ' || i, 'sales', 'qualification', 'open', 10000, 'USD', 2500, 'rep_j58', 'org', now() - ((50 - i) || ' minutes')::interval, now() - ((50 - i) || ' minutes')::interval
+             FROM generate_series(1, 40) AS i`,
+            [j58Org],
+          );
+
+          await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, owner_id, visibility_scope)
+             VALUES
+               ($1, 'Austin Proposal USD', 'sales', 'proposal', 'open', 10000, 'USD', 5000, 'rep_j58', 'org'),
+               ($1, 'Tokyo Proposal JPY', 'sales', 'proposal', 'open', 25000, 'JPY', 5000, 'rep_j58', 'org'),
+               ($1, 'Founder Secret M&A Alpha', 'sales', 'negotiation', 'open', 25000000, 'USD', 7000, 'usr_j58_founder', 'owner_only'),
+               ($1, 'Founder Secret M&A Beta', 'sales', 'negotiation', 'open', 15000000, 'USD', 7000, 'usr_j58_founder', 'owner_only')`,
+            [j58Org],
+          );
+        });
+
+        const totalSeeded = (
+          await withOrgReadQuery(appPool, j58Org, `SELECT count(*)::int AS cnt FROM public.crm_deals WHERE status = 'open'`)
+        ).rows[0].cnt;
+        assert.equal(totalSeeded, 45);
+
+        // 1. Rep queries /v1/agent/ask -> exact $104,100 USD + ¥25,000 JPY across 43 visible deals, 0 restricted leaks
+        const repV1 = await j58Http('POST', '/v1/agent/ask', {
+          orgId: j58Org,
+          actorId: 'rep_j58',
+          role: 'rep',
+          body: { question: 'What is our total open pipeline by stage and largest deal?' },
+        });
+        assert.equal(repV1.status, 200, JSON.stringify(repV1.json));
+        assert.equal(repV1.json.pipeline_summary?.completeness?.authoritative, true);
+        assert.equal(repV1.json.pipeline_summary?.openDealCount, 43);
+        const repUsdV1 = repV1.json.pipeline_summary.byCurrency.find((c) => c.currency === 'USD');
+        const repJpyV1 = repV1.json.pipeline_summary.byCurrency.find((c) => c.currency === 'JPY');
+        assert.equal(repUsdV1?.total_cents, 10_410_000);
+        assert.equal(repUsdV1?.max_deal_id, megaDealId);
+        assert.equal(repJpyV1?.total_cents, 25_000);
+        assert.match(repV1.json.answer_markdown, /\$104,100/);
+        assert.match(repV1.json.answer_markdown, /¥25,000/);
+        assert.match(repV1.json.answer_markdown, /Page-2 Enterprise Mega Deal/);
+        assert.doesNotMatch(repV1.json.answer_markdown, /\$350|¥250\b|Founder Secret|\$250,000|\$504,100/);
+
+        // 2. Rep queries /v1/agent/ask/v2 -> multi-currency stage chart separates Proposal (JPY) & Proposal (USD)
+        const repV2 = await j58Http('POST', '/v1/agent/ask/v2', {
+          orgId: j58Org,
+          actorId: 'rep_j58',
+          role: 'rep',
+          body: { question: 'Show open pipeline breakdown by stage' },
+        });
+        assert.equal(repV2.status, 200, JSON.stringify(repV2.json));
+        assert.equal(repV2.json.pipeline_summary?.openDealCount, 43);
+        assert.match(repV2.json.answer_markdown, /\$104,100/);
+        assert.match(repV2.json.answer_markdown, /Proposal: ¥25,000 \+ \$100 \(2 deals\)|Proposal: \$100 \+ ¥25,000 \(2 deals\)/);
+        assert.doesNotMatch(repV2.json.answer_markdown, /\$350|¥250\b|Founder Secret|\$504,100/);
+
+        const chart = repV2.json.artifacts.find((a) => a.id === 'art_pipeline_chart');
+        assert.ok(chart, 'Expected art_pipeline_chart in Ask v2 response');
+        const propJpyBar = chart.series.find((s) => s.label === 'Proposal (JPY)');
+        const propUsdBar = chart.series.find((s) => s.label === 'Proposal (USD)');
+        assert.equal(propJpyBar?.value, 25_000);
+        assert.equal(propJpyBar?.secondary_value, 1);
+        assert.equal(propUsdBar?.value, 10_000);
+        assert.equal(propUsdBar?.secondary_value, 1);
+
+        // 3. Admin sees all 45 deals including restricted owner_only deals ($504,100 USD + ¥25,000 JPY)
+        const adminV1 = await j58Http('POST', '/v1/agent/ask', {
+          orgId: j58Org,
+          actorId: 'usr_j58_founder',
+          role: 'admin',
+          body: { question: 'What is our total open pipeline?' },
+        });
+        assert.equal(adminV1.status, 200, JSON.stringify(adminV1.json));
+        assert.equal(adminV1.json.pipeline_summary?.openDealCount, 45);
+        const adminUsd = adminV1.json.pipeline_summary.byCurrency.find((c) => c.currency === 'USD');
+        assert.equal(adminUsd?.total_cents, 50_410_000);
+
+        return '45 open deals: rep Ask v1/v2=$104,100 USD + ¥25,000 JPY across 43 visible deals (page-2 $100k included, Proposal JPY/USD split, 2 owner_only hidden), admin=45 deals';
+      } finally {
+        await j58Srv.close();
+        activeExtraServers.delete(j58Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 59: R9 P0-4 Canonical SaaS ARR, Renewal Dedupe, Quote Line-Item
+    // Write-Through, JPY Formatting, and Period-Scoped Executive Digest
+    // -------------------------------------------------------------------------
+    await runJourney(59, 'R9 P0-4 Canonical SaaS ARR, renewal dedupe, quote write-through, JPY formatting & period-scoped digest', async () => {
+      const j59Org = `org_j59_${SUFFIX}`;
+      const j59JpyOrg = `org_j59_jpy_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j59Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      await bootstrapWorkspace(appPool, { orgId: j59JpyOrg, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j59Repo = new CrmRepository(appPool);
+      const j59Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j59Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j59Srv);
+      const j59Http = createHttpCaller(j59Srv.baseUrl);
+
+      try {
+        // 1. Won $10,000 one-time implementation deal -> Renewal Radar reports $0 ARR, $10,000 one-time
+        await withOrgTx(appPool, j59Org, async (client) => {
+          const compA = await client.query(
+            `INSERT INTO public.crm_companies (org_id, name, currency, arr_cents, lifecycle_stage)
+             VALUES ($1, 'Impl Only Co J59', 'USD', 0, 'customer') RETURNING id`,
+            [j59Org],
+          );
+          const implDeal = await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, company_id, close_date, won_at)
+             VALUES ($1, 'One-Time Implementation J59', 'sales', 'closed_won', 'won', 1000000, 'USD', 10000, $2, '2026-08-15', '2026-08-15T12:00:00Z')
+             RETURNING id`,
+            [j59Org, compA.rows[0].id],
+          );
+          await client.query(
+            `INSERT INTO public.crm_deal_line_items (org_id, deal_id, name, sku, quantity, unit_price_cents, discount_bps, billing_interval)
+             VALUES ($1, $2, 'Implementation Setup', 'IMPL-59', 1, 1000000, 0, 'one_time')`,
+            [j59Org, implDeal.rows[0].id],
+          );
+        });
+
+        const radarImplOnly = await j59Http('GET', '/v1/analytics/renewals', { orgId: j59Org });
+        assert.equal(radarImplOnly.status, 200, JSON.stringify(radarImplOnly.json));
+        assert.equal(radarImplOnly.json.renewals.active_arr_cents, 0);
+        assert.equal(radarImplOnly.json.renewals.one_time_won_cents, 1_000_000);
+
+        // 2. Two consecutive annual $10,000 wins for the same subscription contract -> $10,000 ARR (NOT $20,000)
+        await withOrgTx(appPool, j59Org, async (client) => {
+          const compB = await client.query(
+            `INSERT INTO public.crm_companies (org_id, name, currency, arr_cents, lifecycle_stage)
+             VALUES ($1, 'Consecutive Renew Co J59', 'USD', 0, 'customer') RETURNING id`,
+            [j59Org],
+          );
+          const w2025 = await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, company_id, subscription_contract_id, close_date, won_at)
+             VALUES ($1, 'Annual Plan 2025', 'sales', 'closed_won', 'won', 1000000, 'USD', 10000, $2, 'sub_j59_core', '2025-02-01', '2025-02-01T12:00:00Z')
+             RETURNING id`,
+            [j59Org, compB.rows[0].id],
+          );
+          const w2026 = await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, company_id, subscription_contract_id, close_date, won_at)
+             VALUES ($1, 'Annual Renewal 2026', 'sales', 'closed_won', 'won', 1000000, 'USD', 10000, $2, 'sub_j59_core', '2026-02-01', '2026-02-01T12:00:00Z')
+             RETURNING id`,
+            [j59Org, compB.rows[0].id],
+          );
+          for (const dId of [w2025.rows[0].id, w2026.rows[0].id]) {
+            await client.query(
+              `INSERT INTO public.crm_deal_line_items (org_id, deal_id, name, sku, quantity, unit_price_cents, discount_bps, billing_interval)
+               VALUES ($1, $2, 'Annual License', 'LIC-59', 1, 1000000, 0, 'annual')`,
+              [j59Org, dId],
+            );
+          }
+        });
+
+        const radarDeduped = await j59Http('GET', '/v1/analytics/renewals', { orgId: j59Org });
+        assert.equal(radarDeduped.status, 200, JSON.stringify(radarDeduped.json));
+        assert.equal(radarDeduped.json.renewals.active_arr_cents, 1_000_000);
+        assert.equal(radarDeduped.json.renewals.one_time_won_cents, 1_000_000);
+
+        // 3. Issue and accept a mixed SaaS quote -> line items write through to crm_deal_line_items & feed Renewal Radar
+        const saasComp = (
+          await j59Http('POST', '/v1/objects/company/records', {
+            orgId: j59Org,
+            body: { name: 'Cascade Mixed SaaS J59', currency: 'USD', arr_cents: 0 },
+          })
+        ).json.record;
+        const saasDeal = (
+          await j59Http('POST', '/v1/objects/deal/records', {
+            orgId: j59Org,
+            body: {
+              title: 'Cascade Mixed SaaS Order J59',
+              stage_slug: 'proposal',
+              amount_cents: 380_000,
+              currency: 'USD',
+              company_id: saasComp.id,
+            },
+          })
+        ).json.record;
+        const quoteRes = await j59Http('POST', `/v1/deals/${saasDeal.id}/quotes`, {
+          orgId: j59Org,
+          body: {
+            title: 'Cascade Mixed SaaS Quote J59',
+            currency: 'USD',
+            recipient_email: 'cfo@cascade-j59.example',
+            line_items: [
+              { name: 'Onboarding Setup', sku: 'ONB-59', quantity: 1, unit_price_cents: 250_000, billing_interval: 'one_time' },
+              { name: 'Core Platform Annual', sku: 'CORE-YR-59', quantity: 1, unit_price_cents: 120_000, billing_interval: 'annual' },
+              { name: 'Analytics Monthly', sku: 'ANL-MO-59', quantity: 1, unit_price_cents: 10_000, billing_interval: 'monthly' },
+            ],
+          },
+        });
+        assert.equal(quoteRes.status, 201, JSON.stringify(quoteRes.json));
+        const quoteId = quoteRes.json.quote.id;
+
+        const issueRes = await j59Http('POST', `/v1/quotes/${quoteId}/decide`, {
+          orgId: j59Org,
+          body: { decision: 'approve', recipient_email: 'cfo@cascade-j59.example' },
+        });
+        assert.equal(issueRes.status, 200, JSON.stringify(issueRes.json));
+        const portalUrl = String(issueRes.json.buyer_room_url ?? '');
+        const quoteToken = decodeURIComponent(portalUrl.split('/q/')[1] ?? '');
+        assert.ok(quoteToken.length > 10, `Expected signed quote portal token in ${portalUrl}`);
+
+        const acceptRes = await j59Http('POST', `/v1/public/quotes/${encodeURIComponent(quoteToken)}/accept`, {
+          unauth: true,
+          body: {
+            signer_name: 'Elena Cho',
+            signer_email: 'cfo@cascade-j59.example',
+            signer_title: 'CFO',
+            mark_deal_won: true,
+          },
+        });
+        assert.equal(acceptRes.status, 200, JSON.stringify(acceptRes.json));
+        assert.equal(acceptRes.json.quote.status, 'accepted');
+
+        const writtenLines = (
+          await withOrgReadQuery(
+            appPool,
+            j59Org,
+            `SELECT sku, billing_interval, unit_price_cents FROM public.crm_deal_line_items WHERE deal_id = $1::uuid ORDER BY created_at ASC`,
+            [saasDeal.id],
+          )
+        ).rows;
+        assert.equal(writtenLines.length, 3);
+        assert.deepEqual(
+          writtenLines.map((r) => ({ sku: r.sku, interval: r.billing_interval, price: Number(r.unit_price_cents) })),
+          [
+            { sku: 'ONB-59', interval: 'one_time', price: 250_000 },
+            { sku: 'CORE-YR-59', interval: 'annual', price: 120_000 },
+            { sku: 'ANL-MO-59', interval: 'monthly', price: 10_000 },
+          ],
+        );
+
+        const radarAfterQuote = await j59Http('GET', '/v1/analytics/renewals', { orgId: j59Org });
+        assert.equal(radarAfterQuote.status, 200, JSON.stringify(radarAfterQuote.json));
+        // Active ARR = $10,000 (deduped annual) + $2,400 ($1,200/yr + 12*$100/mo) = $12,400
+        assert.equal(radarAfterQuote.json.renewals.active_arr_cents, 1_240_000);
+        assert.equal(radarAfterQuote.json.renewals.active_arr_currency, 'USD');
+        // One-time won = $10,000 + $2,500 = $12,500
+        assert.equal(radarAfterQuote.json.renewals.one_time_won_cents, 1_250_000);
+
+        // 4. Period-scoped Executive Digest: 2026-Q3 ($10,000 won) vs 2026-Q4 ($0 won, explicit USD, zero lifetime leak)
+        const q3Digest = await j59Http('POST', '/v1/reports/executive-digest', {
+          orgId: j59Org,
+          body: { quarter: '2026-Q3', currency: 'USD' },
+        });
+        assert.equal(q3Digest.status, 200, JSON.stringify(q3Digest.json));
+        assert.equal(q3Digest.json.digest.currency, 'USD');
+        assert.equal(q3Digest.json.digest.kpis.closed_won_cents, 1_000_000);
+        assert.match(q3Digest.json.digest.headline, /2026-Q3 GTM Review: \$10,000 USD Closed Won/);
+
+        const q4Digest = await j59Http('POST', '/v1/reports/executive-digest', {
+          orgId: j59Org,
+          body: { quarter: '2026-Q4', currency: 'USD' },
+        });
+        assert.equal(q4Digest.status, 200, JSON.stringify(q4Digest.json));
+        assert.equal(q4Digest.json.digest.currency, 'USD');
+        assert.equal(q4Digest.json.digest.kpis.closed_won_cents, 0);
+        assert.match(q4Digest.json.digest.headline, /2026-Q4 GTM Review: \$0 USD Closed Won/);
+        assert.doesNotMatch(q4Digest.json.digest.headline, /\$10,000|\$30,000|Currency unavailable/);
+
+        // 5. JPY ¥25,000 renewal renders as ¥25,000 (never ¥250) in Renewal Radar and Executive Digest
+        await withOrgTx(appPool, j59JpyOrg, async (client) => {
+          const renewalDate = new Date(Date.now() + 15 * 86_400_000).toISOString().slice(0, 10);
+          const jpComp = await client.query(
+            `INSERT INTO public.crm_companies (org_id, name, currency, arr_cents, lifecycle_stage, custom_fields)
+             VALUES ($1, 'Shibuya Cloud J59 KK', 'JPY', 25000, 'customer', $2::jsonb) RETURNING id`,
+            [j59JpyOrg, JSON.stringify({ renewal_date: renewalDate })],
+          );
+          await client.query(
+            `INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, company_id, close_date, won_at)
+             VALUES ($1, 'Shibuya Annual Plan J59', 'sales', 'closed_won', 'won', 25000, 'JPY', 10000, $2, '2026-08-15', '2026-08-15T12:00:00Z')`,
+            [j59JpyOrg, jpComp.rows[0].id],
+          );
+        });
+        const jpyRadar = await j59Http('GET', '/v1/analytics/renewals', { orgId: j59JpyOrg });
+        assert.equal(jpyRadar.status, 200);
+        assert.equal(jpyRadar.json.renewals.active_arr_cents, 25_000);
+        assert.equal(jpyRadar.json.renewals.active_arr_currency, 'JPY');
+
+        const jpyQ4 = await j59Http('POST', '/v1/reports/executive-digest', {
+          orgId: j59JpyOrg,
+          body: { quarter: '2026-Q4', currency: 'JPY' },
+        });
+        assert.equal(jpyQ4.status, 200, JSON.stringify(jpyQ4.json));
+        assert.match(jpyQ4.json.digest.markdown, /¥25,000 ARR/);
+        assert.match(jpyQ4.json.digest.markdown, /¥25,000 at risk/);
+        assert.doesNotMatch(jpyQ4.json.digest.markdown, /¥250\b/);
+
+        const jpyQ3Auto = await j59Http('POST', '/v1/reports/executive-digest', {
+          orgId: j59JpyOrg,
+          body: { quarter: '2026-Q3' },
+        });
+        assert.equal(jpyQ3Auto.status, 200, JSON.stringify(jpyQ3Auto.json));
+        assert.equal(jpyQ3Auto.json.digest.currency, 'JPY');
+        assert.match(jpyQ3Auto.json.digest.headline, /¥25,000 JPY Closed Won/);
+        assert.doesNotMatch(jpyQ3Auto.json.digest.headline, /Unavailable|¥250\b/);
+
+        return 'one-time=$0 ARR, consecutive renewals=$10k deduped, mixed quote write-through->+$2,400 ARR, Q3=$10k vs Q4=$0 isolated, JPY ¥25,000 clean';
+      } finally {
+        await j59Srv.close();
+        activeExtraServers.delete(j59Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 60: R9 P0-5, P1-1..P1-5 Natural-Language Opt-Out, Gmail DRAFT
+    // Exclusion, Apollo Confidence Guard, Atomic Proposal TX, Deterministic
+    // GCal IDs, and Safe Self-Hosted Reply-To/BCC Routing
+    // -------------------------------------------------------------------------
+    await runJourney(60, 'R9 P0-5 & P1-1..P1-5 NL opt-out, Gmail DRAFT skip, Apollo guard, atomic proposal TX, GCal IDs & safe reply-to/BCC', async () => {
+      const j60Org = `org_j60_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j60Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j60Repo = new CrmRepository(appPool);
+      const j60Phase2 = new CrmPhase2Repository(appPool, j60Repo);
+      const j60Wave6 = new CrmWave6Repository(appPool);
+      const j60Ctx = {
+        orgId: j60Org,
+        actorId: 'usr_j60_founder',
+        actorKind: 'person',
+        sourceKind: 'api',
+        role: 'admin',
+      };
+
+      // Crash-injecting repo wrapper for atomic internal proposal TX proof
+      let failNextTaskCreate = true;
+      const crashingRepo = Object.create(j60Repo);
+      crashingRepo.createTask = async (actorArg, inputArg) => {
+        const created = await j60Repo.createTask(actorArg, inputArg);
+        if (failNextTaskCreate) {
+          failNextTaskCreate = false;
+          throw new Error('J60_SIMULATED_CRASH_AFTER_CREATE_TASK');
+        }
+        return created;
+      };
+
+      const selfHostedMail = createStubMailTransport('resend');
+      const selfHostedSrv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: crashingRepo,
+          mail: selfHostedMail,
+          mailFrom: 'sales@acme-j60.example',
+          replyToDomain: null,
+          allowArchwayHostedReplyDomain: false,
+        }).app,
+      );
+      activeExtraServers.add(selfHostedSrv);
+      const selfHostedHttp = createHttpCaller(selfHostedSrv.baseUrl);
+
+      const badDomainMail = createStubMailTransport('resend');
+      const badDomainSrv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j60Repo,
+          mail: badDomainMail,
+          mailFrom: 'sales@acme-j60.example',
+          replyToDomain: 'inbound.crm.archwayai.com',
+          allowArchwayHostedReplyDomain: false,
+        }).app,
+      );
+      activeExtraServers.add(badDomainSrv);
+      const badDomainHttp = createHttpCaller(badDomainSrv.baseUrl);
+
+      const hostedMail = createStubMailTransport('resend');
+      const hostedSrv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j60Repo,
+          mail: hostedMail,
+          mailFrom: 'quotes@crm.archwayai.com',
+          replyToDomain: 'inbound.crm.archwayai.com',
+          allowArchwayHostedReplyDomain: true,
+        }).app,
+      );
+      activeExtraServers.add(hostedSrv);
+      const hostedHttp = createHttpCaller(hostedSrv.baseUrl);
+
+      try {
+        // 1. P0-5 + P1-1: Natural-language opt-out compliance + Gmail DRAFT exclusion
+        const founder = (
+          await selfHostedHttp('POST', '/v1/objects/person/records', {
+            orgId: j60Org,
+            body: { first_name: 'Founder', last_name: 'J60', email: 'founder@acme-j60.example', consent_state: 'granted' },
+          })
+        ).json.record;
+        const optOutSpecs = [
+          { email: 'stop-thanks@j60.example', body: 'Please stop. Thanks!' },
+          { email: 'remove-list@j60.example', body: 'Please remove us from your mailing list' },
+          { email: 'no-more-emails@j60.example', body: 'I do not want to receive any more emails' },
+        ];
+        const mb = await j60Phase2.createMailbox(j60Ctx, {
+          email_address: 'founder@acme-j60.example',
+          provider: 'gmail',
+          connect_binding_ref: 'env:J60_GMAIL',
+          privacy_tier: 'full_content',
+          daily_send_cap: 50,
+        });
+        await withOrgTx(appPool, j60Org, (client) =>
+          client.query(`UPDATE public.crm_mailboxes SET cursor_json = '{"historyId":"100"}'::jsonb WHERE id = $1::uuid`, [mb.id]),
+        );
+
+        const optRuns = [];
+        for (const spec of optOutSpecs) {
+          const p = (
+            await selfHostedHttp('POST', '/v1/objects/person/records', {
+              orgId: j60Org,
+              body: { first_name: 'Buyer', email: spec.email, consent_state: 'granted' },
+            })
+          ).json.record;
+          const run = await enrollRepCadence(
+            { pool: appPool, repo: j60Repo, phase2: j60Phase2 },
+            j60Ctx,
+            {
+              cadence_slug: `j60_seq_${spec.email.split('@')[0].replace(/[^a-z0-9]+/g, '_')}`,
+              mailbox_id: String(mb.id),
+              person_id: p.id,
+              steps: [{ delay_hours: 1, subject: 'Hi', body_text: 'Checking in' }],
+            },
+          );
+          optRuns.push({ ...spec, personId: p.id, runId: String(run.id) });
+        }
+        const ambigBuyer = (
+          await selfHostedHttp('POST', '/v1/objects/person/records', {
+            orgId: j60Org,
+            body: { first_name: 'Ambig', email: 'ambig@j60.example', consent_state: 'granted' },
+          })
+        ).json.record;
+
+        const mkGmailMsg = (id, threadId, labels, from, to, subject, body) =>
+          new Response(
+            JSON.stringify({
+              id,
+              threadId,
+              labelIds: labels,
+              snippet: body,
+              internalDate: String(Date.parse('2027-01-01T16:00:00Z')),
+              payload: {
+                mimeType: 'text/plain',
+                body: { data: Buffer.from(body, 'utf8').toString('base64url') },
+                headers: [
+                  { name: 'From', value: from },
+                  { name: 'To', value: to },
+                  { name: 'Subject', value: subject },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+
+        const j60Gmail = new GmailWorkspaceAdapter({
+          retryBaseDelayMs: 0,
+          fetch: async (url) => {
+            const u = String(url);
+            if (u.includes('/users/me/history')) {
+              return new Response(
+                JSON.stringify({
+                  historyId: '300',
+                  history: [
+                    {
+                      messagesAdded: [
+                        { message: { id: 'j60_draft', threadId: 'thr_0' } },
+                        { message: { id: 'j60_opt_0', threadId: 'thr_1' } },
+                        { message: { id: 'j60_opt_1', threadId: 'thr_2' } },
+                        { message: { id: 'j60_opt_2', threadId: 'thr_3' } },
+                        { message: { id: 'j60_ambig', threadId: 'thr_4' } },
+                      ],
+                    },
+                  ],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            if (u.includes('j60_draft')) {
+              return mkGmailMsg('j60_draft', 'thr_0', ['DRAFT'], 'founder@acme-j60.example', 'stop-thanks@j60.example', 'Draft', 'Please unsubscribe me');
+            }
+            for (let i = 0; i < optOutSpecs.length; i += 1) {
+              if (u.includes(`j60_opt_${i}`)) {
+                return mkGmailMsg(`j60_opt_${i}`, `thr_${i + 1}`, ['INBOX'], optOutSpecs[i].email, 'founder@acme-j60.example', 'Re: Hi', optOutSpecs[i].body);
+              }
+            }
+            if (u.includes('j60_ambig')) {
+              return mkGmailMsg('j60_ambig', 'thr_4', ['INBOX'], 'ambig@j60.example', 'founder@acme-j60.example', 'Re: Hi', "Not sure why I'm on this list");
+            }
+            return new Response('not found', { status: 404 });
+          },
+        });
+
+        const sweep = await runOrgMailboxSyncSweep(
+          {
+            pool: appPool,
+            repo: j60Repo,
+            phase2: j60Phase2,
+            adapters: { gmail: j60Gmail },
+            resolveConnectToken: async () => 'tok_j60_gmail',
+          },
+          j60Org,
+        );
+        assert.equal(sweep.errors.length, 0, JSON.stringify(sweep.errors));
+        assert.equal(sweep.messagesSynced, 4, 'Gmail DRAFT must be excluded; 4 real inbound replies synced');
+        assert.equal((await checkEmailSuppression(appPool, j60Org, 'founder@acme-j60.example')).suppressed, false);
+        assert.equal((await j60Repo.getRecord(j60Ctx, 'person', founder.id)).record.consent_state, 'granted');
+
+        for (const item of optRuns) {
+          assert.equal((await checkEmailSuppression(appPool, j60Org, item.email)).suppressed, true, `Expected ${item.email} suppressed`);
+          const runRow = (
+            await withOrgReadQuery(appPool, j60Org, `SELECT status FROM public.crm_cadence_runs WHERE id = $1::uuid`, [item.runId])
+          ).rows[0];
+          assert.equal(runRow.status, 'stopped_consent');
+        }
+        const ambigProps = (
+          await withOrgReadQuery(
+            appPool,
+            j60Org,
+            `SELECT kind, intent, status FROM public.crm_agent_proposals WHERE person_id = $1::uuid`,
+            [ambigBuyer.id],
+          )
+        ).rows;
+        assert.equal(ambigProps.length, 1);
+        assert.equal(ambigProps[0].kind, 'opt_out_compliance');
+        assert.equal(ambigProps[0].intent, 'opt_out_review');
+
+        // 2. P1-2: Apollo apollo_id conflict + low match_confidence + low email_confidence (< 0.5) guards
+        const apolloConflict = await enrichApolloProspects({
+          apiKey: 'apollo-j60-key',
+          targets: [
+            {
+              person_id: founder.id,
+              apollo_id: 'ap_j60_conflict',
+              first_name: 'Sam',
+              last_name: 'Smith',
+              domain: 'a-j60.example',
+            },
+            {
+              person_id: ambigBuyer.id,
+              apollo_id: 'ap_j60_lowmatch',
+              first_name: 'Ambig',
+              last_name: 'Buyer',
+              domain: 'j60.example',
+            },
+            {
+              person_id: ambigBuyer.id,
+              apollo_id: 'ap_j60_lowemail',
+              first_name: 'Ambig',
+              last_name: 'Buyer',
+              domain: 'j60.example',
+            },
+          ],
+          fetchImpl: async (_url, init) => {
+            const payload = JSON.parse(String(init?.body ?? '{}'));
+            const details = Array.isArray(payload.details) ? payload.details : [payload];
+            const matches = details.map((d) => {
+              if (d.id === 'ap_j60_conflict') {
+                return {
+                  id: 'ap_j60_conflict',
+                  first_name: 'Bob',
+                  last_name: 'Jones',
+                  email: 'bob@b-j60.example',
+                  match_confidence: 'high',
+                  email_confidence: 0.95,
+                  organization: { primary_domain: 'b-j60.example' },
+                };
+              }
+              if (d.id === 'ap_j60_lowmatch') {
+                return {
+                  id: 'ap_j60_lowmatch',
+                  first_name: 'Ambig',
+                  last_name: 'Buyer',
+                  email: 'ambig@j60.example',
+                  match_confidence: 'low',
+                  email_confidence: 0.35,
+                  organization: { primary_domain: 'j60.example' },
+                };
+              }
+              return {
+                id: 'ap_j60_lowemail',
+                first_name: 'Ambig',
+                last_name: 'Buyer',
+                email: 'guess@j60.example',
+                email_status: 'extrapolated',
+                match_confidence: 'high',
+                email_confidence: 0.35,
+                organization: { primary_domain: 'j60.example' },
+              };
+            });
+            return new Response(JSON.stringify({ matches }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        });
+        assert.equal(apolloConflict.matches[0].matched, false);
+        assert.equal(apolloConflict.matches[0].disposition, 'conflicting');
+        assert.equal(apolloConflict.matches[0].email, null);
+        assert.equal(apolloConflict.matches[1].matched, false);
+        assert.equal(apolloConflict.matches[1].disposition, 'low_confidence');
+        assert.equal(apolloConflict.matches[1].email, null);
+        assert.equal(apolloConflict.matches[2].email, null);
+        assert.equal(apolloConflict.matches[2].provenance.low_confidence_email_withheld, true);
+
+        // 3. P1-3: Atomic internal proposal TX rollback + clean retry + stage_move commit
+        const j60Company = (
+          await selfHostedHttp('POST', '/v1/objects/company/records', {
+            orgId: j60Org,
+            body: { name: 'Atomic Proposal Co J60', domain: 'atomic-j60.example' },
+          })
+        ).json.record;
+        const deal = (
+          await selfHostedHttp('POST', '/v1/objects/deal/records', {
+            orgId: j60Org,
+            body: {
+              title: 'Atomic Proposal Deal J60',
+              stage_slug: 'discovery',
+              amount_cents: 500_000,
+              currency: 'USD',
+              company_id: j60Company.id,
+              close_date: '2027-06-30',
+            },
+          })
+        ).json.record;
+        await j60Repo.createLink(j60Ctx, {
+          relation_slug: 'deal_buying_committee',
+          source_object_slug: 'deal',
+          source_record_id: deal.id,
+          target_object_slug: 'person',
+          target_record_id: founder.id,
+          role: 'champion',
+        });
+        const uniqueTaskTitle = `J60 Atomic Task ${SUFFIX}`;
+        const taskProp = await j60Wave6.createAgentProposal(j60Ctx, {
+          kind: 'create_task',
+          intent: 'ask_agent_create_task',
+          confidenceBps: 9000,
+          risk: 'standard',
+          objectSlug: 'deal',
+          recordId: deal.id,
+          dealId: deal.id,
+          headline: uniqueTaskTitle,
+          rationale: 'Atomic single-TX verification.',
+          payload: { object_slug: 'deal', record_id: deal.id, title: uniqueTaskTitle, priority: 'high' },
+        });
+        const crashedTask = await selfHostedHttp('POST', `/v1/agent-proposals/${taskProp.id}/decide`, {
+          orgId: j60Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(crashedTask.status, 500);
+        const taskCntAfterCrash = (
+          await withOrgReadQuery(appPool, j60Org, `SELECT count(*)::int AS cnt FROM public.crm_tasks WHERE title = $1`, [uniqueTaskTitle])
+        ).rows[0].cnt;
+        assert.equal(taskCntAfterCrash, 0, 'Rolled-back TX must leave 0 tasks');
+        const propAfterCrash = (
+          await withOrgReadQuery(appPool, j60Org, `SELECT status FROM public.crm_agent_proposals WHERE id = $1::uuid`, [taskProp.id])
+        ).rows[0];
+        assert.equal(propAfterCrash.status, 'pending');
+
+        const retriedTask = await selfHostedHttp('POST', `/v1/agent-proposals/${taskProp.id}/decide`, {
+          orgId: j60Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(retriedTask.status, 200, JSON.stringify(retriedTask.json));
+        assert.equal(retriedTask.json.status, 'executed');
+        const taskCntAfterRetry = (
+          await withOrgReadQuery(appPool, j60Org, `SELECT count(*)::int AS cnt FROM public.crm_tasks WHERE title = $1`, [uniqueTaskTitle])
+        ).rows[0].cnt;
+        assert.equal(taskCntAfterRetry, 1);
+
+        const stageProp = await j60Wave6.createAgentProposal(j60Ctx, {
+          kind: 'stage_move',
+          intent: 'ask_agent_stage_move',
+          confidenceBps: 9000,
+          risk: 'standard',
+          objectSlug: 'deal',
+          recordId: deal.id,
+          dealId: deal.id,
+          headline: 'Move J60 deal to proposal',
+          rationale: 'Buyer requested formal quote.',
+          payload: { deal_id: deal.id, stage_slug: 'proposal' },
+        });
+        const stageDecide = await selfHostedHttp('POST', `/v1/agent-proposals/${stageProp.id}/decide`, {
+          orgId: j60Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(stageDecide.status, 200, JSON.stringify(stageDecide.json));
+        assert.equal(stageDecide.json.deal.stage_slug, 'proposal');
+        const stageReplay = await selfHostedHttp('POST', `/v1/agent-proposals/${stageProp.id}/decide`, {
+          orgId: j60Org,
+          body: { decision: 'approve' },
+        });
+        assert.equal(stageReplay.status, 409);
+        assert.equal(stageReplay.json.error.code, 'PROPOSAL_ALREADY_DECIDED');
+
+        // 4. P1-4: Deterministic RFC 2938 base32hex Google Calendar event ID + 409 reconciliation
+        const bookingId = randomUUID();
+        const expectedGcalId = computeDeterministicGoogleCalendarEventId(j60Org, bookingId);
+        assert.match(expectedGcalId, /^[a-v0-9]{5,1024}$/);
+        const gcalEvents = new Map();
+        let listBarrierCount = 0;
+        let releaseGcalBarrier;
+        const gcalBarrier = new Promise((resolve) => {
+          releaseGcalBarrier = resolve;
+        });
+        const raceGcal = new GoogleCalendarAdapter({
+          baseUrl: 'https://gcal.j60.test/calendar/v3',
+          fetch: async (url, init) => {
+            const u = String(url);
+            const method = (init?.method ?? 'GET').toUpperCase();
+            if (method === 'GET' && u.includes('privateExtendedProperty=')) {
+              listBarrierCount += 1;
+              if (listBarrierCount === 2) releaseGcalBarrier();
+              await gcalBarrier;
+              return new Response(JSON.stringify({ items: [] }), { status: 200 });
+            }
+            if (method === 'POST' && u.includes('/events?')) {
+              const body = JSON.parse(String(init?.body ?? '{}'));
+              assert.equal(body.id, expectedGcalId);
+              if (gcalEvents.has(body.id)) {
+                return new Response(JSON.stringify({ error: { code: 409, message: 'already exists' } }), { status: 409 });
+              }
+              const created = {
+                id: body.id,
+                status: 'confirmed',
+                htmlLink: `https://calendar.google.com/event?eid=${body.id}`,
+                hangoutLink: 'https://meet.google.com/j60-r9c-id1',
+              };
+              gcalEvents.set(body.id, created);
+              return new Response(JSON.stringify(created), { status: 200 });
+            }
+            if (method === 'GET' && u.endsWith(`/events/${encodeURIComponent(expectedGcalId)}`)) {
+              return new Response(JSON.stringify(gcalEvents.get(expectedGcalId)), { status: 200 });
+            }
+            return new Response('unexpected', { status: 404 });
+          },
+        });
+        const gcalReq = {
+          orgId: j60Org,
+          bookingId,
+          calendarEmail: 'founder@acme-j60.example',
+          summary: 'J60 Renewal Sync',
+          startAt: '2027-04-02T16:00:00Z',
+          endAt: '2027-04-02T16:30:00Z',
+          attendeeEmail: 'ambig@j60.example',
+          attendeeName: 'Ambig Buyer',
+          createConferenceLink: true,
+        };
+        const [cal1, cal2] = await Promise.all([
+          raceGcal.createEvent(gcalReq, { accessToken: 'tok_j60_gcal' }),
+          raceGcal.createEvent(gcalReq, { accessToken: 'tok_j60_gcal' }),
+        ]);
+        assert.equal(gcalEvents.size, 1);
+        assert.equal(cal1.externalEventId, expectedGcalId);
+        assert.equal(cal2.externalEventId, expectedGcalId);
+        assert.equal(cal1.meetingJoinUrl, cal2.meetingJoinUrl);
+
+        // 5. P1-5: Safe self-hosted reply-to/BCC fallback (omits unconfigured inbound.crm.archwayai.com) vs hosted mode
+        for (const [label, caller, transport] of [
+          ['null-domain', selfHostedHttp, selfHostedMail],
+          ['selfhosted-archway-domain', badDomainHttp, badDomainMail],
+        ]) {
+          const compose = await caller('POST', `/v1/objects/deal/records/${deal.id}/compose-email`, {
+            orgId: j60Org,
+            body: { to_email: 'ambig@j60.example', subject: `Check ${label}`, text: 'Checking reply-to fallback.' },
+          });
+          assert.equal(compose.status, 201, `${label}: ${JSON.stringify(compose.json)}`);
+          assert.equal(compose.json.replyTo, 'sales@acme-j60.example');
+          assert.equal(transport.sent.at(-1).replyTo, 'sales@acme-j60.example');
+
+          const mbox = await caller('POST', '/v1/mailboxes', {
+            orgId: j60Org,
+            body: { email_address: `bcc-${label}@acme-j60.example`, provider: 'bcc', privacy_tier: 'metadata_only' },
+          });
+          assert.equal(mbox.status, 201, `${label}: ${JSON.stringify(mbox.json)}`);
+          assert.equal(mbox.json.bcc_address, undefined, `${label} must omit bcc_address`);
+          const intStatus = await caller('GET', '/v1/integrations/status', { orgId: j60Org });
+          assert.equal(intStatus.status, 200);
+          assert.equal(intStatus.json.mail_transport.reply_to_domain, null);
+          assert.equal(intStatus.json.mail_transport.cloudflare_bcc_ready, false);
+        }
+
+        const hostedCompose = await hostedHttp('POST', `/v1/objects/deal/records/${deal.id}/compose-email`, {
+          orgId: j60Org,
+          body: { to_email: 'ambig@j60.example', subject: 'Hosted reply-to', text: 'Hosted signed routing.' },
+        });
+        assert.equal(hostedCompose.status, 201, JSON.stringify(hostedCompose.json));
+        assert.ok(hostedMail.sent.at(-1).replyTo.endsWith('@inbound.crm.archwayai.com'));
+        assert.deepEqual(verifySignedRecordReplyTo(hostedMail.sent.at(-1).replyTo, appConfigBase.replySigningSecret), {
+          ok: true,
+          orgId: j60Org,
+          targetKind: 'deal',
+          recordId: deal.id,
+        });
+        const hostedMbox = await hostedHttp('POST', '/v1/mailboxes', {
+          orgId: j60Org,
+          body: { email_address: 'bcc-hosted-j60@crm.archwayai.com', provider: 'bcc', privacy_tier: 'metadata_only' },
+        });
+        assert.equal(hostedMbox.status, 201, JSON.stringify(hostedMbox.json));
+        assert.ok(hostedMbox.json.bcc_address?.endsWith('@inbound.crm.archwayai.com'));
+        assert.deepEqual(verifySignedBccAddress(hostedMbox.json.bcc_address, appConfigBase.replySigningSecret), {
+          ok: true,
+          orgId: j60Org,
+          mailboxId: hostedMbox.json.mailbox.id,
+        });
+
+        return '3 NL opt-outs suppressed + Gmail DRAFT skipped, Apollo conflict+low_confidence blocked, atomic proposal TX rollback+retry=1 task, GCal 409 race=1 event, self-hosted reply-to/BCC safe';
+      } finally {
+        await hostedSrv.close();
+        activeExtraServers.delete(hostedSrv);
+        await badDomainSrv.close();
+        activeExtraServers.delete(badDomainSrv);
+        await selfHostedSrv.close();
+        activeExtraServers.delete(selfHostedSrv);
       }
     });
 
