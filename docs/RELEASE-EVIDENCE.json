@@ -25,11 +25,11 @@
       "live_third_party_provider_accounts": "pending_operator_gate"
     }
   },
-  "migrations_count": 38,
-  "migrations_sha256": "9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b",
-  "migrations_range": "0001..0038",
-  "rls_tenant_tables": 103,
-  "public_tables": 104,
+  "migrations_count": 40,
+  "migrations_sha256": "3caccd4a5b3bc809eefde2708b9eab42351cd03673872daee6d6d1f8eea55078",
+  "migrations_range": "0001..0040",
+  "rls_tenant_tables": 111,
+  "public_tables": 112,
   "openapi": {
     "paths": 314,
     "operations": 377,

@@ -258,6 +258,8 @@ CREATE TABLE public.crm_activities (
     occurred_at timestamp with time zone DEFAULT now() NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     helpdesk_ticket_json jsonb,
+    source_vendor text,
+    source_external_id text,
     CONSTRAINT crm_activities_actor_kind_check CHECK ((actor_kind = ANY (ARRAY['person'::text, 'agent'::text, 'flow'::text, 'sync'::text, 'buyer'::text]))),
     CONSTRAINT crm_activities_kind_check CHECK ((kind = ANY (ARRAY['email'::text, 'meeting'::text, 'call'::text, 'note'::text, 'task_done'::text, 'stage_change'::text, 'quote_sent'::text, 'deal_won'::text, 'commerce_order'::text, 'helpdesk_ticket'::text, 'ledger_receipt'::text]))),
     CONSTRAINT crm_activities_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
@@ -277,6 +279,18 @@ COMMENT ON TABLE public.crm_activities IS 'Timeline events (emails, meetings, ca
 --
 
 COMMENT ON COLUMN public.crm_activities.helpdesk_ticket_json IS 'Helpdesk ticket_id, priority and status at sync time. NULL for legacy or other activities.';
+
+--
+-- Name: COLUMN crm_activities.source_vendor; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_activities.source_vendor IS 'External CRM vendor slug for migrated activities (e.g., hubspot, salesforce, attio) enabling idempotent re-import deduplication.';
+
+--
+-- Name: COLUMN crm_activities.source_external_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_activities.source_external_id IS 'Vendor-scoped external identifier for migrated activities paired with source_vendor.';
 
 --
 -- Name: crm_agent_ask_sessions; Type: TABLE; Schema: public; Owner: -
@@ -1607,6 +1621,9 @@ CREATE TABLE public.crm_import_manifest_rows (
     error_code text,
     error_message text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    before_snapshot_json jsonb,
+    record_updated_at_after timestamp with time zone,
+    reverted_at timestamp with time zone,
     CONSTRAINT crm_import_manifest_rows_chunk_index_check CHECK (((chunk_index IS NULL) OR (chunk_index >= 0))),
     CONSTRAINT crm_import_manifest_rows_disposition_check CHECK ((disposition = ANY (ARRAY['created'::text, 'updated'::text, 'matched_unchanged'::text, 'consolidated_duplicate'::text, 'rejected'::text, 'skipped'::text, 'unconfirmed'::text]))),
     CONSTRAINT crm_import_manifest_rows_error_code_check CHECK (((error_code IS NULL) OR (length(error_code) <= 80))),
@@ -1644,13 +1661,15 @@ CREATE TABLE public.crm_import_manifests (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     rest_idempotency_key text,
+    rolled_back_at timestamp with time zone,
+    rolled_back_by text,
     CONSTRAINT crm_import_manifests_chunk_size_check CHECK (((chunk_size >= 1) AND (chunk_size <= 1000))),
     CONSTRAINT crm_import_manifests_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
     CONSTRAINT crm_import_manifests_file_sha256_check CHECK ((file_sha256 ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT crm_import_manifests_object_slug_check CHECK ((object_slug ~ '^[a-z][a-z0-9_]{1,62}$'::text)),
     CONSTRAINT crm_import_manifests_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_import_manifests_rest_idempotency_key_len_check CHECK (((rest_idempotency_key IS NULL) OR ((length(rest_idempotency_key) >= 1) AND (length(rest_idempotency_key) <= 128)))),
-    CONSTRAINT crm_import_manifests_status_check CHECK ((status = ANY (ARRAY['running'::text, 'completed'::text, 'partial'::text, 'failed'::text]))),
+    CONSTRAINT crm_import_manifests_status_check CHECK ((status = ANY (ARRAY['running'::text, 'completed'::text, 'partial'::text, 'failed'::text, 'rolled_back'::text]))),
     CONSTRAINT crm_import_manifests_total_chunks_check CHECK ((total_chunks >= 0)),
     CONSTRAINT crm_import_manifests_total_source_rows_check CHECK ((total_source_rows >= 0)),
     CONSTRAINT crm_import_manifests_unique_field_check CHECK ((unique_field ~ '^[a-z][a-z0-9_]{0,62}$'::text))
@@ -1731,6 +1750,7 @@ CREATE TABLE public.crm_list_entries (
     entry_values_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     added_by text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT crm_list_entries_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text))
 );
 
@@ -1753,6 +1773,10 @@ CREATE TABLE public.crm_lists (
     name text NOT NULL,
     target_object_slug text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    description text,
+    attributes_schema_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_lists_attributes_schema_json_check CHECK ((jsonb_typeof(attributes_schema_json) = 'array'::text)),
     CONSTRAINT crm_lists_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_lists_slug_check CHECK ((slug ~ '^[a-z][a-z0-9_]{1,62}$'::text))
 );
@@ -1829,6 +1853,56 @@ ALTER TABLE ONLY public.crm_local_warrants FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_local_warrants IS 'Single-use target-bound Action Ledger warrants and pending approvals persisted locally for standalone self-hosting.';
 
 --
+-- Name: crm_mailbox_backfill_jobs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_mailbox_backfill_jobs (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    mailbox_id uuid NOT NULL,
+    provider text NOT NULL,
+    status text DEFAULT 'queued'::text NOT NULL,
+    window_days integer NOT NULL,
+    anchor_at timestamp with time zone NOT NULL,
+    since_at timestamp with time zone NOT NULL,
+    max_messages integer DEFAULT 5000 NOT NULL,
+    checkpoint_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    pages_processed integer DEFAULT 0 NOT NULL,
+    messages_scanned integer DEFAULT 0 NOT NULL,
+    messages_imported integer DEFAULT 0 NOT NULL,
+    messages_deduped integer DEFAULT 0 NOT NULL,
+    contacts_matched integer DEFAULT 0 NOT NULL,
+    retry_after_at timestamp with time zone,
+    last_error text,
+    started_at timestamp with time zone,
+    completed_at timestamp with time zone,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_mailbox_backfill_jobs_checkpoint_json_check CHECK ((jsonb_typeof(checkpoint_json) = 'object'::text)),
+    CONSTRAINT crm_mailbox_backfill_jobs_contacts_matched_check CHECK ((contacts_matched >= 0)),
+    CONSTRAINT crm_mailbox_backfill_jobs_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
+    CONSTRAINT crm_mailbox_backfill_jobs_max_messages_check CHECK (((max_messages >= 1) AND (max_messages <= 100000))),
+    CONSTRAINT crm_mailbox_backfill_jobs_messages_deduped_check CHECK ((messages_deduped >= 0)),
+    CONSTRAINT crm_mailbox_backfill_jobs_messages_imported_check CHECK ((messages_imported >= 0)),
+    CONSTRAINT crm_mailbox_backfill_jobs_messages_scanned_check CHECK ((messages_scanned >= 0)),
+    CONSTRAINT crm_mailbox_backfill_jobs_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_mailbox_backfill_jobs_pages_processed_check CHECK ((pages_processed >= 0)),
+    CONSTRAINT crm_mailbox_backfill_jobs_provider_check CHECK ((provider = ANY (ARRAY['gmail'::text, 'm365'::text, 'imap_smtp'::text]))),
+    CONSTRAINT crm_mailbox_backfill_jobs_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'paused'::text, 'completed'::text, 'failed'::text, 'cancelled'::text]))),
+    CONSTRAINT crm_mailbox_backfill_jobs_window_bounds_check CHECK ((anchor_at >= since_at)),
+    CONSTRAINT crm_mailbox_backfill_jobs_window_days_check CHECK (((window_days >= 1) AND (window_days <= 3650)))
+);
+
+ALTER TABLE ONLY public.crm_mailbox_backfill_jobs FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_mailbox_backfill_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_mailbox_backfill_jobs IS 'Resumable historical mailbox backfill jobs bounded by window_days and max_messages with single-active-job fencing per mailbox.';
+
+--
 -- Name: crm_mailbox_daily_sends; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1849,6 +1923,44 @@ ALTER TABLE ONLY public.crm_mailbox_daily_sends FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_mailbox_daily_sends IS 'Atomic per-organization, per-mailbox UTC daily outbound send cap reservation counters shared across concurrent API and worker processes.';
+
+--
+-- Name: crm_mailbox_reply_probes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_mailbox_reply_probes (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    mailbox_id uuid NOT NULL,
+    probe_token_hash text NOT NULL,
+    reply_to_address text NOT NULL,
+    target_address text NOT NULL,
+    outbound_message_id text,
+    outbound_rfc_message_id text,
+    status text DEFAULT 'pending_send'::text NOT NULL,
+    checks_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    error_code text,
+    error_detail text,
+    sent_at timestamp with time zone,
+    verified_at timestamp with time zone,
+    expires_at timestamp with time zone NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_mailbox_reply_probes_checks_json_check CHECK ((jsonb_typeof(checks_json) = 'object'::text)),
+    CONSTRAINT crm_mailbox_reply_probes_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
+    CONSTRAINT crm_mailbox_reply_probes_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_mailbox_reply_probes_reply_to_address_check CHECK (((length(btrim(reply_to_address)) >= 3) AND (length(btrim(reply_to_address)) <= 320))),
+    CONSTRAINT crm_mailbox_reply_probes_status_check CHECK ((status = ANY (ARRAY['pending_send'::text, 'sent_awaiting_reply'::text, 'verified_round_trip'::text, 'outbound_only_verified'::text, 'failed'::text]))),
+    CONSTRAINT crm_mailbox_reply_probes_target_address_check CHECK (((length(btrim(target_address)) >= 3) AND (length(btrim(target_address)) <= 320)))
+);
+
+ALTER TABLE ONLY public.crm_mailbox_reply_probes FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_mailbox_reply_probes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_mailbox_reply_probes IS 'End-to-end outbound and inbound reply-routing verification probes storing hashed probe tokens, transport checks, and round-trip timestamps.';
 
 --
 -- Name: crm_mailbox_sync_events; Type: TABLE; Schema: public; Owner: -
@@ -1993,6 +2105,111 @@ ALTER TABLE ONLY public.crm_meeting_preps FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_meeting_preps IS 'Generated pre-meeting briefs per booking or record retaining user corrections across regenerations.';
+
+--
+-- Name: crm_migration_job_chunks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_migration_job_chunks (
+    org_id text NOT NULL,
+    job_id uuid NOT NULL,
+    entity_type text NOT NULL,
+    chunk_index integer NOT NULL,
+    file_sha256 text NOT NULL,
+    row_start integer NOT NULL,
+    row_count integer NOT NULL,
+    payload_csv text NOT NULL,
+    status text DEFAULT 'staged'::text NOT NULL,
+    committed_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_migration_job_chunks_chunk_index_check CHECK ((chunk_index >= 0)),
+    CONSTRAINT crm_migration_job_chunks_entity_type_check CHECK ((entity_type = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text, 'activity'::text, 'list'::text]))),
+    CONSTRAINT crm_migration_job_chunks_file_sha256_check CHECK ((file_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT crm_migration_job_chunks_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_migration_job_chunks_row_count_check CHECK ((row_count >= 0)),
+    CONSTRAINT crm_migration_job_chunks_row_start_check CHECK ((row_start >= 0)),
+    CONSTRAINT crm_migration_job_chunks_status_check CHECK ((status = ANY (ARRAY['staged'::text, 'committed'::text, 'rolled_back'::text, 'failed'::text])))
+);
+
+ALTER TABLE ONLY public.crm_migration_job_chunks FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_migration_job_chunks; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_migration_job_chunks IS 'Staged CSV chunks for resumable multi-entity Migration v2 jobs keyed by (org_id, job_id, entity_type, chunk_index).';
+
+--
+-- Name: crm_migration_job_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_migration_job_items (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    job_id uuid NOT NULL,
+    entity_type text NOT NULL,
+    action text NOT NULL,
+    record_id uuid,
+    source_row_number integer,
+    source_external_id text,
+    before_snapshot_json jsonb,
+    record_updated_at_after timestamp with time zone,
+    reverted_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_migration_job_items_action_check CHECK ((action = ANY (ARRAY['created'::text, 'updated'::text, 'skipped'::text, 'rejected'::text, 'orphaned'::text]))),
+    CONSTRAINT crm_migration_job_items_entity_type_check CHECK ((entity_type = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text, 'activity'::text, 'task'::text, 'record_link'::text, 'list'::text, 'list_entry'::text, 'custom_field'::text]))),
+    CONSTRAINT crm_migration_job_items_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_migration_job_items_source_row_number_check CHECK (((source_row_number IS NULL) OR (source_row_number >= 1)))
+);
+
+ALTER TABLE ONLY public.crm_migration_job_items FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_migration_job_items; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_migration_job_items IS 'Per-record Migration v2 execution ledger storing source provenance, pre-mutation snapshots, and rollback status for safe reversal.';
+
+--
+-- Name: crm_migration_jobs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_migration_jobs (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    source text NOT NULL,
+    status text DEFAULT 'staging'::text NOT NULL,
+    options_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    file_hashes_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    before_totals_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    after_totals_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    reconciliation_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    orphaned_associations_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    created_by text NOT NULL,
+    committed_at timestamp with time zone,
+    rolled_back_at timestamp with time zone,
+    rolled_back_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_migration_jobs_after_totals_json_check CHECK ((jsonb_typeof(after_totals_json) = 'object'::text)),
+    CONSTRAINT crm_migration_jobs_before_totals_json_check CHECK ((jsonb_typeof(before_totals_json) = 'object'::text)),
+    CONSTRAINT crm_migration_jobs_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
+    CONSTRAINT crm_migration_jobs_file_hashes_json_check CHECK ((jsonb_typeof(file_hashes_json) = 'object'::text)),
+    CONSTRAINT crm_migration_jobs_options_json_check CHECK ((jsonb_typeof(options_json) = 'object'::text)),
+    CONSTRAINT crm_migration_jobs_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_migration_jobs_orphaned_associations_json_check CHECK ((jsonb_typeof(orphaned_associations_json) = 'array'::text)),
+    CONSTRAINT crm_migration_jobs_reconciliation_json_check CHECK ((jsonb_typeof(reconciliation_json) = 'object'::text)),
+    CONSTRAINT crm_migration_jobs_source_check CHECK ((source = ANY (ARRAY['salesforce'::text, 'hubspot'::text, 'folk'::text, 'attio'::text, 'apollo'::text, 'generic'::text]))),
+    CONSTRAINT crm_migration_jobs_status_check CHECK ((status = ANY (ARRAY['staging'::text, 'planning'::text, 'running'::text, 'completed'::text, 'partial'::text, 'rolled_back'::text, 'failed'::text])))
+);
+
+ALTER TABLE ONLY public.crm_migration_jobs FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_migration_jobs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_migration_jobs IS 'Multi-entity CRM migration v2 jobs tracking staged files, pre/post totals, reconciliation reports, orphaned associations, and rollback metadata.';
 
 --
 -- Name: crm_notifications; Type: TABLE; Schema: public; Owner: -
@@ -2670,6 +2887,46 @@ ALTER TABLE ONLY public.crm_record_links FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_record_links IS 'Directed many-to-many graph edges connecting any two standard or custom CRM records.';
 
 --
+-- Name: crm_record_merge_snapshots; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_record_merge_snapshots (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    object_slug text NOT NULL,
+    winner_id uuid NOT NULL,
+    loser_id uuid NOT NULL,
+    status text DEFAULT 'applied'::text NOT NULL,
+    reason text,
+    winner_before_json jsonb NOT NULL,
+    loser_before_json jsonb NOT NULL,
+    winner_updated_at_after timestamp with time zone NOT NULL,
+    applied_fields_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    repointed_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    merged_by text NOT NULL,
+    merged_at timestamp with time zone DEFAULT now() NOT NULL,
+    undone_by text,
+    undone_at timestamp with time zone,
+    CONSTRAINT crm_record_merge_snapshots_applied_fields_json_check CHECK ((jsonb_typeof(applied_fields_json) = 'array'::text)),
+    CONSTRAINT crm_record_merge_snapshots_check CHECK ((winner_id <> loser_id)),
+    CONSTRAINT crm_record_merge_snapshots_loser_before_json_check CHECK ((jsonb_typeof(loser_before_json) = 'object'::text)),
+    CONSTRAINT crm_record_merge_snapshots_merged_by_check CHECK (((length(btrim(merged_by)) >= 1) AND (length(btrim(merged_by)) <= 160))),
+    CONSTRAINT crm_record_merge_snapshots_object_slug_check CHECK ((object_slug ~ '^[a-z][a-z0-9_]{1,62}$'::text)),
+    CONSTRAINT crm_record_merge_snapshots_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_record_merge_snapshots_repointed_json_check CHECK ((jsonb_typeof(repointed_json) = 'object'::text)),
+    CONSTRAINT crm_record_merge_snapshots_status_check CHECK ((status = ANY (ARRAY['applied'::text, 'undone'::text]))),
+    CONSTRAINT crm_record_merge_snapshots_winner_before_json_check CHECK ((jsonb_typeof(winner_before_json) = 'object'::text))
+);
+
+ALTER TABLE ONLY public.crm_record_merge_snapshots FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_record_merge_snapshots; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_record_merge_snapshots IS 'Reversible record merge snapshots preserving pre-merge winner/loser state, repointed child references, and undo audit metadata.';
+
+--
 -- Name: crm_record_redirects; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2743,10 +3000,16 @@ CREATE TABLE public.crm_relationship_scores (
     trend text DEFAULT 'steady'::text NOT NULL,
     computed_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT crm_relationship_scores_object_slug_check CHECK ((object_slug = ANY (ARRAY['company'::text, 'person'::text]))),
+    touch_count integer DEFAULT 0 NOT NULL,
+    last_inbound_at timestamp with time zone,
+    last_outbound_at timestamp with time zone,
+    response_rate_bps integer,
+    CONSTRAINT crm_relationship_scores_object_slug_check CHECK ((object_slug = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text]))),
     CONSTRAINT crm_relationship_scores_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_relationship_scores_response_rate_bps_check CHECK (((response_rate_bps IS NULL) OR ((response_rate_bps >= 0) AND (response_rate_bps <= 10000)))),
     CONSTRAINT crm_relationship_scores_score_check CHECK (((score >= 0) AND (score <= 100))),
     CONSTRAINT crm_relationship_scores_tier_check CHECK ((tier = ANY (ARRAY['very_strong'::text, 'strong'::text, 'warm'::text, 'weak'::text, 'cold'::text]))),
+    CONSTRAINT crm_relationship_scores_touch_count_check CHECK ((touch_count >= 0)),
     CONSTRAINT crm_relationship_scores_trend_check CHECK ((trend = ANY (ARRAY['rising'::text, 'steady'::text, 'cooling'::text])))
 );
 
@@ -3155,6 +3418,104 @@ ALTER TABLE ONLY public.crm_sso_providers FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_sso_providers IS 'Workspace SAML and OIDC identity provider configurations with credential refs and JIT role defaults.';
+
+--
+-- Name: crm_subscription_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_subscription_revisions (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    subscription_id uuid NOT NULL,
+    revision_num integer NOT NULL,
+    event_type text NOT NULL,
+    effective_from date NOT NULL,
+    effective_to date,
+    currency text NOT NULL,
+    previous_arr_cents bigint DEFAULT 0 NOT NULL,
+    new_arr_cents bigint NOT NULL,
+    delta_arr_cents bigint GENERATED ALWAYS AS ((new_arr_cents - previous_arr_cents)) STORED,
+    previous_mrr_cents bigint DEFAULT 0 NOT NULL,
+    new_mrr_cents bigint NOT NULL,
+    one_time_cents bigint DEFAULT 0 NOT NULL,
+    seat_count integer,
+    source_deal_id uuid,
+    source_quote_id uuid,
+    line_items_snapshot_json jsonb DEFAULT '[]'::jsonb NOT NULL,
+    notes text,
+    created_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_subscription_revisions_check CHECK (((effective_to IS NULL) OR (effective_to >= effective_from))),
+    CONSTRAINT crm_subscription_revisions_created_by_check CHECK (((length(btrim(created_by)) >= 1) AND (length(btrim(created_by)) <= 160))),
+    CONSTRAINT crm_subscription_revisions_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
+    CONSTRAINT crm_subscription_revisions_event_type_check CHECK ((event_type = ANY (ARRAY['new'::text, 'renewal'::text, 'expansion'::text, 'contraction'::text, 'churn'::text, 'reactivation'::text]))),
+    CONSTRAINT crm_subscription_revisions_line_items_snapshot_json_check CHECK ((jsonb_typeof(line_items_snapshot_json) = 'array'::text)),
+    CONSTRAINT crm_subscription_revisions_new_arr_cents_check CHECK ((new_arr_cents >= 0)),
+    CONSTRAINT crm_subscription_revisions_new_mrr_cents_check CHECK ((new_mrr_cents >= 0)),
+    CONSTRAINT crm_subscription_revisions_one_time_cents_check CHECK ((one_time_cents >= 0)),
+    CONSTRAINT crm_subscription_revisions_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_subscription_revisions_previous_arr_cents_check CHECK ((previous_arr_cents >= 0)),
+    CONSTRAINT crm_subscription_revisions_previous_mrr_cents_check CHECK ((previous_mrr_cents >= 0)),
+    CONSTRAINT crm_subscription_revisions_revision_num_check CHECK ((revision_num >= 1)),
+    CONSTRAINT crm_subscription_revisions_seat_count_check CHECK (((seat_count IS NULL) OR (seat_count >= 0)))
+);
+
+ALTER TABLE ONLY public.crm_subscription_revisions FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_subscription_revisions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_subscription_revisions IS 'Effective-dated immutable subscription revision ledger recording new, renewal, expansion, contraction, churn, and reactivation ARR/MRR deltas.';
+
+--
+-- Name: crm_subscriptions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_subscriptions (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    company_id uuid NOT NULL,
+    primary_person_id uuid,
+    origin_deal_id uuid,
+    latest_quote_id uuid,
+    external_contract_key text,
+    plan_name text NOT NULL,
+    currency text DEFAULT 'USD'::text NOT NULL,
+    billing_interval text NOT NULL,
+    status text NOT NULL,
+    current_arr_cents bigint NOT NULL,
+    current_mrr_cents bigint NOT NULL,
+    seat_count integer,
+    started_on date NOT NULL,
+    current_term_start date NOT NULL,
+    current_term_end date NOT NULL,
+    auto_renew boolean DEFAULT true NOT NULL,
+    churned_on date,
+    churn_reason_code text,
+    owner_id text,
+    custom_fields jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_subscriptions_billing_interval_check CHECK ((billing_interval = ANY (ARRAY['monthly'::text, 'quarterly'::text, 'annual'::text, 'multi_year'::text]))),
+    CONSTRAINT crm_subscriptions_check CHECK ((current_term_end >= current_term_start)),
+    CONSTRAINT crm_subscriptions_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
+    CONSTRAINT crm_subscriptions_current_arr_cents_check CHECK ((current_arr_cents >= 0)),
+    CONSTRAINT crm_subscriptions_current_mrr_cents_check CHECK ((current_mrr_cents >= 0)),
+    CONSTRAINT crm_subscriptions_custom_fields_check CHECK ((jsonb_typeof(custom_fields) = 'object'::text)),
+    CONSTRAINT crm_subscriptions_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_subscriptions_plan_name_check CHECK (((length(btrim(plan_name)) >= 1) AND (length(btrim(plan_name)) <= 256))),
+    CONSTRAINT crm_subscriptions_seat_count_check CHECK (((seat_count IS NULL) OR (seat_count >= 0))),
+    CONSTRAINT crm_subscriptions_status_check CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'churned'::text, 'pending'::text])))
+);
+
+ALTER TABLE ONLY public.crm_subscriptions FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_subscriptions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_subscriptions IS 'Canonical B2B subscription contracts per company tracking active ARR/MRR minor units, billing interval, term dates, renewal state, and churn metadata.';
 
 --
 -- Name: crm_tasks; Type: TABLE; Schema: public; Owner: -
@@ -4058,11 +4419,32 @@ ALTER TABLE ONLY public.crm_local_warrants
     ADD CONSTRAINT crm_local_warrants_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_mailbox_backfill_jobs crm_mailbox_backfill_jobs_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_mailbox_backfill_jobs
+    ADD CONSTRAINT crm_mailbox_backfill_jobs_org_id_id_key UNIQUE (org_id, id);
+
+--
+-- Name: crm_mailbox_backfill_jobs crm_mailbox_backfill_jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_mailbox_backfill_jobs
+    ADD CONSTRAINT crm_mailbox_backfill_jobs_pkey PRIMARY KEY (id);
+
+--
 -- Name: crm_mailbox_daily_sends crm_mailbox_daily_sends_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.crm_mailbox_daily_sends
     ADD CONSTRAINT crm_mailbox_daily_sends_pkey PRIMARY KEY (org_id, mailbox_id, send_date_utc);
+
+--
+-- Name: crm_mailbox_reply_probes crm_mailbox_reply_probes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_mailbox_reply_probes
+    ADD CONSTRAINT crm_mailbox_reply_probes_pkey PRIMARY KEY (id);
 
 --
 -- Name: crm_mailbox_sync_events crm_mailbox_sync_events_org_id_mailbox_id_external_message__key; Type: CONSTRAINT; Schema: public; Owner: -
@@ -4119,6 +4501,34 @@ ALTER TABLE ONLY public.crm_mcp_connectors
 
 ALTER TABLE ONLY public.crm_meeting_preps
     ADD CONSTRAINT crm_meeting_preps_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_migration_job_chunks crm_migration_job_chunks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_job_chunks
+    ADD CONSTRAINT crm_migration_job_chunks_pkey PRIMARY KEY (org_id, job_id, entity_type, chunk_index);
+
+--
+-- Name: crm_migration_job_items crm_migration_job_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_job_items
+    ADD CONSTRAINT crm_migration_job_items_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_migration_jobs crm_migration_jobs_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_jobs
+    ADD CONSTRAINT crm_migration_jobs_org_id_id_key UNIQUE (org_id, id);
+
+--
+-- Name: crm_migration_jobs crm_migration_jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_jobs
+    ADD CONSTRAINT crm_migration_jobs_pkey PRIMARY KEY (id);
 
 --
 -- Name: crm_notifications crm_notifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -4415,6 +4825,20 @@ ALTER TABLE ONLY public.crm_record_links
     ADD CONSTRAINT crm_record_links_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_record_merge_snapshots crm_record_merge_snapshots_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_record_merge_snapshots
+    ADD CONSTRAINT crm_record_merge_snapshots_org_id_id_key UNIQUE (org_id, id);
+
+--
+-- Name: crm_record_merge_snapshots crm_record_merge_snapshots_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_record_merge_snapshots
+    ADD CONSTRAINT crm_record_merge_snapshots_pkey PRIMARY KEY (id);
+
+--
 -- Name: crm_record_redirects crm_record_redirects_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4611,6 +5035,34 @@ ALTER TABLE ONLY public.crm_sso_providers
     ADD CONSTRAINT crm_sso_providers_pkey PRIMARY KEY (id);
 
 --
+-- Name: crm_subscription_revisions crm_subscription_revisions_org_id_subscription_id_revision__key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_subscription_revisions
+    ADD CONSTRAINT crm_subscription_revisions_org_id_subscription_id_revision__key UNIQUE (org_id, subscription_id, revision_num);
+
+--
+-- Name: crm_subscription_revisions crm_subscription_revisions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_subscription_revisions
+    ADD CONSTRAINT crm_subscription_revisions_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_subscriptions crm_subscriptions_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_subscriptions
+    ADD CONSTRAINT crm_subscriptions_org_id_id_key UNIQUE (org_id, id);
+
+--
+-- Name: crm_subscriptions crm_subscriptions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_subscriptions
+    ADD CONSTRAINT crm_subscriptions_pkey PRIMARY KEY (id);
+
+--
 -- Name: crm_tasks crm_tasks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4769,10 +5221,22 @@ CREATE INDEX crm_account_memories_rec_idx ON public.crm_account_memories USING b
 CREATE INDEX crm_account_memories_summary_trgm_idx ON public.crm_account_memories USING gin (summary public.gin_trgm_ops);
 
 --
+-- Name: crm_activities_email_thread_cover_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_activities_email_thread_cover_idx ON public.crm_activities USING btree (org_id, occurred_at DESC, id DESC) INCLUDE (object_slug, record_id) WHERE (kind = 'email'::text);
+
+--
 -- Name: crm_activities_fts_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX crm_activities_fts_idx ON public.crm_activities USING gin (to_tsvector('english'::regconfig, ((COALESCE(summary, ''::text) || ' '::text) || COALESCE(body_text, ''::text))));
+
+--
+-- Name: crm_activities_helpdesk_rec_occurred_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_activities_helpdesk_rec_occurred_idx ON public.crm_activities USING btree (org_id, object_slug, record_id, occurred_at DESC, id DESC) WHERE (kind = 'helpdesk_ticket'::text);
 
 --
 -- Name: crm_activities_org_kind_occurred_idx; Type: INDEX; Schema: public; Owner: -
@@ -4781,10 +5245,28 @@ CREATE INDEX crm_activities_fts_idx ON public.crm_activities USING gin (to_tsvec
 CREATE INDEX crm_activities_org_kind_occurred_idx ON public.crm_activities USING btree (org_id, kind, occurred_at DESC, id DESC);
 
 --
+-- Name: crm_activities_org_occurred_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_activities_org_occurred_id_idx ON public.crm_activities USING btree (org_id, occurred_at DESC, id DESC);
+
+--
 -- Name: crm_activities_org_rec_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX crm_activities_org_rec_idx ON public.crm_activities USING btree (org_id, object_slug, record_id, occurred_at DESC);
+
+--
+-- Name: crm_activities_org_rec_occurred_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_activities_org_rec_occurred_id_idx ON public.crm_activities USING btree (org_id, object_slug, record_id, occurred_at DESC, id DESC);
+
+--
+-- Name: crm_activities_org_vendor_ext_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_activities_org_vendor_ext_uidx ON public.crm_activities USING btree (org_id, source_vendor, source_external_id) WHERE ((source_vendor IS NOT NULL) AND (source_external_id IS NOT NULL));
 
 --
 -- Name: crm_activities_summary_trgm_idx; Type: INDEX; Schema: public; Owner: -
@@ -4871,6 +5353,12 @@ CREATE INDEX crm_agent_runs_org_created_idx ON public.crm_agent_runs USING btree
 CREATE INDEX crm_audit_events_org_rec_idx ON public.crm_audit_events USING btree (org_id, object_slug, record_id, occurred_at DESC);
 
 --
+-- Name: crm_audit_events_org_rec_occurred_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_audit_events_org_rec_occurred_id_idx ON public.crm_audit_events USING btree (org_id, object_slug, record_id, occurred_at DESC, id DESC);
+
+--
 -- Name: crm_bookings_host_slot_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4929,6 +5417,18 @@ CREATE INDEX crm_companies_name_domain_trgm_idx ON public.crm_companies USING gi
 --
 
 CREATE INDEX crm_companies_name_trgm_idx ON public.crm_companies USING gin (name public.gin_trgm_ops);
+
+--
+-- Name: crm_companies_org_arr_updated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_companies_org_arr_updated_idx ON public.crm_companies USING btree (org_id, COALESCE(arr_cents, (0)::bigint) DESC, updated_at DESC, id) WHERE (archived_at IS NULL);
+
+--
+-- Name: crm_companies_org_created_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_companies_org_created_id_idx ON public.crm_companies USING btree (org_id, created_at DESC, id DESC) WHERE (archived_at IS NULL);
 
 --
 -- Name: crm_companies_org_domain_uidx; Type: INDEX; Schema: public; Owner: -
@@ -4991,6 +5491,12 @@ CREATE INDEX crm_deal_attribution_deal_idx ON public.crm_deal_attribution_touche
 CREATE INDEX crm_deal_documents_rec_idx ON public.crm_deal_documents USING btree (org_id, object_slug, record_id, created_at DESC);
 
 --
+-- Name: crm_deal_line_items_org_deal_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deal_line_items_org_deal_idx ON public.crm_deal_line_items USING btree (org_id, deal_id);
+
+--
 -- Name: crm_deal_room_comments_deal_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5009,10 +5515,40 @@ CREATE INDEX crm_deal_room_milestones_deal_idx ON public.crm_deal_room_milestone
 CREATE INDEX crm_deals_fts_idx ON public.crm_deals USING gin (to_tsvector('english'::regconfig, ((COALESCE(title, ''::text) || ' '::text) || COALESCE(stage_slug, ''::text))));
 
 --
+-- Name: crm_deals_org_company_amount_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_org_company_amount_idx ON public.crm_deals USING btree (org_id, company_id, amount_cents DESC, id DESC) WHERE ((company_id IS NOT NULL) AND (archived_at IS NULL));
+
+--
+-- Name: crm_deals_org_created_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_org_created_id_idx ON public.crm_deals USING btree (org_id, created_at DESC, id DESC) WHERE (archived_at IS NULL);
+
+--
 -- Name: crm_deals_org_open_amount_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX crm_deals_org_open_amount_idx ON public.crm_deals USING btree (org_id, status, amount_cents DESC, id DESC) WHERE (archived_at IS NULL);
+
+--
+-- Name: crm_deals_org_primary_person_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_org_primary_person_idx ON public.crm_deals USING btree (org_id, primary_person_id) WHERE ((primary_person_id IS NOT NULL) AND (archived_at IS NULL));
+
+--
+-- Name: crm_deals_org_subscription_contract_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_org_subscription_contract_idx ON public.crm_deals USING btree (org_id, subscription_contract_id) WHERE ((subscription_contract_id IS NOT NULL) AND (archived_at IS NULL));
+
+--
+-- Name: crm_deals_org_updated_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_org_updated_id_idx ON public.crm_deals USING btree (org_id, updated_at DESC, id) WHERE (archived_at IS NULL);
 
 --
 -- Name: crm_deals_org_updated_idx; Type: INDEX; Schema: public; Owner: -
@@ -5027,10 +5563,22 @@ CREATE INDEX crm_deals_org_updated_idx ON public.crm_deals USING btree (org_id, 
 CREATE INDEX crm_deals_org_won_at_idx ON public.crm_deals USING btree (org_id, won_at) WHERE ((status = 'won'::text) AND (archived_at IS NULL));
 
 --
+-- Name: crm_deals_pipeline_agg_cover_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_pipeline_agg_cover_idx ON public.crm_deals USING btree (org_id, pipeline_slug, status, stage_slug, currency) INCLUDE (amount_cents, probability_bps, owner_id, team_id, visibility_scope, stage_entered_at, forecast_category, close_date, won_at) WHERE (archived_at IS NULL);
+
+--
 -- Name: crm_deals_pipeline_stage_amount_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX crm_deals_pipeline_stage_amount_idx ON public.crm_deals USING btree (org_id, pipeline_slug, stage_slug, amount_cents DESC, id DESC) WHERE (archived_at IS NULL);
+
+--
+-- Name: crm_deals_pipeline_stage_updated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_deals_pipeline_stage_updated_idx ON public.crm_deals USING btree (org_id, pipeline_slug, stage_slug, updated_at DESC, id DESC) WHERE (archived_at IS NULL);
 
 --
 -- Name: crm_deals_title_trgm_idx; Type: INDEX; Schema: public; Owner: -
@@ -5123,6 +5671,12 @@ CREATE INDEX crm_fi_ts_idx ON public.crm_field_index USING btree (org_id, object
 CREATE INDEX crm_fi_uuid_idx ON public.crm_field_index USING btree (org_id, object_id, field_id, val_uuid, record_id) WHERE (val_uuid IS NOT NULL);
 
 --
+-- Name: crm_fi_val_text_trgm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_fi_val_text_trgm_idx ON public.crm_field_index USING gin (val_text public.gin_trgm_ops) WHERE (val_text IS NOT NULL);
+
+--
 -- Name: crm_field_backfill_jobs_recent_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5183,6 +5737,30 @@ CREATE INDEX crm_local_warrants_org_status_idx ON public.crm_local_warrants USIN
 CREATE INDEX crm_local_warrants_org_warrant_sha256_idx ON public.crm_local_warrants USING btree (org_id, warrant_sha256) WHERE (warrant_sha256 IS NOT NULL);
 
 --
+-- Name: crm_mailbox_backfill_active_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_mailbox_backfill_active_uidx ON public.crm_mailbox_backfill_jobs USING btree (org_id, mailbox_id) WHERE (status = ANY (ARRAY['queued'::text, 'running'::text, 'paused'::text]));
+
+--
+-- Name: crm_mailbox_backfill_jobs_org_status_retry_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_mailbox_backfill_jobs_org_status_retry_idx ON public.crm_mailbox_backfill_jobs USING btree (org_id, status, retry_after_at, updated_at DESC);
+
+--
+-- Name: crm_mailbox_reply_probes_org_mailbox_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_mailbox_reply_probes_org_mailbox_created_idx ON public.crm_mailbox_reply_probes USING btree (org_id, mailbox_id, created_at DESC);
+
+--
+-- Name: crm_mailbox_reply_probes_org_token_hash_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_mailbox_reply_probes_org_token_hash_uidx ON public.crm_mailbox_reply_probes USING btree (org_id, probe_token_hash);
+
+--
 -- Name: crm_mailbox_sync_daily_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5217,6 +5795,30 @@ CREATE UNIQUE INDEX crm_meeting_preps_booking_uidx ON public.crm_meeting_preps U
 --
 
 CREATE INDEX crm_meeting_preps_record_idx ON public.crm_meeting_preps USING btree (org_id, object_slug, record_id, created_at DESC);
+
+--
+-- Name: crm_migration_job_chunks_org_job_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_migration_job_chunks_org_job_status_idx ON public.crm_migration_job_chunks USING btree (org_id, job_id, status, entity_type, chunk_index);
+
+--
+-- Name: crm_migration_job_items_org_job_entity_action_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_migration_job_items_org_job_entity_action_idx ON public.crm_migration_job_items USING btree (org_id, job_id, entity_type, action);
+
+--
+-- Name: crm_migration_job_items_org_job_record_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_migration_job_items_org_job_record_idx ON public.crm_migration_job_items USING btree (org_id, job_id, record_id);
+
+--
+-- Name: crm_migration_jobs_org_status_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_migration_jobs_org_status_created_idx ON public.crm_migration_jobs USING btree (org_id, status, created_at DESC);
 
 --
 -- Name: crm_notifications_recipient_idx; Type: INDEX; Schema: public; Owner: -
@@ -5255,16 +5857,40 @@ CREATE INDEX crm_people_fts_idx ON public.crm_people USING gin (to_tsvector('eng
 CREATE INDEX crm_people_name_trgm_idx ON public.crm_people USING gin ((((((COALESCE(first_name, ''::text) || ' '::text) || COALESCE(last_name, ''::text)) || ' '::text) || COALESCE(primary_email_norm, ''::text))) public.gin_trgm_ops);
 
 --
+-- Name: crm_people_nonempty_custom_fields_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_people_nonempty_custom_fields_idx ON public.crm_people USING btree (org_id) WHERE ((archived_at IS NULL) AND (custom_fields <> '{}'::jsonb));
+
+--
+-- Name: crm_people_nonempty_emails_json_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_people_nonempty_emails_json_idx ON public.crm_people USING btree (org_id) WHERE ((archived_at IS NULL) AND (emails_json <> '[]'::jsonb));
+
+--
 -- Name: crm_people_org_company_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX crm_people_org_company_idx ON public.crm_people USING btree (org_id, company_id) WHERE (archived_at IS NULL);
 
 --
+-- Name: crm_people_org_created_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_people_org_created_id_idx ON public.crm_people USING btree (org_id, created_at DESC, id DESC) WHERE (archived_at IS NULL);
+
+--
 -- Name: crm_people_org_email_uidx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX crm_people_org_email_uidx ON public.crm_people USING btree (org_id, primary_email_norm) WHERE ((primary_email_norm IS NOT NULL) AND (archived_at IS NULL));
+
+--
+-- Name: crm_people_org_owner_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_people_org_owner_created_idx ON public.crm_people USING btree (org_id, owner_id, created_at DESC, id DESC) WHERE (archived_at IS NULL);
 
 --
 -- Name: crm_pipeline_snapshots_date_idx; Type: INDEX; Schema: public; Owner: -
@@ -5303,10 +5929,22 @@ CREATE INDEX crm_playbook_runs_org_idx ON public.crm_playbook_runs USING btree (
 CREATE INDEX crm_portal_tokens_kind_slug_idx ON public.crm_portal_tokens USING btree (org_id, kind, slug) WHERE (revoked_at IS NULL);
 
 --
+-- Name: crm_quote_line_items_org_quote_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_quote_line_items_org_quote_created_idx ON public.crm_quote_line_items USING btree (org_id, quote_id, created_at, id);
+
+--
 -- Name: crm_quotes_fts_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX crm_quotes_fts_idx ON public.crm_quotes USING gin (to_tsvector('english'::regconfig, COALESCE(title, ''::text)));
+
+--
+-- Name: crm_quotes_org_deal_version_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_quotes_org_deal_version_idx ON public.crm_quotes USING btree (org_id, deal_id, version_num DESC, id);
 
 --
 -- Name: crm_quotes_org_rest_idempotency_key_idx; Type: INDEX; Schema: public; Owner: -
@@ -5337,6 +5975,24 @@ CREATE INDEX crm_record_links_src_idx ON public.crm_record_links USING btree (or
 --
 
 CREATE INDEX crm_record_links_tgt_idx ON public.crm_record_links USING btree (org_id, target_object_slug, target_record_id, role);
+
+--
+-- Name: crm_record_merge_snapshots_org_obj_winner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_record_merge_snapshots_org_obj_winner_idx ON public.crm_record_merge_snapshots USING btree (org_id, object_slug, winner_id, merged_at DESC);
+
+--
+-- Name: crm_record_merge_snapshots_org_status_merged_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_record_merge_snapshots_org_status_merged_idx ON public.crm_record_merge_snapshots USING btree (org_id, status, merged_at DESC);
+
+--
+-- Name: crm_relationship_scores_org_obj_score_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_relationship_scores_org_obj_score_idx ON public.crm_relationship_scores USING btree (org_id, object_slug, score DESC);
 
 --
 -- Name: crm_relationship_scores_rank_idx; Type: INDEX; Schema: public; Owner: -
@@ -5403,6 +6059,54 @@ CREATE UNIQUE INDEX crm_slack_deliveries_dedupe_uidx ON public.crm_slack_deliver
 --
 
 CREATE INDEX crm_slack_deliveries_recent_idx ON public.crm_slack_deliveries USING btree (org_id, created_at DESC);
+
+--
+-- Name: crm_sub_revisions_org_effective_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_sub_revisions_org_effective_idx ON public.crm_subscription_revisions USING btree (org_id, effective_from, effective_to);
+
+--
+-- Name: crm_sub_revisions_org_event_effective_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_sub_revisions_org_event_effective_idx ON public.crm_subscription_revisions USING btree (org_id, event_type, effective_from);
+
+--
+-- Name: crm_sub_revisions_org_sub_effective_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_sub_revisions_org_sub_effective_idx ON public.crm_subscription_revisions USING btree (org_id, subscription_id, effective_from DESC);
+
+--
+-- Name: crm_sub_revisions_source_quote_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_sub_revisions_source_quote_uidx ON public.crm_subscription_revisions USING btree (org_id, source_quote_id) WHERE (source_quote_id IS NOT NULL);
+
+--
+-- Name: crm_subscriptions_org_company_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_subscriptions_org_company_status_idx ON public.crm_subscriptions USING btree (org_id, company_id, status);
+
+--
+-- Name: crm_subscriptions_org_currency_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_subscriptions_org_currency_status_idx ON public.crm_subscriptions USING btree (org_id, currency, status);
+
+--
+-- Name: crm_subscriptions_org_ext_key_uidx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX crm_subscriptions_org_ext_key_uidx ON public.crm_subscriptions USING btree (org_id, external_contract_key) WHERE (external_contract_key IS NOT NULL);
+
+--
+-- Name: crm_subscriptions_org_status_term_end_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_subscriptions_org_status_term_end_idx ON public.crm_subscriptions USING btree (org_id, status, current_term_end);
 
 --
 -- Name: crm_tasks_org_rec_idx; Type: INDEX; Schema: public; Owner: -
@@ -5638,11 +6342,39 @@ ALTER TABLE ONLY public.crm_list_entries
     ADD CONSTRAINT crm_list_entries_org_id_list_id_fkey FOREIGN KEY (org_id, list_id) REFERENCES public.crm_lists(org_id, id) ON DELETE CASCADE;
 
 --
+-- Name: crm_mailbox_backfill_jobs crm_mailbox_backfill_jobs_org_id_mailbox_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_mailbox_backfill_jobs
+    ADD CONSTRAINT crm_mailbox_backfill_jobs_org_id_mailbox_id_fkey FOREIGN KEY (org_id, mailbox_id) REFERENCES public.crm_mailboxes(org_id, id) ON DELETE CASCADE;
+
+--
+-- Name: crm_mailbox_reply_probes crm_mailbox_reply_probes_org_id_mailbox_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_mailbox_reply_probes
+    ADD CONSTRAINT crm_mailbox_reply_probes_org_id_mailbox_id_fkey FOREIGN KEY (org_id, mailbox_id) REFERENCES public.crm_mailboxes(org_id, id) ON DELETE CASCADE;
+
+--
 -- Name: crm_mailbox_sync_events crm_mailbox_sync_events_org_id_mailbox_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.crm_mailbox_sync_events
     ADD CONSTRAINT crm_mailbox_sync_events_org_id_mailbox_id_fkey FOREIGN KEY (org_id, mailbox_id) REFERENCES public.crm_mailboxes(org_id, id) ON DELETE CASCADE;
+
+--
+-- Name: crm_migration_job_chunks crm_migration_job_chunks_org_id_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_job_chunks
+    ADD CONSTRAINT crm_migration_job_chunks_org_id_job_id_fkey FOREIGN KEY (org_id, job_id) REFERENCES public.crm_migration_jobs(org_id, id) ON DELETE CASCADE;
+
+--
+-- Name: crm_migration_job_items crm_migration_job_items_org_id_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_job_items
+    ADD CONSTRAINT crm_migration_job_items_org_id_job_id_fkey FOREIGN KEY (org_id, job_id) REFERENCES public.crm_migration_jobs(org_id, id) ON DELETE CASCADE;
 
 --
 -- Name: crm_people crm_people_org_id_company_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -5685,6 +6417,20 @@ ALTER TABLE ONLY public.crm_quote_signers
 
 ALTER TABLE ONLY public.crm_quotes
     ADD CONSTRAINT crm_quotes_org_id_deal_id_fkey FOREIGN KEY (org_id, deal_id) REFERENCES public.crm_deals(org_id, id) ON DELETE CASCADE;
+
+--
+-- Name: crm_subscription_revisions crm_subscription_revisions_org_id_subscription_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_subscription_revisions
+    ADD CONSTRAINT crm_subscription_revisions_org_id_subscription_id_fkey FOREIGN KEY (org_id, subscription_id) REFERENCES public.crm_subscriptions(org_id, id) ON DELETE CASCADE;
+
+--
+-- Name: crm_subscriptions crm_subscriptions_org_id_company_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_subscriptions
+    ADD CONSTRAINT crm_subscriptions_org_id_company_id_fkey FOREIGN KEY (org_id, company_id) REFERENCES public.crm_companies(org_id, id);
 
 --
 -- Name: crm_team_members crm_team_members_org_id_team_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -6007,10 +6753,22 @@ ALTER TABLE public.crm_local_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_local_warrants ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_mailbox_backfill_jobs; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_mailbox_backfill_jobs ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_mailbox_daily_sends; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
 ALTER TABLE public.crm_mailbox_daily_sends ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_mailbox_reply_probes; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_mailbox_reply_probes ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_mailbox_sync_events; Type: ROW SECURITY; Schema: public; Owner: -
@@ -6035,6 +6793,24 @@ ALTER TABLE public.crm_mcp_connectors ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_meeting_preps ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_migration_job_chunks; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_migration_job_chunks ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_migration_job_items; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_migration_job_items ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_migration_jobs; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_migration_jobs ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_notifications; Type: ROW SECURITY; Schema: public; Owner: -
@@ -6157,6 +6933,12 @@ ALTER TABLE public.crm_record_layouts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.crm_record_links ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: crm_record_merge_snapshots; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_record_merge_snapshots ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: crm_record_redirects; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -6245,6 +7027,18 @@ ALTER TABLE public.crm_slack_deliveries ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_sso_providers ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_subscription_revisions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_subscription_revisions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_subscriptions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_subscriptions ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_tasks; Type: ROW SECURITY; Schema: public; Owner: -
@@ -6625,10 +7419,22 @@ CREATE POLICY tenant_isolation ON public.crm_local_users USING ((org_id = ( SELE
 CREATE POLICY tenant_isolation ON public.crm_local_warrants USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
+-- Name: crm_mailbox_backfill_jobs tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_mailbox_backfill_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
 -- Name: crm_mailbox_daily_sends tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
 CREATE POLICY tenant_isolation ON public.crm_mailbox_daily_sends USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_mailbox_reply_probes tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_mailbox_reply_probes USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_mailbox_sync_events tenant_isolation; Type: POLICY; Schema: public; Owner: -
@@ -6653,6 +7459,24 @@ CREATE POLICY tenant_isolation ON public.crm_mcp_connectors USING ((org_id = ( S
 --
 
 CREATE POLICY tenant_isolation ON public.crm_meeting_preps USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_migration_job_chunks tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_migration_job_chunks USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_migration_job_items tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_migration_job_items USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_migration_jobs tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_migration_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_notifications tenant_isolation; Type: POLICY; Schema: public; Owner: -
@@ -6775,6 +7599,12 @@ CREATE POLICY tenant_isolation ON public.crm_record_layouts USING ((org_id = ( S
 CREATE POLICY tenant_isolation ON public.crm_record_links USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
+-- Name: crm_record_merge_snapshots tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_record_merge_snapshots USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
 -- Name: crm_record_redirects tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -6863,6 +7693,18 @@ CREATE POLICY tenant_isolation ON public.crm_slack_deliveries USING ((org_id = (
 --
 
 CREATE POLICY tenant_isolation ON public.crm_sso_providers USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_subscription_revisions tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_subscription_revisions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_subscriptions tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_subscriptions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_tasks tenant_isolation; Type: POLICY; Schema: public; Owner: -

@@ -91,7 +91,7 @@ describe('Wave 15 Live Postgres 18 FORCE RLS Performance Pass (v2.3.1): InitPlan
        FROM pg_policies
        WHERE schemaname = 'public' AND tablename LIKE 'crm_%' AND tablename <> 'crm_schema_migrations' AND policyname = 'tenant_isolation'`,
     );
-    assert.equal(rlsCheck.rows[0].total, 103);
+    assert.equal(rlsCheck.rows[0].total, 111);
     assert.equal(rlsCheck.rows[0].initplan_policies, rlsCheck.rows[0].total);
 
     const idxCheck = await adminPool.query(
