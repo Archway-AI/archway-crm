@@ -13,7 +13,15 @@ DECLARE
     'crm_outbound_mail_intents',
     'crm_mailbox_daily_sends',
     'crm_email_suppressions',
-    'crm_import_manifest_chunks'
+    'crm_import_manifest_chunks',
+    'crm_migration_jobs',
+    'crm_migration_job_chunks',
+    'crm_migration_job_items',
+    'crm_mailbox_backfill_jobs',
+    'crm_mailbox_reply_probes',
+    'crm_record_merge_snapshots',
+    'crm_subscriptions',
+    'crm_subscription_revisions'
   ];
   known_tables text[] := ARRAY[
     'crm_object_definitions',
@@ -117,6 +125,14 @@ DECLARE
     'crm_import_manifests',
     'crm_import_manifest_rows',
     'crm_import_manifest_chunks',
+    'crm_migration_jobs',
+    'crm_migration_job_chunks',
+    'crm_migration_job_items',
+    'crm_mailbox_backfill_jobs',
+    'crm_mailbox_reply_probes',
+    'crm_record_merge_snapshots',
+    'crm_subscriptions',
+    'crm_subscription_revisions',
     'crm_audit_events',
     'crm_config_revisions'
   ];

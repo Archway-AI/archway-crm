@@ -78,7 +78,20 @@ BEGIN
            OR has_column_privilege(app, t.oid, attnum, 'UPDATE') <> (attname IN ('receipt_id','acknowledged_at')))) THEN
         failures := failures || ARRAY['dispatch claim grants'];
       END IF;
-    ELSIF t.relname IN ('crm_outbound_mail_intents', 'crm_mailbox_daily_sends', 'crm_email_suppressions', 'crm_import_manifest_chunks') THEN
+    ELSIF t.relname IN (
+      'crm_outbound_mail_intents',
+      'crm_mailbox_daily_sends',
+      'crm_email_suppressions',
+      'crm_import_manifest_chunks',
+      'crm_migration_jobs',
+      'crm_migration_job_chunks',
+      'crm_migration_job_items',
+      'crm_mailbox_backfill_jobs',
+      'crm_mailbox_reply_probes',
+      'crm_record_merge_snapshots',
+      'crm_subscriptions',
+      'crm_subscription_revisions'
+    ) THEN
       IF NOT has_table_privilege(app, t.oid, 'INSERT') OR NOT has_table_privilege(app, t.oid, 'UPDATE')
          OR has_table_privilege(app, t.oid, 'DELETE') THEN
         invalid_app := true;
@@ -88,14 +101,17 @@ BEGIN
       invalid_app := true;
     END IF;
   END LOOP;
-  -- Migration 0038 has 103 CRM tables. Check the sensitive relations by name too.
-  IF table_count < 103 OR EXISTS (
+  -- Migration 0040 has 111 CRM tables. Check the sensitive relations by name too.
+  IF table_count < 111 OR EXISTS (
     SELECT FROM unnest(ARRAY['crm_people','crm_companies','crm_deals','crm_audit_events',
       'crm_config_revisions','crm_cadence_dispatch_claims','crm_connections_outbox',
       'crm_local_users','crm_local_warrants','crm_rest_idempotency_keys','crm_buyer_effect_outbox',
       'crm_agent_mutation_budgets','crm_outbound_mail_intents','crm_mailbox_daily_sends',
       'crm_email_suppressions','crm_contact_email_identities','crm_import_manifests',
-      'crm_import_manifest_rows','crm_import_manifest_chunks']) AS expected(name)
+      'crm_import_manifest_rows','crm_import_manifest_chunks','crm_migration_jobs',
+      'crm_migration_job_chunks','crm_migration_job_items','crm_mailbox_backfill_jobs',
+      'crm_mailbox_reply_probes','crm_record_merge_snapshots','crm_subscriptions',
+      'crm_subscription_revisions']) AS expected(name)
     WHERE NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace
       AND relname = expected.name AND relkind IN ('r','p'))) THEN
     failures := failures || ARRAY['incomplete CRM schema'];
@@ -263,6 +279,28 @@ BEGIN
 
   IF to_regclass('public.crm_agent_proposals_ask_action_uidx') IS NULL THEN
     failures := failures || ARRAY['agent proposal ask action idempotency unique index'];
+  END IF;
+
+  IF to_regclass('public.crm_deals_pipeline_agg_cover_idx') IS NULL
+     OR to_regclass('public.crm_fi_val_text_trgm_idx') IS NULL THEN
+    failures := failures || ARRAY['scale covering indexes'];
+  END IF;
+
+  IF to_regclass('public.crm_activities_org_vendor_ext_uidx') IS NULL
+     OR to_regclass('public.crm_mailbox_backfill_active_uidx') IS NULL
+     OR to_regclass('public.crm_sub_revisions_source_quote_uidx') IS NULL THEN
+    failures := failures || ARRAY['wave 12 unique indexes'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.crm_relationship_scores')
+    AND conname = 'crm_relationship_scores_object_slug_check'
+    AND pg_get_constraintdef(oid) LIKE '%deal%') THEN
+    failures := failures || ARRAY['relationship score deal object constraint'];
+  END IF;
+
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_lists')
+    AND attname = 'attributes_schema_json' AND atttypid = 'jsonb'::regtype AND attnotnull AND NOT attisdropped) THEN
+    failures := failures || ARRAY['list attributes schema column'];
   END IF;
 
   IF cardinality(failures) > 0 THEN
