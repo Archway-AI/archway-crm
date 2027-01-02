@@ -32,6 +32,17 @@ services:
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped
+    entrypoint:
+      - sh
+      - -eu
+      - -c
+      - |
+        case "$$POSTGRES_PASSWORD" in
+          ""|*[!A-Za-z0-9._~-]*) echo "POSTGRES_ADMIN_PASSWORD must use URL-safe characters [A-Za-z0-9._~-]+ (e.g. openssl rand -hex 24)" >&2; exit 1 ;;
+        esac
+        exec docker-entrypoint.sh "$$@"
+      - --
+    command: ["postgres"]
     environment:
       POSTGRES_USER: crm_admin
       POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD}
@@ -55,7 +66,7 @@ services:
   # One-shot migrator and workspace bootstrapper. Validates URL-safe DB passwords,
   # runs migrations as crm_admin to provision least-privilege crm_app
   # (NOSUPERUSER NOBYPASSRLS), then idempotently initializes the starter schema and
-  # default sales pipeline without inserting demo records.
+  # default sales pipeline (or seeds b2b-core demo records when CRM_SEED_DEMO_RECORDS=1).
   db-init:
     image: ghcr.io/archway-ai/crm-api:${CRM_IMAGE_TAG:-2.7.0}
     restart: "no"
@@ -66,7 +77,9 @@ services:
       POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD}
       CRM_APP_PASSWORD: ${CRM_APP_PASSWORD:?set CRM_APP_PASSWORD}
       ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_demo}
-      CRM_SEED_DEMO_RECORDS: "0"
+      CRM_SEED_DEMO_RECORDS: ${CRM_SEED_DEMO_RECORDS:-0}
+      CRM_PORTAL_SIGNING_SECRET: ${CRM_PORTAL_SIGNING_SECRET:?set CRM_PORTAL_SIGNING_SECRET}
+      CRM_REPLY_SIGNING_SECRET: ${CRM_REPLY_SIGNING_SECRET:?set CRM_REPLY_SIGNING_SECRET}
     command:
       - sh
       - -eu
@@ -79,7 +92,11 @@ services:
           ""|*[!A-Za-z0-9._~-]*) echo "CRM_APP_PASSWORD must use URL-safe characters [A-Za-z0-9._~-]+ (e.g. openssl rand -hex 24)" >&2; exit 1 ;;
         esac
         DATABASE_URL="postgres://crm_admin:$$POSTGRES_ADMIN_PASSWORD@postgres:5432/archway_crm" node packages/cli/dist/index.js migrate
-        DATABASE_URL="postgres://crm_app:$$CRM_APP_PASSWORD@postgres:5432/archway_crm" node packages/db/dist/seed.js --org "$$ARCHWAY_CRM_ORG_ID"
+        if [ "$$CRM_SEED_DEMO_RECORDS" = "1" ] || [ "$$CRM_SEED_DEMO_RECORDS" = "true" ]; then
+          DATABASE_URL="postgres://crm_app:$$CRM_APP_PASSWORD@postgres:5432/archway_crm" node packages/cli/dist/index.js seed --org "$$ARCHWAY_CRM_ORG_ID"
+        else
+          CRM_SEED_DEMO_RECORDS="0" DATABASE_URL="postgres://crm_app:$$CRM_APP_PASSWORD@postgres:5432/archway_crm" node packages/db/dist/seed.js --org "$$ARCHWAY_CRM_ORG_ID"
+        fi
     healthcheck:
       disable: true
 
@@ -135,7 +152,7 @@ services:
       CRM_SHADOW_SINK_URL: ${CRM_SHADOW_SINK_URL:-}
       ARCHWAY_CONSOLE_URL: ${ARCHWAY_CONSOLE_URL:-}
       ARCHWAY_CONSOLE_CLIENT_ID: ${ARCHWAY_CONSOLE_CLIENT_ID:-}
-      ARCHWAY_CONSOLE_RESOURCE_URI: ${ARCHWAY_CONSOLE_RESOURCE_URI:-${CRM_PUBLIC_BASE_URL:-http://127.0.0.1:4201}}
+      ARCHWAY_CONSOLE_RESOURCE_URI: ${ARCHWAY_CONSOLE_RESOURCE_URI:-${CRM_PUBLIC_BASE_URL:-${CRM_PUBLIC_API_URL:-http://127.0.0.1:4201}}}
       ARCHWAY_ACTION_LEDGER_API_KEY: ${ARCHWAY_ACTION_LEDGER_API_KEY:-}
       ARCHWAY_ACTION_LEDGER_URL: ${ARCHWAY_ACTION_LEDGER_URL:-}
       CRM_AI_PROVIDER: ${CRM_AI_PROVIDER:-auto}
@@ -226,7 +243,7 @@ services:
       ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_demo}
       ARCHWAY_CONSOLE_URL: ${ARCHWAY_CONSOLE_URL:-}
       ARCHWAY_CONSOLE_CLIENT_ID: ${ARCHWAY_CONSOLE_CLIENT_ID:-}
-      ARCHWAY_CONSOLE_RESOURCE_URI: ${ARCHWAY_CONSOLE_RESOURCE_URI:-${CRM_PUBLIC_BASE_URL:-http://127.0.0.1:4201}}
+      ARCHWAY_CONSOLE_RESOURCE_URI: ${ARCHWAY_CONSOLE_RESOURCE_URI:-${CRM_PUBLIC_BASE_URL:-${CRM_PUBLIC_API_URL:-http://127.0.0.1:4201}}}
       ARCHWAY_CONSOLE_REDIRECT_URI: ${ARCHWAY_CONSOLE_REDIRECT_URI:-}
       ARCHWAY_CONSOLE_COOKIE_KEYS: ${ARCHWAY_CONSOLE_COOKIE_KEYS:-}
     ports:

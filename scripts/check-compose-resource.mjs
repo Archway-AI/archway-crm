@@ -54,8 +54,8 @@ for (const composeFile of composeFiles) {
   }
 }
 
-// Verify prebuilt worker defaults ARCHWAY_CRM_WORKER_ORGS to configured ARCHWAY_CRM_ORG_ID.
-const customOrgRendered = JSON.parse(execFileSync('docker', [
+// Verify prebuilt worker org fallback and CRM_PUBLIC_API_URL Console resource fallback.
+const prebuiltEdgeRendered = JSON.parse(execFileSync('docker', [
   'compose', '--env-file', '/dev/null', '-f', 'docker-compose.prebuilt.yml', 'config', '--format', 'json',
 ], {
   encoding: 'utf8',
@@ -68,12 +68,20 @@ const customOrgRendered = JSON.parse(execFileSync('docker', [
     CRM_REPLY_SIGNING_SECRET: 'fixture',
     CRM_PORTAL_SIGNING_SECRET: 'fixture',
     ARCHWAY_CRM_ORG_ID: 'org_custom',
+    CRM_PUBLIC_API_URL: api,
   },
 }));
 assert.equal(
-  customOrgRendered.services['crm-worker'].environment.ARCHWAY_CRM_WORKER_ORGS,
+  prebuiltEdgeRendered.services['crm-worker'].environment.ARCHWAY_CRM_WORKER_ORGS,
   'org_custom',
   'docker-compose.prebuilt.yml:crm-worker should default ARCHWAY_CRM_WORKER_ORGS to ARCHWAY_CRM_ORG_ID',
 );
+for (const service of ['crm-api', 'crm-app']) {
+  assert.equal(
+    prebuiltEdgeRendered.services[service].environment.ARCHWAY_CONSOLE_RESOURCE_URI,
+    api,
+    `docker-compose.prebuilt.yml:${service} should fall back to CRM_PUBLIC_API_URL`,
+  );
+}
 
 console.log('CRM app and API agree on the default, public and explicit Console resources across prod and prebuilt Compose stacks.');

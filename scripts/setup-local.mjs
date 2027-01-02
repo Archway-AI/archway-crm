@@ -142,9 +142,18 @@ export function resolveCodespacesPublicUrls(env = process.env) {
   const domain = env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN?.trim();
   if (!name || !domain) return null;
   return {
-    CRM_PUBLIC_BASE_URL: env.CRM_PUBLIC_BASE_URL?.trim() || `https://${name}-4201.${domain}`,
-    CRM_APP_URL: env.CRM_APP_URL?.trim() || `https://${name}-3020.${domain}`,
-    CRM_PORTALS_URL: env.CRM_PORTALS_URL?.trim() || `https://${name}-4321.${domain}`,
+    CRM_PUBLIC_BASE_URL:
+      env.CRM_PUBLIC_BASE_URL?.trim() ||
+      env.CRM_PUBLIC_API_URL?.trim() ||
+      `https://${name}-4201.${domain}`,
+    CRM_APP_URL:
+      env.CRM_APP_URL?.trim() ||
+      env.CRM_APP_PUBLIC_URL?.trim() ||
+      `https://${name}-3020.${domain}`,
+    CRM_PORTALS_URL:
+      env.CRM_PORTALS_URL?.trim() ||
+      env.PORTALS_URL?.trim() ||
+      `https://${name}-4321.${domain}`,
   };
 }
 
