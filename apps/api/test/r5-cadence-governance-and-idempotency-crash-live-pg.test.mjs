@@ -1046,9 +1046,9 @@ describe(
       assert.ok(readKindEnum.includes('cadence_send'), 'AgentProposalKind must retain cadence_send for reads/decisions');
       assert.ok(agentProposalKindSchema.options.includes('cadence_send'));
 
-      const cadenceProps = spec.components.schemas.CadenceEnvelope.properties;
-      assert.ok(cadenceProps.proposal_id, 'CadenceEnvelope missing proposal_id');
-      assert.ok(cadenceProps.governance_url, 'CadenceEnvelope missing governance_url');
+      const cadenceProps = spec.components.schemas.CadenceAdvanceResponse.properties;
+      assert.ok(cadenceProps.proposal_id, 'CadenceAdvanceResponse missing proposal_id');
+      assert.ok(cadenceProps.governance_url, 'CadenceAdvanceResponse missing governance_url');
     });
 
     it('P0-8 hardening regressions: blocks forged cadence_send proposals (REST+MCP), rejects target/email drift, prevents concurrent double-warrant minting, handles rep 202 pending_approval, blocks standalone agent:*/mcp:* self-approval, and reverts on released-claim transient errors', async () => {
