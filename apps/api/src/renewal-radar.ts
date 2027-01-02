@@ -62,7 +62,10 @@ export interface RenewalSourceStatus {
   incomplete_reason?: string | null;
 }
 
-export type RenewalDataSource = 'canonical_subscriptions' | 'legacy_deal_fallback';
+export type RenewalDataSource =
+  | 'canonical_subscriptions'
+  | 'hybrid_canonical_plus_legacy_deals'
+  | 'legacy_deal_fallback';
 
 export interface RenewalRadarSummary extends RenewalSourceStatus {
   data_source?: RenewalDataSource;
@@ -664,14 +667,25 @@ export function computeRenewalRadar(input: {
   };
 }
 
+export interface UncoveredLegacyRenewalInput {
+  companies: readonly RenewalRadarCompanyInput[];
+  deals: readonly RenewalRadarDealInput[];
+  canonical_active_company_ids?: readonly string[];
+  source_incomplete?: boolean;
+  nowIso?: string;
+}
+
 /**
  * Projects whole-org canonical subscription metrics and deal-side non-recurring/pipeline totals
- * into the `RenewalRadarSummary` contract with `data_source: 'canonical_subscriptions'`.
- * Never sums different ISO-4217 currencies into scalar totals.
+ * into the `RenewalRadarSummary` contract with `data_source: 'canonical_subscriptions'`, or
+ * `'hybrid_canonical_plus_legacy_deals'` when uncovered legacy recurring won deals / companies
+ * also contribute during org upgrade. Never double-counts covered deals or sums different
+ * ISO-4217 currencies into scalar totals.
  */
 export function buildCanonicalRenewalRadarSummary(
   metrics: CanonicalSaasMetricsResult,
   dealTotals: WholeOrgDealRenewalPipelineTotals,
+  uncoveredLegacy?: UncoveredLegacyRenewalInput | null,
 ): RenewalRadarSummary {
   const arrBuckets = metrics.by_currency.filter(
     (b) =>
@@ -685,10 +699,16 @@ export function buildCanonicalRenewalRadarSummary(
     metrics.consolidated ?? (arrBuckets.length === 1 ? arrBuckets[0]! : null);
   const isMultiCurrency = !chosenBucket && arrBuckets.length > 1;
 
-  const activeArrCents = chosenBucket ? chosenBucket.active_arr_cents : isMultiCurrency ? null : 0;
-  const activeArrCurrency = chosenBucket ? chosenBucket.currency : null;
-  const impliedMrrCents = chosenBucket ? chosenBucket.active_mrr_cents : isMultiCurrency ? null : 0;
-  const impliedMrrCurrency = chosenBucket ? chosenBucket.currency : null;
+  let activeArrAmount: Amount = chosenBucket
+    ? amount(chosenBucket.active_arr_cents, chosenBucket.currency)
+    : isMultiCurrency
+      ? { cents: null, currency: null, reason: 'Multiple currencies' }
+      : empty;
+  let impliedMrrAmount: Amount = chosenBucket
+    ? amount(chosenBucket.active_mrr_cents, chosenBucket.currency)
+    : isMultiCurrency
+      ? { cents: null, currency: null, reason: 'Multiple currencies' }
+      : empty;
   const netNewArrCents = chosenBucket ? chosenBucket.net_new_arr_cents : isMultiCurrency ? null : 0;
   const ndrBps = chosenBucket ? chosenBucket.ndr_bps : null;
   const grrBps = chosenBucket ? chosenBucket.grr_bps : null;
@@ -697,20 +717,19 @@ export function buildCanonicalRenewalRadarSummary(
     : chosenBucket
       ? chosenBucket.unavailable_reason
       : 'no_starting_cohort';
-  const customerCount = chosenBucket
+  let customerCount = chosenBucket
     ? chosenBucket.active_customers
     : arrBuckets.reduce((sum, b) => sum + b.active_customers, 0);
 
   const renewalBuckets = metrics.upcoming_renewals.by_currency;
-  const atRiskArrCents =
+  let atRiskAmount: Amount =
     renewalBuckets.length === 0
-      ? 0
+      ? empty
       : renewalBuckets.length === 1
-        ? renewalBuckets[0]!.at_risk_arr_cents
-        : null;
-  const atRiskArrCurrency = renewalBuckets.length === 1 ? renewalBuckets[0]!.currency : null;
+        ? amount(renewalBuckets[0]!.at_risk_arr_cents, renewalBuckets[0]!.currency)
+        : { cents: null, currency: null, reason: 'Multiple currencies' };
 
-  const upcomingItems: UpcomingRenewalItem[] = metrics.upcoming_renewals.items.slice(0, 50).map((item) => ({
+  let upcomingItems: UpcomingRenewalItem[] = metrics.upcoming_renewals.items.slice(0, 50).map((item) => ({
     subscription_id: item.subscription_id,
     plan_name: item.plan_name,
     company_id: item.company_id,
@@ -729,26 +748,121 @@ export function buildCanonicalRenewalRadarSummary(
     has_open_renewal_deal: item.has_open_renewal_deal,
   }));
 
+  let dataSource: RenewalDataSource = 'canonical_subscriptions';
+  let sourceIncomplete = false;
+  let incompleteReason: string | null = null;
+  let overdueCount = metrics.upcoming_renewals.overdue;
+  let next30dCount = metrics.upcoming_renewals.next_30d;
+  let next60dCount = metrics.upcoming_renewals.next_60d;
+  let next90dCount = metrics.upcoming_renewals.next_90d;
+  let totalUpcomingCount = metrics.upcoming_renewals.total_upcoming;
+
+  if (
+    uncoveredLegacy &&
+    (uncoveredLegacy.companies.length > 0 ||
+      uncoveredLegacy.deals.length > 0 ||
+      uncoveredLegacy.source_incomplete)
+  ) {
+    const legacyRadar = computeRenewalRadar({
+      companies: uncoveredLegacy.companies,
+      deals: uncoveredLegacy.deals,
+      source_incomplete: uncoveredLegacy.source_incomplete,
+      nowIso: uncoveredLegacy.nowIso ?? metrics.generated_at,
+    });
+    const legacyContributes =
+      legacyRadar.active_arr_cents === null ||
+      legacyRadar.active_arr_cents > 0 ||
+      legacyRadar.upcoming_renewals.length > 0 ||
+      legacyRadar.source_incomplete;
+
+    if (legacyContributes) {
+      dataSource = 'hybrid_canonical_plus_legacy_deals';
+      sourceIncomplete = legacyRadar.source_incomplete;
+      incompleteReason = legacyRadar.incomplete_reason ?? null;
+
+      const legacyArrAmount: Amount =
+        legacyRadar.active_arr_cents === null
+          ? { cents: null, currency: null, reason: legacyRadar.source_incomplete ? 'Incomplete company or deal data' : 'Multiple currencies' }
+          : amount(legacyRadar.active_arr_cents, legacyRadar.active_arr_currency);
+      const legacyMrrAmount: Amount =
+        legacyRadar.implied_mrr_cents === null
+          ? { cents: null, currency: null, reason: legacyRadar.source_incomplete ? 'Incomplete company or deal data' : 'Multiple currencies' }
+          : amount(legacyRadar.implied_mrr_cents, legacyRadar.implied_mrr_currency);
+      const legacyAtRiskAmount: Amount =
+        legacyRadar.at_risk_renewal_arr_cents === null
+          ? { cents: null, currency: null, reason: legacyRadar.source_incomplete ? 'Incomplete company or deal data' : 'Multiple currencies' }
+          : amount(legacyRadar.at_risk_renewal_arr_cents, legacyRadar.at_risk_renewal_arr_currency);
+
+      activeArrAmount = combine(activeArrAmount, legacyArrAmount);
+      impliedMrrAmount = combine(impliedMrrAmount, legacyMrrAmount);
+      atRiskAmount = combine(atRiskAmount, legacyAtRiskAmount);
+
+      const canonicalActiveCompanies = new Set(uncoveredLegacy.canonical_active_company_ids ?? []);
+      const legacyOnlyCompanyIds = new Set<string>();
+      for (const c of uncoveredLegacy.companies) {
+        if (!canonicalActiveCompanies.has(c.id)) {
+          legacyOnlyCompanyIds.add(c.id);
+        }
+      }
+      for (const d of uncoveredLegacy.deals) {
+        if (d.status === 'won' && d.company_id && !canonicalActiveCompanies.has(d.company_id)) {
+          legacyOnlyCompanyIds.add(d.company_id);
+        }
+      }
+      customerCount =
+        canonicalActiveCompanies.size > 0
+          ? canonicalActiveCompanies.size + legacyOnlyCompanyIds.size
+          : customerCount + legacyOnlyCompanyIds.size;
+
+      if (legacyRadar.upcoming_renewals.length > 0) {
+        const seenUpcoming = new Set<string>();
+        for (const item of upcomingItems) {
+          if (item.company_id) seenUpcoming.add(`company:${item.company_id}`);
+          if (item.deal_id) seenUpcoming.add(`deal:${item.deal_id}`);
+        }
+        const mergedUpcoming = [...upcomingItems];
+        for (const leg of legacyRadar.upcoming_renewals) {
+          if (leg.deal_id && seenUpcoming.has(`deal:${leg.deal_id}`)) continue;
+          if (!leg.deal_id && leg.company_id && seenUpcoming.has(`company:${leg.company_id}`)) continue;
+          mergedUpcoming.push(leg);
+        }
+        mergedUpcoming.sort(
+          (a, b) =>
+            a.days_until_renewal - b.days_until_renewal ||
+            (a.currency ?? '').localeCompare(b.currency ?? '') ||
+            (b.arr_cents ?? 0) - (a.arr_cents ?? 0) ||
+            (a.deal_id ?? a.company_id ?? '').localeCompare(b.deal_id ?? b.company_id ?? ''),
+        );
+        overdueCount = mergedUpcoming.filter((u) => u.window === 'overdue').length;
+        next30dCount = mergedUpcoming.filter((u) => u.window === '30d').length;
+        next60dCount = mergedUpcoming.filter((u) => u.window === '60d').length;
+        next90dCount = mergedUpcoming.filter((u) => u.window === '90d').length;
+        totalUpcomingCount = mergedUpcoming.length;
+        upcomingItems = mergedUpcoming.slice(0, 50);
+      }
+    }
+  }
+
   return {
-    data_source: 'canonical_subscriptions',
+    data_source: dataSource,
     generated_at: metrics.generated_at,
-    source_incomplete: false,
-    incomplete_reason: null,
-    active_arr_cents: activeArrCents,
-    active_arr_currency: activeArrCurrency,
+    source_incomplete: sourceIncomplete,
+    incomplete_reason: incompleteReason,
+    active_arr_cents: activeArrAmount.cents,
+    active_arr_currency: activeArrAmount.currency,
     net_new_arr_cents: netNewArrCents,
     one_time_won_cents: dealTotals.one_time_won_cents,
     one_time_won_currency: dealTotals.one_time_won_currency,
     unclassified_won_cents: dealTotals.unclassified_won_cents,
     unclassified_won_currency: dealTotals.unclassified_won_currency,
-    implied_mrr_cents: impliedMrrCents,
-    implied_mrr_currency: impliedMrrCurrency,
+    implied_mrr_cents: impliedMrrAmount.cents,
+    implied_mrr_currency: impliedMrrAmount.currency,
     expansion_pipeline_cents: dealTotals.expansion_pipeline_cents,
     expansion_pipeline_currency: dealTotals.expansion_pipeline_currency,
     renewal_pipeline_cents: dealTotals.renewal_pipeline_cents,
     renewal_pipeline_currency: dealTotals.renewal_pipeline_currency,
-    at_risk_renewal_arr_cents: atRiskArrCents,
-    at_risk_renewal_arr_currency: atRiskArrCurrency,
+    at_risk_renewal_arr_cents: atRiskAmount.cents,
+    at_risk_renewal_arr_currency: atRiskAmount.currency,
     net_dollar_retention_bps: ndrBps,
     grr_bps: grrBps,
     retention_unavailable_reason: retentionReason,
@@ -757,11 +871,11 @@ export function buildCanonicalRenewalRadarSummary(
     counts: {
       open_renewals: dealTotals.open_renewals,
       open_expansions: dealTotals.open_expansions,
-      overdue: metrics.upcoming_renewals.overdue,
-      next_30d: metrics.upcoming_renewals.next_30d,
-      next_60d: metrics.upcoming_renewals.next_60d,
-      next_90d: metrics.upcoming_renewals.next_90d,
-      total_upcoming: metrics.upcoming_renewals.total_upcoming,
+      overdue: overdueCount,
+      next_30d: next30dCount,
+      next_60d: next60dCount,
+      next_90d: next90dCount,
+      total_upcoming: totalUpcomingCount,
     },
     upcoming_renewals: upcomingItems,
   };

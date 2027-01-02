@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
   getCurrencyMinorUnitExponent,
   isValidIsoCurrency,
+  RbacDeniedError,
   type CreateSubscriptionRequest,
   type CreateSubscriptionRevisionRequest,
   type SubscriptionBillingInterval,
@@ -43,6 +44,13 @@ export interface MaterializeSubscriptionFromQuoteResult {
   one_time_cents: number;
 }
 
+export interface SubscriptionRbacScope {
+  dealRowScope: 'all' | 'team' | 'owned';
+  companyRowScope: 'all' | 'team' | 'owned';
+  actorId: string;
+  teamMemberIds?: readonly string[];
+}
+
 export interface ListSubscriptionsFilter {
   companyId?: string;
   status?: SubscriptionStatus;
@@ -50,6 +58,7 @@ export interface ListSubscriptionsFilter {
   renewingWithinDays?: number;
   limit?: number;
   cursor?: string;
+  rbacScope?: SubscriptionRbacScope;
 }
 
 export interface ListSubscriptionsResult {
@@ -63,8 +72,18 @@ export interface SubscriptionWithRevisionsResult {
   revisions: SubscriptionRevisionRecord[];
 }
 
+export interface GetSubscriptionOptions {
+  rbacScope?: SubscriptionRbacScope;
+}
+
+export interface CreateSubscriptionOptions {
+  warrantActionId?: string | null;
+  rbacScope?: SubscriptionRbacScope;
+}
+
 export interface RecordSubscriptionRevisionOptions {
   warrantActionId?: string | null;
+  rbacScope?: SubscriptionRbacScope;
 }
 
 export interface SaasBookingsSummary {
@@ -708,12 +727,10 @@ export async function materializeSubscriptionFromQuoteTx(
   }
 
   const termEnd = computeSubscriptionTermEnd(signedDate, breakdown.billing_interval);
-  const planName =
+  const planName = (
     input.planName?.trim() ||
-    String(breakdown.snapshot.find((li) => li.billing_interval !== 'one_time')?.name ?? 'Subscription Plan').slice(
-      0,
-      256,
-    );
+    String(breakdown.snapshot.find((li) => li.billing_interval !== 'one_time')?.name ?? 'Subscription Plan')
+  ).slice(0, 256);
 
   if (!existingSubRow) {
     const subInsert = await client.query<Record<string, unknown>>(
@@ -922,7 +939,7 @@ export async function materializeSubscriptionFromQuoteTx(
   );
   const updatedSub = mapSubscriptionRow(subUpdate.rows[0]!);
 
-  await syncCompanyArrMonotonicallyTx(client, companyId);
+  await syncCompanyArrExactIfSingleCurrencyTx(client, companyId, currency);
 
   return {
     materialized: true,
@@ -935,12 +952,173 @@ export async function materializeSubscriptionFromQuoteTx(
   };
 }
 
+async function resolveAllowedTeamOwnersTx(
+  client: PoolClient,
+  actorId: string,
+  teamMemberIds: readonly string[] = [],
+): Promise<Set<string>> {
+  const allowed = new Set<string>([actorId]);
+  for (const id of teamMemberIds) {
+    if (typeof id === 'string' && id.trim()) allowed.add(id.trim());
+  }
+  const peerRes = await client.query<{ user_id: string }>(
+    `SELECT DISTINCT peer.user_id
+     FROM public.crm_team_members me
+     JOIN public.crm_team_members peer
+       ON peer.org_id = me.org_id AND peer.team_id = me.team_id
+     WHERE me.user_id = $1::text`,
+    [actorId],
+  );
+  for (const row of peerRes.rows) {
+    if (row.user_id) allowed.add(row.user_id);
+  }
+  return allowed;
+}
+
+function matchesOwnerScope(
+  ownerId: string | null | undefined,
+  rowScope: 'all' | 'team' | 'owned',
+  actorId: string,
+  allowedTeamOwners: ReadonlySet<string>,
+): boolean {
+  if (rowScope === 'all') return true;
+  if (typeof ownerId !== 'string' || ownerId.trim() === '') return false;
+  if (ownerId === actorId) return true;
+  return rowScope === 'team' && allowedTeamOwners.has(ownerId);
+}
+
+async function resolveSubscriptionCreateTargetTx(
+  client: PoolClient,
+  companyId: string,
+  originDealId: string | null,
+  requestedOwnerId: string | null | undefined,
+  fallbackActorId: string,
+  rbacScope?: SubscriptionRbacScope,
+): Promise<{ effectiveOwnerId: string }> {
+  const compRes = await client.query<{ id: string; owner_id: string | null }>(
+    `SELECT id, owner_id FROM public.crm_companies WHERE id = $1::uuid AND archived_at IS NULL LIMIT 1`,
+    [companyId],
+  );
+  const compRow = compRes.rows[0];
+  if (!compRow) {
+    throw new CrmDomainError(404, 'COMPANY_NOT_FOUND', `Company '${companyId}' not found`);
+  }
+
+  if (!rbacScope) {
+    return { effectiveOwnerId: requestedOwnerId?.trim() || fallbackActorId };
+  }
+
+  const needsTeam = rbacScope.dealRowScope === 'team' || rbacScope.companyRowScope === 'team';
+  const allowedTeamOwners = needsTeam
+    ? await resolveAllowedTeamOwnersTx(client, rbacScope.actorId, rbacScope.teamMemberIds)
+    : new Set<string>([rbacScope.actorId]);
+
+  if (!matchesOwnerScope(compRow.owner_id, rbacScope.companyRowScope, rbacScope.actorId, allowedTeamOwners)) {
+    throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', `Role policy restricts access to company '${companyId}'`);
+  }
+  if (
+    rbacScope.dealRowScope !== 'all' &&
+    typeof compRow.owner_id === 'string' &&
+    compRow.owner_id.trim() !== '' &&
+    !matchesOwnerScope(compRow.owner_id, rbacScope.dealRowScope, rbacScope.actorId, allowedTeamOwners)
+  ) {
+    throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', `Role policy restricts creating subscriptions on company '${companyId}'`);
+  }
+
+  if (originDealId && rbacScope.dealRowScope !== 'all') {
+    const dealRes = await client.query<{ owner_id: string | null }>(
+      `SELECT owner_id FROM public.crm_deals WHERE id = $1::uuid AND archived_at IS NULL LIMIT 1`,
+      [originDealId],
+    );
+    const dealRow = dealRes.rows[0];
+    if (dealRow && !matchesOwnerScope(dealRow.owner_id, rbacScope.dealRowScope, rbacScope.actorId, allowedTeamOwners)) {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', `Role policy restricts access to deal '${originDealId}'`);
+    }
+  }
+
+  if (rbacScope.dealRowScope === 'owned') {
+    return { effectiveOwnerId: rbacScope.actorId };
+  }
+  const trimmedOwner = requestedOwnerId?.trim() || rbacScope.actorId;
+  if (
+    rbacScope.dealRowScope === 'team' &&
+    !matchesOwnerScope(trimmedOwner, 'team', rbacScope.actorId, allowedTeamOwners)
+  ) {
+    throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts assigning subscription owner outside team scope');
+  }
+  return { effectiveOwnerId: trimmedOwner };
+}
+
+export async function assertSubscriptionCreateTargetAccessible(
+  pool: Pool,
+  ctx: ActorContext,
+  companyIdRaw: string,
+  originDealIdRaw: string | null | undefined,
+  requestedOwnerId: string | null | undefined,
+  rbacScope: SubscriptionRbacScope,
+): Promise<{ effectiveOwnerId: string }> {
+  const companyId = assertUuid(companyIdRaw, 'company_id');
+  const originDealId = originDealIdRaw ? assertUuid(originDealIdRaw, 'origin_deal_id') : null;
+  const fallbackActorId = ctx.actorId?.trim() || 'system';
+  return withOrgRead(pool, ctx.orgId, (client) =>
+    resolveSubscriptionCreateTargetTx(client, companyId, originDealId, requestedOwnerId, fallbackActorId, rbacScope),
+  );
+}
+
+async function assertSubscriptionRowScopeTx(
+  client: PoolClient,
+  subscriptionId: string,
+  subscriptionOwnerId: string | null,
+  companyOwnerId: string | null,
+  rbacScope?: SubscriptionRbacScope,
+): Promise<void> {
+  if (!rbacScope) return;
+  if (rbacScope.dealRowScope === 'all' && rbacScope.companyRowScope === 'all') return;
+  const needsTeam = rbacScope.dealRowScope === 'team' || rbacScope.companyRowScope === 'team';
+  const allowedTeamOwners = needsTeam
+    ? await resolveAllowedTeamOwnersTx(client, rbacScope.actorId, rbacScope.teamMemberIds)
+    : new Set<string>([rbacScope.actorId]);
+
+  if (
+    !matchesOwnerScope(subscriptionOwnerId, rbacScope.dealRowScope, rbacScope.actorId, allowedTeamOwners) ||
+    !matchesOwnerScope(companyOwnerId, rbacScope.companyRowScope, rbacScope.actorId, allowedTeamOwners)
+  ) {
+    throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', `Role policy restricts access to subscription '${subscriptionId}'`);
+  }
+}
+
+export async function assertSubscriptionAccessible(
+  pool: Pool,
+  ctx: ActorContext,
+  subscriptionIdRaw: string,
+  rbacScope: SubscriptionRbacScope,
+): Promise<void> {
+  const subscriptionId = assertUuid(subscriptionIdRaw, 'subscription_id');
+  await withOrgRead(pool, ctx.orgId, async (client) => {
+    const res = await client.query<{ owner_id: string | null; company_owner_id: string | null }>(
+      `SELECT s.owner_id, c.owner_id AS company_owner_id
+       FROM public.crm_subscriptions s
+       LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
+       WHERE s.id = $1::uuid
+       LIMIT 1`,
+      [subscriptionId],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'SUBSCRIPTION_NOT_FOUND', `Subscription '${subscriptionId}' not found`);
+    }
+    await assertSubscriptionRowScopeTx(client, subscriptionId, row.owner_id, row.company_owner_id, rbacScope);
+  });
+}
+
 export async function createSubscription(
   pool: Pool,
   ctx: ActorContext,
   input: CreateSubscriptionRequest,
-): Promise<{ subscription: SubscriptionRecord; revision: SubscriptionRevisionRecord }> {
+  opts: CreateSubscriptionOptions = {},
+): Promise<{ subscription: SubscriptionRecord; revision: SubscriptionRevisionRecord; alreadyExisted: boolean }> {
   const companyId = assertUuid(input.company_id, 'company_id');
+  const originDealId = input.origin_deal_id ? assertUuid(input.origin_deal_id, 'origin_deal_id') : null;
   const currency = assertValidCurrency(input.currency, 'currency');
   const startedOn = assertValidIsoDate(input.started_on, 'started_on');
   const termStart = assertValidIsoDate(input.current_term_start, 'current_term_start');
@@ -959,14 +1137,67 @@ export async function createSubscription(
   }
   const actorId = ctx.actorId?.trim() || 'system';
   const externalKey = input.external_contract_key?.trim() ? input.external_contract_key.trim() : null;
+  const warrantActionId = opts.warrantActionId?.trim() || null;
 
   return withOrgTx(pool, ctx.orgId, async (client) => {
-    const compRes = await client.query<{ id: string }>(
-      `SELECT id FROM public.crm_companies WHERE id = $1::uuid AND archived_at IS NULL LIMIT 1`,
-      [companyId],
+    const { effectiveOwnerId } = await resolveSubscriptionCreateTargetTx(
+      client,
+      companyId,
+      originDealId,
+      input.owner_id,
+      actorId,
+      opts.rbacScope,
     );
-    if (!compRes.rows[0]) {
-      throw new CrmDomainError(404, 'COMPANY_NOT_FOUND', `Company '${companyId}' not found`);
+
+    if (warrantActionId) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, [
+        `${ctx.orgId}:sub_create:${warrantActionId}`,
+      ]);
+      const priorWarrantRes = await client.query<{ subscription_id: string | null; revision_id: string | null }>(
+        `SELECT record_id::text AS subscription_id, field_changes_json->>'revision_id' AS revision_id
+         FROM public.crm_audit_events
+         WHERE object_slug = 'subscription'
+           AND action = 'subscription.created'
+           AND field_changes_json->>'warrant_action_id' = $1::text
+         ORDER BY occurred_at DESC
+         LIMIT 1`,
+        [warrantActionId],
+      );
+      const priorSubId = priorWarrantRes.rows[0]?.subscription_id;
+      if (priorSubId && UUID_RE.test(priorSubId)) {
+        const existingSubRes = await client.query<Record<string, unknown>>(
+          `SELECT ${SUBSCRIPTION_SELECT_COLS}
+           FROM public.crm_subscriptions s
+           WHERE s.id = $1::uuid
+           LIMIT 1`,
+          [priorSubId],
+        );
+        const priorRevId = priorWarrantRes.rows[0]?.revision_id;
+        const existingRevRes =
+          priorRevId && UUID_RE.test(priorRevId)
+            ? await client.query<Record<string, unknown>>(
+                `SELECT ${REVISION_SELECT_COLS}
+                 FROM public.crm_subscription_revisions r
+                 WHERE r.id = $1::uuid
+                 LIMIT 1`,
+                [priorRevId],
+              )
+            : await client.query<Record<string, unknown>>(
+                `SELECT ${REVISION_SELECT_COLS}
+                 FROM public.crm_subscription_revisions r
+                 WHERE r.subscription_id = $1::uuid
+                 ORDER BY r.revision_num ASC
+                 LIMIT 1`,
+                [priorSubId],
+              );
+        if (existingSubRes.rows[0] && existingRevRes.rows[0]) {
+          return {
+            subscription: mapSubscriptionRow(existingSubRes.rows[0]),
+            revision: mapRevisionRow(existingRevRes.rows[0]),
+            alreadyExisted: true,
+          };
+        }
+      }
     }
 
     let subRow: Record<string, unknown>;
@@ -1005,7 +1236,7 @@ export async function createSubscription(
           ctx.orgId,
           companyId,
           input.primary_person_id ?? null,
-          input.origin_deal_id ?? null,
+          originDealId,
           input.latest_quote_id ?? null,
           externalKey,
           input.plan_name.trim(),
@@ -1021,7 +1252,7 @@ export async function createSubscription(
           input.auto_renew ?? true,
           churnedOn,
           input.churn_reason_code ?? null,
-          input.owner_id ?? actorId,
+          effectiveOwnerId,
           JSON.stringify(input.custom_fields ?? {}),
         ],
       );
@@ -1091,16 +1322,18 @@ export async function createSubscription(
         ctx.actorKind ?? 'person',
         actorId,
         JSON.stringify({
+          revision_id: revision.id,
           company_id: companyId,
           plan_name: subscription.plan_name,
           currency,
           current_arr_cents: subscription.current_arr_cents,
           started_on: startedOn,
+          ...(warrantActionId ? { warrant_action_id: warrantActionId } : {}),
         }),
       ],
     );
 
-    return { subscription, revision };
+    return { subscription, revision, alreadyExisted: false };
   });
 }
 
@@ -1110,13 +1343,16 @@ export async function recordSubscriptionRevision(
   subscriptionIdRaw: string,
   input: CreateSubscriptionRevisionRequest,
   opts: RecordSubscriptionRevisionOptions = {},
-): Promise<{ subscription: SubscriptionRecord; revision: SubscriptionRevisionRecord }> {
+): Promise<{ subscription: SubscriptionRecord; revision: SubscriptionRevisionRecord; alreadyExisted: boolean }> {
   const subscriptionId = assertUuid(subscriptionIdRaw, 'subscription_id');
   const currency = assertValidCurrency(input.currency, 'currency');
   const effectiveFrom = assertValidIsoDate(input.effective_from, 'effective_from');
-  const explicitEffectiveTo = input.effective_to ? assertValidIsoDate(input.effective_to, 'effective_to') : null;
-  if (explicitEffectiveTo && explicitEffectiveTo < effectiveFrom) {
-    throw new CrmDomainError(422, 'INVALID_DATE_RANGE', 'effective_to must be on or after effective_from');
+  if (input.effective_to !== undefined && input.effective_to !== null) {
+    throw new CrmDomainError(
+      422,
+      'VALIDATION_ERROR',
+      'effective_to is system-managed and closed automatically by subsequent revisions; record a churn revision to terminate a subscription',
+    );
   }
   const newTermStart = input.new_term_start ? assertValidIsoDate(input.new_term_start, 'new_term_start') : null;
   const newTermEnd = input.new_term_end ? assertValidIsoDate(input.new_term_end, 'new_term_end') : null;
@@ -1155,6 +1391,20 @@ export async function recordSubscriptionRevision(
     }
     const existingSub = mapSubscriptionRow(subRow);
 
+    if (opts.rbacScope && (opts.rbacScope.dealRowScope !== 'all' || opts.rbacScope.companyRowScope !== 'all')) {
+      const compRes = await client.query<{ owner_id: string | null }>(
+        `SELECT owner_id FROM public.crm_companies WHERE id = $1::uuid AND archived_at IS NULL LIMIT 1`,
+        [existingSub.company_id],
+      );
+      await assertSubscriptionRowScopeTx(
+        client,
+        subscriptionId,
+        existingSub.owner_id,
+        compRes.rows[0]?.owner_id ?? null,
+        opts.rbacScope,
+      );
+    }
+
     if (existingSub.currency !== currency) {
       throw new CrmDomainError(
         422,
@@ -1189,6 +1439,7 @@ export async function recordSubscriptionRevision(
           return {
             subscription: existingSub,
             revision: mapRevisionRow(existingWarrantRevRes.rows[0]),
+            alreadyExisted: true,
           };
         }
       }
@@ -1212,7 +1463,7 @@ export async function recordSubscriptionRevision(
             `source_quote_id '${input.source_quote_id}' is already linked to another subscription`,
           );
         }
-        return { subscription: existingSub, revision: dupRev };
+        return { subscription: existingSub, revision: dupRev, alreadyExisted: true };
       }
     }
 
@@ -1339,9 +1590,9 @@ export async function recordSubscriptionRevision(
          created_by
        )
        VALUES (
-         $1, $2::uuid, $3, $4, $5::date, $6::date, $7,
-         $8::bigint, $9::bigint, $10::bigint, $11::bigint, $12::bigint,
-         $13, $14::uuid, $15::uuid, $16::jsonb, $17, $18
+         $1, $2::uuid, $3, $4, $5::date, NULL, $6,
+         $7::bigint, $8::bigint, $9::bigint, $10::bigint, $11::bigint,
+         $12, $13::uuid, $14::uuid, $15::jsonb, $16, $17
        )
        RETURNING ${REVISION_SELECT_COLS.replace(/\br\./g, '')}`,
       [
@@ -1350,7 +1601,6 @@ export async function recordSubscriptionRevision(
         nextRevisionNum,
         input.event_type,
         effectiveFrom,
-        explicitEffectiveTo,
         currency,
         previousArr,
         input.new_arr_cents,
@@ -1438,7 +1688,7 @@ export async function recordSubscriptionRevision(
       ],
     );
 
-    return { subscription, revision };
+    return { subscription, revision, alreadyExisted: false };
   });
 }
 
@@ -1455,6 +1705,12 @@ export async function listSubscriptions(
       ? Math.max(0, Math.min(3650, filter.renewingWithinDays))
       : null;
   const limit = Math.max(1, Math.min(200, Math.trunc(filter.limit ?? 50)));
+  const dealRowScope = filter.rbacScope?.dealRowScope ?? 'all';
+  const companyRowScope = filter.rbacScope?.companyRowScope ?? 'all';
+  const scopeActorId = filter.rbacScope?.actorId ?? ctx.actorId;
+  const scopeTeamIds = Array.from(
+    new Set([scopeActorId, ...(filter.rbacScope?.teamMemberIds ?? ctx.teamIds ?? [])].filter(Boolean)),
+  );
 
   let cursorTermEnd: string | null = null;
   let cursorId: string | null = null;
@@ -1469,14 +1725,55 @@ export async function listSubscriptions(
   }
 
   return withOrgRead(pool, ctx.orgId, async (client) => {
+    const scopeWhere = `
+      AND (
+        $5::text = 'all'
+        OR ($5::text = 'owned' AND s.owner_id IS NOT NULL AND s.owner_id = $7::text)
+        OR (
+          $5::text = 'team'
+          AND s.owner_id IS NOT NULL
+          AND (
+            s.owner_id = $7::text
+            OR s.owner_id = ANY($8::text[])
+            OR s.owner_id IN (
+              SELECT peer.user_id
+              FROM public.crm_team_members me
+              JOIN public.crm_team_members peer ON peer.org_id = me.org_id AND peer.team_id = me.team_id
+              WHERE me.user_id = $7::text
+            )
+          )
+        )
+      )
+      AND (
+        $6::text = 'all'
+        OR ($6::text = 'owned' AND c.owner_id IS NOT NULL AND c.owner_id = $7::text)
+        OR (
+          $6::text = 'team'
+          AND c.owner_id IS NOT NULL
+          AND (
+            c.owner_id = $7::text
+            OR c.owner_id = ANY($8::text[])
+            OR c.owner_id IN (
+              SELECT peer.user_id
+              FROM public.crm_team_members me
+              JOIN public.crm_team_members peer ON peer.org_id = me.org_id AND peer.team_id = me.team_id
+              WHERE me.user_id = $7::text
+            )
+          )
+        )
+      )
+    `;
+
     const countRes = await client.query<{ cnt: string }>(
       `SELECT COUNT(*)::text AS cnt
        FROM public.crm_subscriptions s
+       LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
        WHERE ($1::uuid IS NULL OR s.company_id = $1::uuid)
          AND ($2::text IS NULL OR s.status = $2::text)
          AND ($3::text IS NULL OR UPPER(s.currency) = $3::text)
-         AND ($4::int IS NULL OR (s.status = 'active' AND s.current_term_end <= (CURRENT_DATE + ($4::int * INTERVAL '1 day'))::date))`,
-      [companyId, status, currency, renewingWithinDays],
+         AND ($4::int IS NULL OR (s.status = 'active' AND s.current_term_end <= (CURRENT_DATE + ($4::int * INTERVAL '1 day'))::date))
+         ${scopeWhere}`,
+      [companyId, status, currency, renewingWithinDays, dealRowScope, companyRowScope, scopeActorId, scopeTeamIds],
     );
     const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
 
@@ -1490,13 +1787,26 @@ export async function listSubscriptions(
          AND ($2::text IS NULL OR s.status = $2::text)
          AND ($3::text IS NULL OR UPPER(s.currency) = $3::text)
          AND ($4::int IS NULL OR (s.status = 'active' AND s.current_term_end <= (CURRENT_DATE + ($4::int * INTERVAL '1 day'))::date))
+         ${scopeWhere}
          AND (
-           $5::date IS NULL
-           OR (s.current_term_end, s.id) > ($5::date, $6::uuid)
+           $9::date IS NULL
+           OR (s.current_term_end, s.id) > ($9::date, $10::uuid)
          )
        ORDER BY s.current_term_end ASC, s.id ASC
-       LIMIT $7`,
-      [companyId, status, currency, renewingWithinDays, cursorTermEnd, cursorId, limit + 1],
+       LIMIT $11`,
+      [
+        companyId,
+        status,
+        currency,
+        renewingWithinDays,
+        dealRowScope,
+        companyRowScope,
+        scopeActorId,
+        scopeTeamIds,
+        cursorTermEnd,
+        cursorId,
+        limit + 1,
+      ],
     );
 
     const hasMore = rowsRes.rows.length > limit;
@@ -1519,13 +1829,15 @@ export async function getSubscriptionWithRevisions(
   pool: Pool,
   ctx: ActorContext,
   subscriptionIdRaw: string,
+  opts: GetSubscriptionOptions = {},
 ): Promise<SubscriptionWithRevisionsResult> {
   const subscriptionId = assertUuid(subscriptionIdRaw, 'subscription_id');
   return withOrgRead(pool, ctx.orgId, async (client) => {
     const subRes = await client.query<Record<string, unknown>>(
       `SELECT
          ${SUBSCRIPTION_SELECT_COLS},
-         c.name AS company_name
+         c.name AS company_name,
+         c.owner_id AS company_owner_id
        FROM public.crm_subscriptions s
        LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
        WHERE s.id = $1::uuid
@@ -1536,6 +1848,13 @@ export async function getSubscriptionWithRevisions(
     if (!subRow) {
       throw new CrmDomainError(404, 'SUBSCRIPTION_NOT_FOUND', `Subscription '${subscriptionId}' not found`);
     }
+    await assertSubscriptionRowScopeTx(
+      client,
+      subscriptionId,
+      subRow.owner_id ? String(subRow.owner_id) : null,
+      subRow.company_owner_id ? String(subRow.company_owner_id) : null,
+      opts.rbacScope,
+    );
     const revRes = await client.query<Record<string, unknown>>(
       `SELECT ${REVISION_SELECT_COLS}
        FROM public.crm_subscription_revisions r
@@ -1698,6 +2017,10 @@ interface RawCohortCellRow {
   starting_subscriptions: number;
   starting_customers: number;
   starting_arr_cents: string;
+  current_retained_subscriptions: number;
+  current_retained_customers: number;
+  current_arr_cents: string;
+  current_grr_retained_arr_cents: string;
   period_idx: number;
   period_label: string;
   as_of_date: string;
@@ -1715,6 +2038,10 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
     const startingArr = toSafeInt(r.starting_arr_cents);
     const startingSubs = toSafeInt(r.starting_subscriptions);
     const startingCustomers = toSafeInt(r.starting_customers);
+    const currentRetainedSubs = toSafeInt(r.current_retained_subscriptions);
+    const currentRetainedCustomers = toSafeInt(r.current_retained_customers);
+    const currentArr = toSafeInt(r.current_arr_cents);
+    const currentGrrRetainedArr = toSafeInt(r.current_grr_retained_arr_cents);
     const retainedSubs = toSafeInt(r.retained_subscriptions);
     const retainedCustomers = toSafeInt(r.retained_customers);
     const retainedArr = toSafeInt(r.retained_arr_cents);
@@ -1731,12 +2058,12 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
         starting_subscriptions: startingSubs,
         starting_customers: startingCustomers,
         starting_arr_cents: startingArr,
-        retained_subscriptions: retainedSubs,
-        retained_customers: retainedCustomers,
-        current_arr_cents: retainedArr,
-        logo_retention_bps: startingSubs > 0 ? computeBpsExact(retainedSubs, startingSubs) : null,
-        grr_bps: grrBps,
-        ndr_bps: ndrBps,
+        retained_subscriptions: currentRetainedSubs,
+        retained_customers: currentRetainedCustomers,
+        current_arr_cents: currentArr,
+        logo_retention_bps: startingSubs > 0 ? computeBpsExact(currentRetainedSubs, startingSubs) : null,
+        grr_bps: computeBpsExact(currentGrrRetainedArr, startingArr),
+        ndr_bps: computeBpsExact(currentArr, startingArr),
         periods: [],
       };
       byKey.set(key, cohort);
@@ -1752,14 +2079,6 @@ function assembleCohortRows(rows: ReadonlyArray<RawCohortCellRow>): CanonicalCoh
       ndr_bps: ndrBps,
       grr_bps: grrBps,
     });
-
-    // Rows arrive ordered by period_idx ASC, so the last cell is always the cohort's latest state as of endDate
-    cohort.retained_subscriptions = retainedSubs;
-    cohort.retained_customers = retainedCustomers;
-    cohort.current_arr_cents = retainedArr;
-    cohort.logo_retention_bps = startingSubs > 0 ? computeBpsExact(retainedSubs, startingSubs) : null;
-    cohort.grr_bps = grrBps;
-    cohort.ndr_bps = ndrBps;
   }
   return [...byKey.values()];
 }
@@ -1857,7 +2176,6 @@ export async function getCanonicalSaasMetrics(
          FROM public.crm_subscription_revisions r
          JOIN public.crm_subscriptions s ON s.id = r.subscription_id
          WHERE r.effective_from <= $1::date
-           AND (r.effective_to IS NULL OR r.effective_to >= $1::date)
          ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
        ),
        end_snap AS (
@@ -1870,7 +2188,6 @@ export async function getCanonicalSaasMetrics(
          FROM public.crm_subscription_revisions r
          JOIN public.crm_subscriptions s ON s.id = r.subscription_id
          WHERE r.effective_from <= $2::date
-           AND (r.effective_to IS NULL OR r.effective_to >= $2::date)
          ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
        ),
        period_revs AS (
@@ -2095,6 +2412,25 @@ export async function getCanonicalSaasMetrics(
          FROM base_subs
          GROUP BY currency, cohort_start
        ),
+       cohort_summary AS (
+         SELECT
+           bs.currency,
+           bs.cohort_start,
+           COUNT(*) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_subscriptions,
+           COUNT(DISTINCT bs.company_id) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_customers,
+           COALESCE(SUM(COALESCE(end_snap.arr_cents, 0)), 0)::bigint AS current_arr_cents,
+           COALESCE(SUM(LEAST(COALESCE(end_snap.arr_cents, 0), bs.initial_arr_cents)), 0)::bigint AS current_grr_retained_arr_cents
+         FROM base_subs bs
+         LEFT JOIN LATERAL (
+           SELECT r.new_arr_cents::bigint AS arr_cents
+           FROM public.crm_subscription_revisions r
+           WHERE r.subscription_id = bs.subscription_id
+             AND r.effective_from <= $1::date
+           ORDER BY r.effective_from DESC, r.revision_num DESC
+           LIMIT 1
+         ) end_snap ON true
+         GROUP BY bs.currency, bs.cohort_start
+       ),
        cohort_periods AS (
          SELECT
            c.currency,
@@ -2129,6 +2465,10 @@ export async function getCanonicalSaasMetrics(
          cp.starting_subscriptions,
          cp.starting_customers,
          cp.starting_arr_cents::text AS starting_arr_cents,
+         COALESCE(cs.current_retained_subscriptions, 0)::int AS current_retained_subscriptions,
+         COALESCE(cs.current_retained_customers, 0)::int AS current_retained_customers,
+         COALESCE(cs.current_arr_cents, 0)::text AS current_arr_cents,
+         COALESCE(cs.current_grr_retained_arr_cents, 0)::text AS current_grr_retained_arr_cents,
          cp.period_idx,
          cp.period_label,
          cp.as_of_date::text AS as_of_date,
@@ -2137,6 +2477,9 @@ export async function getCanonicalSaasMetrics(
          COALESCE(agg.retained_arr_cents, 0)::text AS retained_arr_cents,
          COALESCE(agg.grr_retained_arr_cents, 0)::text AS grr_retained_arr_cents
        FROM cohort_periods cp
+       JOIN cohort_summary cs
+         ON cs.currency = cp.currency
+        AND cs.cohort_start = cp.cohort_start
        LEFT JOIN LATERAL (
          SELECT
            COUNT(*) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_subscriptions,
@@ -2149,7 +2492,6 @@ export async function getCanonicalSaasMetrics(
            FROM public.crm_subscription_revisions r
            WHERE r.subscription_id = bs.subscription_id
              AND r.effective_from <= cp.as_of_date
-             AND (r.effective_to IS NULL OR r.effective_to >= cp.as_of_date)
            ORDER BY r.effective_from DESC, r.revision_num DESC
            LIMIT 1
          ) snap ON true
@@ -2419,7 +2761,6 @@ export async function getCanonicalSaasMetrics(
              JOIN public.crm_subscriptions s ON s.id = r.subscription_id
              JOIN fx_tbl fx ON fx.ccy = UPPER(s.currency)
              WHERE r.effective_from <= $1::date
-               AND (r.effective_to IS NULL OR r.effective_to >= $1::date)
              ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
            ),
            end_snap AS (
@@ -2432,7 +2773,6 @@ export async function getCanonicalSaasMetrics(
              JOIN public.crm_subscriptions s ON s.id = r.subscription_id
              JOIN fx_tbl fx ON fx.ccy = UPPER(s.currency)
              WHERE r.effective_from <= $2::date
-               AND (r.effective_to IS NULL OR r.effective_to >= $2::date)
              ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
            ),
            period_revs AS (
@@ -2598,6 +2938,24 @@ export async function getCanonicalSaasMetrics(
              FROM base_subs
              GROUP BY cohort_start
            ),
+           cohort_summary AS (
+             SELECT
+               bs.cohort_start,
+               COUNT(*) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_subscriptions,
+               COUNT(DISTINCT bs.company_id) FILTER (WHERE COALESCE(end_snap.arr_cents, 0) > 0)::int AS current_retained_customers,
+               COALESCE(SUM(COALESCE(end_snap.arr_cents, 0)), 0)::bigint AS current_arr_cents,
+               COALESCE(SUM(LEAST(COALESCE(end_snap.arr_cents, 0), bs.initial_arr_cents)), 0)::bigint AS current_grr_retained_arr_cents
+             FROM base_subs bs
+             LEFT JOIN LATERAL (
+               SELECT ROUND((r.new_arr_cents::numeric * bs.mult_num) / bs.mult_den)::bigint AS arr_cents
+               FROM public.crm_subscription_revisions r
+               WHERE r.subscription_id = bs.subscription_id
+                 AND r.effective_from <= $1::date
+               ORDER BY r.effective_from DESC, r.revision_num DESC
+               LIMIT 1
+             ) end_snap ON true
+             GROUP BY bs.cohort_start
+           ),
            cohort_periods AS (
              SELECT
                c.cohort_start,
@@ -2631,6 +2989,10 @@ export async function getCanonicalSaasMetrics(
              cp.starting_subscriptions,
              cp.starting_customers,
              cp.starting_arr_cents::text AS starting_arr_cents,
+             COALESCE(cs.current_retained_subscriptions, 0)::int AS current_retained_subscriptions,
+             COALESCE(cs.current_retained_customers, 0)::int AS current_retained_customers,
+             COALESCE(cs.current_arr_cents, 0)::text AS current_arr_cents,
+             COALESCE(cs.current_grr_retained_arr_cents, 0)::text AS current_grr_retained_arr_cents,
              cp.period_idx,
              cp.period_label,
              cp.as_of_date::text AS as_of_date,
@@ -2639,6 +3001,7 @@ export async function getCanonicalSaasMetrics(
              COALESCE(agg.retained_arr_cents, 0)::text AS retained_arr_cents,
              COALESCE(agg.grr_retained_arr_cents, 0)::text AS grr_retained_arr_cents
            FROM cohort_periods cp
+           JOIN cohort_summary cs ON cs.cohort_start = cp.cohort_start
            LEFT JOIN LATERAL (
              SELECT
                COUNT(*) FILTER (WHERE COALESCE(snap.arr_cents, 0) > 0)::int AS retained_subscriptions,
@@ -2651,7 +3014,6 @@ export async function getCanonicalSaasMetrics(
                FROM public.crm_subscription_revisions r
                WHERE r.subscription_id = bs.subscription_id
                  AND r.effective_from <= cp.as_of_date
-                 AND (r.effective_to IS NULL OR r.effective_to >= cp.as_of_date)
                ORDER BY r.effective_from DESC, r.revision_num DESC
                LIMIT 1
              ) snap ON true
@@ -2837,11 +3199,313 @@ export async function getWholeOrgDealRenewalPipelineTotals(
   };
 }
 
+export interface UncoveredLegacyRenewalCompany {
+  id: string;
+  name: string;
+  domain_norm: string | null;
+  currency: string | null;
+  arr_cents: number;
+  owner_id: string | null;
+  lifecycle_stage: string;
+  custom_fields: Record<string, unknown>;
+  updated_at: string;
+}
+
+export interface UncoveredLegacyRenewalDeal {
+  id: string;
+  title: string;
+  stage_slug: string;
+  status: 'open' | 'won' | 'lost';
+  currency: string | null;
+  amount_cents: number;
+  recurring_arr_cents: number | null;
+  one_time_cents: number | null;
+  line_item_count: number;
+  close_date: string | null;
+  won_at: string | null;
+  company_id: string | null;
+  primary_person_id: string | null;
+  owner_id: string | null;
+  subscription_contract_id: string | null;
+  custom_fields: Record<string, unknown>;
+  updated_at: string;
+}
+
+export interface UncoveredLegacyRenewalData {
+  source_incomplete: boolean;
+  canonical_active_company_ids: string[];
+  companies: UncoveredLegacyRenewalCompany[];
+  deals: UncoveredLegacyRenewalDeal[];
+}
+
+/**
+ * Loads ONLY legacy recurring won deals and legacy ARR companies NOT yet materialized into
+ * `crm_subscriptions` / `crm_subscription_revisions`, enabling lossless hybrid renewal radar
+ * composition during org upgrade without double-counting canonical subscriptions.
+ */
+export async function getUncoveredLegacyRenewalData(
+  pool: Pool,
+  ctx: ActorContext,
+): Promise<UncoveredLegacyRenewalData> {
+  const rowLimit = 5000;
+  const res = await withOrgReadQuery<{
+    payload: {
+      canonical_active_company_ids: string[];
+      source_incomplete: boolean;
+      companies: UncoveredLegacyRenewalCompany[];
+      deals: UncoveredLegacyRenewalDeal[];
+    };
+  }>(
+    pool,
+    ctx.orgId,
+    `WITH canonical_companies AS (
+       SELECT DISTINCT company_id FROM public.crm_subscriptions
+     ),
+     canonical_active_companies AS (
+       SELECT DISTINCT company_id
+       FROM public.crm_subscriptions
+       WHERE status = 'active' AND current_arr_cents > 0
+     ),
+     covered_deal_ids AS (
+       SELECT origin_deal_id AS id FROM public.crm_subscriptions WHERE origin_deal_id IS NOT NULL
+       UNION
+       SELECT source_deal_id AS id FROM public.crm_subscription_revisions WHERE source_deal_id IS NOT NULL
+     ),
+     covered_and_superseded_deals AS (
+       SELECT id FROM covered_deal_ids
+       UNION
+       SELECT NULLIF(BTRIM(COALESCE(
+         d.custom_fields->>'renewal_of_deal_id',
+         d.custom_fields->>'supersedes_deal_id',
+         d.custom_fields->>'previous_deal_id'
+       )), '')::uuid AS id
+       FROM public.crm_deals d
+       JOIN covered_deal_ids cd ON cd.id = d.id
+       WHERE COALESCE(
+         d.custom_fields->>'renewal_of_deal_id',
+         d.custom_fields->>'supersedes_deal_id',
+         d.custom_fields->>'previous_deal_id'
+       ) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     ),
+     covered_contracts AS (
+       SELECT DISTINCT company_id, external_contract_key
+       FROM public.crm_subscriptions
+       WHERE external_contract_key IS NOT NULL
+     ),
+     deal_lines AS (
+       SELECT
+         deal_id,
+         COUNT(*)::integer AS line_item_count,
+         COALESCE(SUM(
+           ROUND(
+             quantity * unit_price_cents * ((10000 - discount_bps) / 10000.0) *
+             CASE billing_interval WHEN 'monthly' THEN 12 WHEN 'annual' THEN 1 ELSE 0 END
+           )
+         ), 0)::bigint AS recurring_arr_cents,
+         COALESCE(SUM(
+           ROUND(
+             quantity * unit_price_cents * ((10000 - discount_bps) / 10000.0) *
+             CASE billing_interval WHEN 'one_time' THEN 1 ELSE 0 END
+           )
+         ), 0)::bigint AS one_time_cents
+       FROM public.crm_deal_line_items
+       GROUP BY deal_id
+     ),
+     uncovered_won_deals_raw AS (
+       SELECT
+         d.id,
+         d.title,
+         d.stage_slug,
+         d.status,
+         d.currency,
+         COALESCE(d.amount_cents, 0)::bigint AS amount_cents,
+         CASE WHEN dl.deal_id IS NOT NULL THEN COALESCE(dl.recurring_arr_cents, 0)::bigint ELSE NULL END AS recurring_arr_cents,
+         CASE WHEN dl.deal_id IS NOT NULL THEN COALESCE(dl.one_time_cents, 0)::bigint ELSE NULL END AS one_time_cents,
+         COALESCE(dl.line_item_count, 0) AS line_item_count,
+         d.close_date,
+         CASE WHEN d.won_at IS NOT NULL THEN to_char(d.won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') ELSE NULL END AS won_at,
+         d.company_id,
+         d.primary_person_id,
+         d.owner_id,
+         d.subscription_contract_id,
+         COALESCE(d.custom_fields, '{}'::jsonb) AS custom_fields,
+         d.updated_at
+       FROM public.crm_deals d
+       LEFT JOIN deal_lines dl ON dl.deal_id = d.id
+       WHERE d.archived_at IS NULL
+         AND d.status = 'won'
+         AND NOT EXISTS (SELECT 1 FROM covered_and_superseded_deals csd WHERE csd.id = d.id)
+         AND NOT EXISTS (
+           SELECT 1
+           FROM covered_contracts cc
+           WHERE cc.company_id = d.company_id
+             AND d.subscription_contract_id IS NOT NULL
+             AND cc.external_contract_key = d.subscription_contract_id
+         )
+         AND (
+           (dl.deal_id IS NOT NULL AND dl.recurring_arr_cents > 0)
+           OR (
+             dl.deal_id IS NULL
+             AND LOWER(COALESCE(d.custom_fields->>'billing_interval', '')) IN ('monthly', 'annual')
+           )
+           OR (
+             dl.deal_id IS NULL
+             AND NULLIF(BTRIM(COALESCE(d.custom_fields->>'billing_interval', '')), '') IS NULL
+             AND (
+               d.subscription_contract_id IS NOT NULL
+               OR NULLIF(BTRIM(COALESCE(
+                 d.custom_fields->>'subscription_key',
+                 d.custom_fields->>'subscription_id',
+                 d.custom_fields->>'contract_key',
+                 d.custom_fields->>'contract_id',
+                 d.custom_fields->>'renewal_of_deal_id',
+                 d.custom_fields->>'supersedes_deal_id',
+                 d.custom_fields->>'previous_deal_id'
+               )), '') IS NOT NULL
+               OR d.title ~* '\\m(renew|renewal|retainer|annual|subscription|contract|expand|expansion|upsell|upgrade|add-?on|seats|tier)\\M'
+               OR d.stage_slug ~* '\\m(renew|renewal|expand|expansion|upsell|upgrade)\\M'
+             )
+           )
+         )
+       ORDER BY d.updated_at DESC, d.id
+       LIMIT $2
+     ),
+     uncovered_won_deals AS (
+       SELECT * FROM uncovered_won_deals_raw LIMIT $1
+     ),
+     uncovered_companies_raw AS (
+       SELECT
+         c.id,
+         c.name,
+         c.domain_norm,
+         c.currency,
+         CASE
+           WHEN EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = c.id) THEN 0::bigint
+           ELSE COALESCE(c.arr_cents, 0)::bigint
+         END AS arr_cents,
+         c.owner_id,
+         c.lifecycle_stage,
+         COALESCE(c.custom_fields, '{}'::jsonb) AS custom_fields,
+         c.updated_at
+       FROM public.crm_companies c
+       WHERE c.archived_at IS NULL
+         AND (
+           (COALESCE(c.arr_cents, 0) > 0 AND NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = c.id))
+           OR EXISTS (SELECT 1 FROM uncovered_won_deals uwd WHERE uwd.company_id = c.id)
+         )
+       ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC, c.id
+       LIMIT $2
+     ),
+     uncovered_companies AS (
+       SELECT * FROM uncovered_companies_raw LIMIT $1
+     ),
+     uncovered_open_renewals_raw AS (
+       SELECT
+         d.id,
+         d.title,
+         d.stage_slug,
+         d.status,
+         d.currency,
+         COALESCE(d.amount_cents, 0)::bigint AS amount_cents,
+         CASE WHEN dl.deal_id IS NOT NULL THEN COALESCE(dl.recurring_arr_cents, 0)::bigint ELSE NULL END AS recurring_arr_cents,
+         CASE WHEN dl.deal_id IS NOT NULL THEN COALESCE(dl.one_time_cents, 0)::bigint ELSE NULL END AS one_time_cents,
+         COALESCE(dl.line_item_count, 0) AS line_item_count,
+         d.close_date,
+         NULL::text AS won_at,
+         d.company_id,
+         d.primary_person_id,
+         d.owner_id,
+         d.subscription_contract_id,
+         COALESCE(d.custom_fields, '{}'::jsonb) AS custom_fields,
+         d.updated_at
+       FROM public.crm_deals d
+       LEFT JOIN deal_lines dl ON dl.deal_id = d.id
+       WHERE d.archived_at IS NULL
+         AND d.status = 'open'
+         AND EXISTS (SELECT 1 FROM uncovered_companies uc WHERE uc.id = d.company_id)
+         AND NOT EXISTS (SELECT 1 FROM canonical_companies cc WHERE cc.company_id = d.company_id)
+         AND (
+           d.subscription_contract_id IS NOT NULL
+           OR d.title ~* '\\m(renew|renewal|retainer|annual|subscription|contract)\\M'
+           OR d.stage_slug ~* '\\m(renew|renewal)\\M'
+         )
+       ORDER BY d.close_date ASC NULLS LAST, d.id
+       LIMIT $2
+     ),
+     uncovered_open_renewals AS (
+       SELECT * FROM uncovered_open_renewals_raw LIMIT $1
+     ),
+     combined_deals AS (
+       SELECT * FROM uncovered_won_deals
+       UNION ALL
+       SELECT * FROM uncovered_open_renewals
+     )
+     SELECT jsonb_build_object(
+       'canonical_active_company_ids', COALESCE((SELECT jsonb_agg(company_id) FROM canonical_active_companies), '[]'::jsonb),
+       'source_incomplete', (
+         (SELECT COUNT(*) FROM uncovered_won_deals_raw) > $1
+         OR (SELECT COUNT(*) FROM uncovered_companies_raw) > $1
+         OR (SELECT COUNT(*) FROM uncovered_open_renewals_raw) > $1
+       ),
+       'companies', COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+           'id', uc.id,
+           'name', uc.name,
+           'domain_norm', uc.domain_norm,
+           'currency', uc.currency,
+           'arr_cents', uc.arr_cents,
+           'owner_id', uc.owner_id,
+           'lifecycle_stage', uc.lifecycle_stage,
+           'custom_fields', uc.custom_fields,
+           'updated_at', uc.updated_at
+         ))
+         FROM uncovered_companies uc
+       ), '[]'::jsonb),
+       'deals', COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+           'id', cd.id,
+           'title', cd.title,
+           'stage_slug', cd.stage_slug,
+           'status', cd.status,
+           'currency', cd.currency,
+           'amount_cents', cd.amount_cents,
+           'recurring_arr_cents', cd.recurring_arr_cents,
+           'one_time_cents', cd.one_time_cents,
+           'line_item_count', cd.line_item_count,
+           'close_date', cd.close_date,
+           'won_at', cd.won_at,
+           'company_id', cd.company_id,
+           'primary_person_id', cd.primary_person_id,
+           'owner_id', cd.owner_id,
+           'subscription_contract_id', cd.subscription_contract_id,
+           'custom_fields', cd.custom_fields,
+           'updated_at', cd.updated_at
+         ))
+         FROM combined_deals cd
+       ), '[]'::jsonb)
+     ) AS payload`,
+    [rowLimit, rowLimit + 1],
+  );
+
+  const payload = res.rows[0]?.payload ?? {
+    canonical_active_company_ids: [],
+    source_incomplete: false,
+    companies: [],
+    deals: [],
+  };
+  return {
+    source_incomplete: Boolean(payload.source_incomplete),
+    canonical_active_company_ids: payload.canonical_active_company_ids ?? [],
+    companies: payload.companies ?? [],
+    deals: payload.deals ?? [],
+  };
+}
+
 export class CrmSubscriptionsRepository {
   constructor(private readonly pool: Pool) {}
 
-  createSubscription(ctx: ActorContext, input: CreateSubscriptionRequest) {
-    return createSubscription(this.pool, ctx, input);
+  createSubscription(ctx: ActorContext, input: CreateSubscriptionRequest, opts?: CreateSubscriptionOptions) {
+    return createSubscription(this.pool, ctx, input, opts);
   }
 
   recordSubscriptionRevision(
@@ -2857,8 +3521,8 @@ export class CrmSubscriptionsRepository {
     return listSubscriptions(this.pool, ctx, filter);
   }
 
-  getSubscriptionWithRevisions(ctx: ActorContext, subscriptionId: string) {
-    return getSubscriptionWithRevisions(this.pool, ctx, subscriptionId);
+  getSubscriptionWithRevisions(ctx: ActorContext, subscriptionId: string, opts?: GetSubscriptionOptions) {
+    return getSubscriptionWithRevisions(this.pool, ctx, subscriptionId, opts);
   }
 
   getCanonicalSaasMetrics(ctx: ActorContext, opts: CanonicalSaasMetricsOptions) {
@@ -2871,5 +3535,9 @@ export class CrmSubscriptionsRepository {
 
   getWholeOrgDealRenewalPipelineTotals(ctx: ActorContext) {
     return getWholeOrgDealRenewalPipelineTotals(this.pool, ctx);
+  }
+
+  getUncoveredLegacyRenewalData(ctx: ActorContext) {
+    return getUncoveredLegacyRenewalData(this.pool, ctx);
   }
 }

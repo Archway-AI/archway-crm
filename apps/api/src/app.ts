@@ -168,6 +168,7 @@ import {
   extractUserPreferenceCandidates,
   fiscalQuarterRange,
   getCanonicalSaasMetrics,
+  getUncoveredLegacyRenewalData,
   getWholeOrgDealRenewalPipelineTotals,
   hasCanonicalSubscriptions,
   normalizeThreadKey,
@@ -1109,7 +1110,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const range = fiscalQuarterRange(opts.quarter ?? currentFiscalQuarter());
       const todayUtc = new Date().toISOString().slice(0, 10);
       const endDate = opts.quarter ? range.end : todayUtc;
-      const [metrics, dealTotals] = await Promise.all([
+      const [metrics, dealTotals, uncoveredLegacy] = await Promise.all([
         getCanonicalSaasMetrics(cfg.repo.pool, actor, {
           startDate: range.start,
           endDate,
@@ -1118,8 +1119,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
           renewalsAnchorDate: todayUtc,
         }),
         getWholeOrgDealRenewalPipelineTotals(cfg.repo.pool, actor),
+        getUncoveredLegacyRenewalData(cfg.repo.pool, actor),
       ]);
-      return buildCanonicalRenewalRadarSummary(metrics, dealTotals);
+      return buildCanonicalRenewalRadarSummary(metrics, dealTotals, {
+        ...uncoveredLegacy,
+        nowIso: new Date().toISOString(),
+      });
     }
     const source = await phase2.getRenewalRadarSourceData(actor);
     return computeRenewalRadar(source);

@@ -9,6 +9,8 @@ registerAppTsxLoader();
 const require = createRequire(import.meta.url);
 const {
   SubscriptionsAndNdrPanel,
+  computeDefaultTermEndIso,
+  fetchSubscriptionsPanelData,
   formatSaasMoney,
   formatSignedSaasMoney,
   formatRetentionBps,
@@ -181,5 +183,70 @@ describe('Wave 12D UI: SubscriptionsAndNdrPanel multi-currency ISO-4217 formatti
     assert.match(html, /\$2,400/);
     assert.match(html, /Record Expansion \/ Renewal \/ Contraction \/ Churn/);
     assert.match(html, /New subscription/);
+  });
+
+  it('surfaces non-2xx HTTP errors (403/422/500/503) instead of swallowing them as empty state', async () => {
+    const makeJsonRes = (status, body) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    // 403 RBAC denied on saas-metrics + 200 on subscriptions in org mode
+    const org403 = await fetchSubscriptionsPanelData(
+      { mode: 'org', cohortGrain: 'quarter' },
+      async (url) => {
+        if (String(url).includes('/analytics/saas-metrics')) {
+          return makeJsonRes(403, {
+            ok: false,
+            error: {
+              code: 'RBAC_OBJECT_FORBIDDEN',
+              message: 'Role policy restricts access to org-wide SaaS metrics analytics',
+            },
+          });
+        }
+        return makeJsonRes(200, { ok: true, subscriptions: [] });
+      },
+    );
+    assert.equal(org403.metrics, undefined);
+    assert.equal(org403.error, 'Role policy restricts access to org-wide SaaS metrics analytics');
+
+    // 503 service unavailable on company subscriptions endpoint
+    const company503 = await fetchSubscriptionsPanelData(
+      { mode: 'company', companyId: '0198c0de-0000-7000-8000-000000000011', cohortGrain: 'quarter' },
+      async () =>
+        makeJsonRes(503, {
+          ok: false,
+          error: { code: 'SERVICE_UNAVAILABLE', message: 'Database pool saturated' },
+        }),
+    );
+    assert.equal(company503.error, 'Database pool saturated');
+
+    // 500 non-JSON fallback includes HTTP status cleanly
+    const org500 = await fetchSubscriptionsPanelData(
+      { mode: 'org', cohortGrain: 'month' },
+      async () => new Response('Internal Server Error', { status: 500 }),
+    );
+    assert.match(org500.error ?? '', /HTTP 500/);
+
+    // Rendering with error displays visible Notice and NEVER shows misleading "No canonical subscriptions recorded yet"
+    const errorHtml = renderToStaticMarkup(
+      createElement(SubscriptionsAndNdrPanel, {
+        mode: 'org',
+        initialMetrics: null,
+        initialSubscriptions: [],
+        initialError: org403.error,
+      }),
+    );
+    assert.match(errorHtml, /Role policy restricts access to org-wide SaaS metrics analytics/);
+    assert.doesNotMatch(errorHtml, /No canonical subscriptions recorded yet/);
+  });
+
+  it('computes interval-aware default current_term_end for monthly, quarterly, annual, and multi_year', () => {
+    assert.equal(computeDefaultTermEndIso('2026-01-15', 'monthly'), '2026-02-15');
+    assert.equal(computeDefaultTermEndIso('2026-01-31', 'monthly'), '2026-02-28');
+    assert.equal(computeDefaultTermEndIso('2026-01-15', 'quarterly'), '2026-04-15');
+    assert.equal(computeDefaultTermEndIso('2026-01-15', 'annual'), '2027-01-15');
+    assert.equal(computeDefaultTermEndIso('2026-01-15', 'multi_year'), '2028-01-15');
   });
 });

@@ -139,6 +139,7 @@ export interface SubscriptionsAndNdrPanelProps {
   endDate?: string;
   initialMetrics?: CanonicalSaasMetricsView | null;
   initialSubscriptions?: SubscriptionRowView[] | null;
+  initialError?: string | null;
 }
 
 const REVISION_EVENT_OPTIONS: readonly CrmSelectOption[] = [
@@ -194,10 +195,126 @@ function todayIsoUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function oneYearAheadIso(startIso: string): string {
+function addUtcMonthsClampedIso(startIso: string, months: number): string {
   const [y, m, d] = startIso.split('-').map(Number) as [number, number, number];
-  const dt = new Date(Date.UTC(y + 1, m - 1, d));
+  const targetFirst = new Date(Date.UTC(y, m - 1 + months, 1));
+  const lastDay = new Date(
+    Date.UTC(targetFirst.getUTCFullYear(), targetFirst.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  const dt = new Date(
+    Date.UTC(targetFirst.getUTCFullYear(), targetFirst.getUTCMonth(), Math.min(d, lastDay)),
+  );
   return dt.toISOString().slice(0, 10);
+}
+
+export function computeDefaultTermEndIso(
+  startIso: string,
+  interval: SubscriptionRowView['billing_interval'],
+): string {
+  switch (interval) {
+    case 'monthly':
+      return addUtcMonthsClampedIso(startIso, 1);
+    case 'quarterly':
+      return addUtcMonthsClampedIso(startIso, 3);
+    case 'multi_year':
+      return addUtcMonthsClampedIso(startIso, 24);
+    case 'annual':
+    default:
+      return addUtcMonthsClampedIso(startIso, 12);
+  }
+}
+
+export async function extractApiErrorMessage(res: Response, fallback: string): Promise<string> {
+  const body = (await res.json().catch(() => null)) as
+    | { error?: { message?: string } | string; message?: string }
+    | null;
+  if (
+    body?.error &&
+    typeof body.error === 'object' &&
+    typeof body.error.message === 'string' &&
+    body.error.message.trim()
+  ) {
+    return body.error.message.trim();
+  }
+  if (typeof body?.error === 'string' && body.error.trim()) {
+    return body.error.trim();
+  }
+  if (typeof body?.message === 'string' && body.message.trim()) {
+    return body.message.trim();
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+export async function fetchSubscriptionsPanelData(
+  opts: {
+    mode: 'org' | 'company';
+    companyId?: string;
+    cohortGrain: 'quarter' | 'month';
+    startDate?: string;
+    endDate?: string;
+    targetCurrency?: string;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  metrics?: CanonicalSaasMetricsView;
+  subscriptions?: SubscriptionRowView[];
+  error: string | null;
+}> {
+  if (opts.mode === 'org') {
+    const params = new URLSearchParams();
+    params.set('cohort_grain', opts.cohortGrain);
+    if (opts.startDate) params.set('start_date', opts.startDate);
+    if (opts.endDate) params.set('end_date', opts.endDate);
+    if (opts.targetCurrency) params.set('currency', opts.targetCurrency);
+
+    const [metricsRes, subsRes] = await Promise.all([
+      fetchImpl(`/api/crm/analytics/saas-metrics?${params.toString()}`, { cache: 'no-store' }),
+      fetchImpl('/api/crm/subscriptions?limit=50', { cache: 'no-store' }),
+    ]);
+
+    const errors: string[] = [];
+    let metrics: CanonicalSaasMetricsView | undefined;
+    let subscriptions: SubscriptionRowView[] | undefined;
+
+    if (metricsRes.ok) {
+      const mj = (await metricsRes.json()) as { metrics?: CanonicalSaasMetricsView };
+      if (mj.metrics) metrics = mj.metrics;
+    } else {
+      errors.push(await extractApiErrorMessage(metricsRes, 'Could not load canonical SaaS metrics'));
+    }
+
+    if (subsRes.ok) {
+      const sj = (await subsRes.json()) as { subscriptions?: SubscriptionRowView[] };
+      if (Array.isArray(sj.subscriptions)) subscriptions = sj.subscriptions;
+    } else {
+      errors.push(await extractApiErrorMessage(subsRes, 'Could not load subscriptions'));
+    }
+
+    return {
+      metrics,
+      subscriptions,
+      error: errors.length > 0 ? errors.join(' · ') : null,
+    };
+  }
+
+  if (opts.companyId) {
+    const subsRes = await fetchImpl(
+      `/api/crm/subscriptions?company_id=${encodeURIComponent(opts.companyId)}&limit=50`,
+      { cache: 'no-store' },
+    );
+    if (!subsRes.ok) {
+      return {
+        error: await extractApiErrorMessage(subsRes, 'Could not load subscriptions'),
+      };
+    }
+    const sj = (await subsRes.json()) as { subscriptions?: SubscriptionRowView[] };
+    return {
+      subscriptions: Array.isArray(sj.subscriptions) ? sj.subscriptions : [],
+      error: null,
+    };
+  }
+
+  return { error: null };
 }
 
 export function SubscriptionsAndNdrPanel({
@@ -209,13 +326,14 @@ export function SubscriptionsAndNdrPanel({
   endDate,
   initialMetrics = null,
   initialSubscriptions = null,
+  initialError = null,
 }: SubscriptionsAndNdrPanelProps) {
   const [cohortGrain, setCohortGrain] = useState<'quarter' | 'month'>(initialMetrics?.cohort_grain ?? 'quarter');
   const [targetCurrency, setTargetCurrency] = useState<string>(initialMetrics?.target_currency ?? '');
   const [metrics, setMetrics] = useState<CanonicalSaasMetricsView | null>(initialMetrics);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRowView[]>(initialSubscriptions ?? []);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
 
   // Company 360 revision drawer / dialog state
   const [expandedSubId, setExpandedSubId] = useState<string | null>(null);
@@ -242,35 +360,17 @@ export function SubscriptionsAndNdrPanel({
     setLoading(true);
     setError(null);
     try {
-      if (mode === 'org') {
-        const params = new URLSearchParams();
-        params.set('cohort_grain', cohortGrain);
-        if (startDate) params.set('start_date', startDate);
-        if (endDate) params.set('end_date', endDate);
-        if (targetCurrency) params.set('currency', targetCurrency);
-
-        const [metricsRes, subsRes] = await Promise.all([
-          fetch(`/api/crm/analytics/saas-metrics?${params.toString()}`, { cache: 'no-store' }),
-          fetch('/api/crm/subscriptions?limit=50', { cache: 'no-store' }),
-        ]);
-        if (metricsRes.ok) {
-          const mj = (await metricsRes.json()) as { metrics?: CanonicalSaasMetricsView };
-          if (mj.metrics) setMetrics(mj.metrics);
-        }
-        if (subsRes.ok) {
-          const sj = (await subsRes.json()) as { subscriptions?: SubscriptionRowView[] };
-          if (Array.isArray(sj.subscriptions)) setSubscriptions(sj.subscriptions);
-        }
-      } else if (companyId) {
-        const subsRes = await fetch(
-          `/api/crm/subscriptions?company_id=${encodeURIComponent(companyId)}&limit=50`,
-          { cache: 'no-store' },
-        );
-        if (subsRes.ok) {
-          const sj = (await subsRes.json()) as { subscriptions?: SubscriptionRowView[] };
-          if (Array.isArray(sj.subscriptions)) setSubscriptions(sj.subscriptions);
-        }
-      }
+      const result = await fetchSubscriptionsPanelData({
+        mode,
+        companyId,
+        cohortGrain,
+        startDate,
+        endDate,
+        targetCurrency,
+      });
+      if (result.metrics !== undefined) setMetrics(result.metrics);
+      if (result.subscriptions !== undefined) setSubscriptions(result.subscriptions);
+      if (result.error) setError(result.error);
     } catch {
       setError('Could not load canonical subscription metrics.');
     } finally {
@@ -279,6 +379,9 @@ export function SubscriptionsAndNdrPanel({
   }, [mode, companyId, cohortGrain, startDate, endDate, targetCurrency]);
 
   useEffect(() => {
+    if (initialError) {
+      return;
+    }
     if (mode === 'org' && initialMetrics && initialSubscriptions && cohortGrain === initialMetrics.cohort_grain && targetCurrency === (initialMetrics.target_currency ?? '')) {
       return;
     }
@@ -286,7 +389,7 @@ export function SubscriptionsAndNdrPanel({
       return;
     }
     void loadData();
-  }, [mode, initialMetrics, initialSubscriptions, cohortGrain, targetCurrency, loadData]);
+  }, [mode, initialMetrics, initialSubscriptions, initialError, cohortGrain, targetCurrency, loadData]);
 
   const loadRevisions = useCallback(async (subscriptionId: string) => {
     if (expandedSubId === subscriptionId) {
@@ -296,14 +399,16 @@ export function SubscriptionsAndNdrPanel({
     setExpandedSubId(subscriptionId);
     try {
       const res = await fetch(`/api/crm/subscriptions/${encodeURIComponent(subscriptionId)}`, { cache: 'no-store' });
-      if (res.ok) {
-        const json = (await res.json()) as { revisions?: SubscriptionRevisionRowView[] };
-        if (Array.isArray(json.revisions)) {
-          setRevisionsBySubId((prev) => ({ ...prev, [subscriptionId]: json.revisions! }));
-        }
+      if (!res.ok) {
+        setError(await extractApiErrorMessage(res, 'Could not load subscription revision ledger'));
+        return;
+      }
+      const json = (await res.json()) as { revisions?: SubscriptionRevisionRowView[] };
+      if (Array.isArray(json.revisions)) {
+        setRevisionsBySubId((prev) => ({ ...prev, [subscriptionId]: json.revisions! }));
       }
     } catch {
-      // ignore transient error
+      setError('Could not load subscription revision ledger.');
     }
   }, [expandedSubId]);
 
@@ -410,7 +515,7 @@ export function SubscriptionsAndNdrPanel({
           current_mrr_cents: mrrCents,
           started_on: newStartedOn,
           current_term_start: newStartedOn,
-          current_term_end: oneYearAheadIso(newStartedOn),
+          current_term_end: computeDefaultTermEndIso(newStartedOn, newInterval),
           auto_renew: true,
         }),
       });
@@ -495,7 +600,7 @@ export function SubscriptionsAndNdrPanel({
             />
           )}
 
-          {displayedBuckets.length === 0 && !loading && (
+          {displayedBuckets.length === 0 && !loading && !error && (
             <p className="crm-help" role="status">
               No canonical subscriptions recorded yet. Accept a recurring quote or create a subscription on a company record to populate exact ARR waterfall and cohort NDR.
             </p>

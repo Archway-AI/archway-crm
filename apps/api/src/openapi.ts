@@ -576,7 +576,16 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     SaasMetricsResponse: reqEnv({
       metrics: anyObj,
     }),
-    CreateSubscriptionRequest: zodToOpenApiSchema(createSubscriptionRequestSchema),
+    CreateSubscriptionRequest: {
+      ...zodToOpenApiSchema(createSubscriptionRequestSchema),
+      properties: {
+        ...((zodToOpenApiSchema(createSubscriptionRequestSchema).properties as Record<string, unknown>) ?? {}),
+        warrant_token: {
+          type: 'string',
+          description: 'Pre-verified Action Ledger war_v1 warrant required for agent-triggered subscription creation.',
+        },
+      },
+    },
     CreateSubscriptionRevisionRequest: {
       ...zodToOpenApiSchema(createSubscriptionRevisionRequestSchema),
       properties: {
@@ -3806,7 +3815,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
   });
   route('post', '/v1/subscriptions', {
     tags: ['Analytics'],
-    summary: 'Create a canonical effective-dated subscription and its initial revision',
+    summary: 'Create a canonical effective-dated subscription and its initial revision. Agent writes require a pre-verified Action Ledger war_v1 warrant.',
     body: 'CreateSubscriptionRequest',
     status: '201',
     response: 'SubscriptionWriteResponse',
