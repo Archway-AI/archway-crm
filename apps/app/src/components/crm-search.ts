@@ -147,8 +147,20 @@ export function crmSearch(
 
     for (const item of allNav) {
       if (trimmed && item.href) link('Pages', item.label, item.href, item.detail, item.keywords, item.hint.startsWith('/') ? undefined : item.hint);
-      else if (trimmed && item.onSelect && ('keyboard shortcuts ?').includes(trimmed.toLowerCase()))
-        results.push({id:item.id, label:item.label, group:'Do', onSelect:item.onSelect});
+      else if (
+        trimmed &&
+        item.onSelect &&
+        [item.label, item.detail, item.keywords, item.hint].join(' ').toLowerCase().includes(trimmed.toLowerCase())
+      ) {
+        results.push({
+          id: item.id,
+          label: item.label,
+          detail: item.detail,
+          hint: item.hint,
+          group: 'Do',
+          onSelect: item.onSelect,
+        });
+      }
     }
     if (!failed) {
       link('Do','Write an email','/inbox?compose=email',undefined,'compose');

@@ -81,6 +81,7 @@ import {
   isTypingTarget,
   readColumnLayout,
   reorderKeys,
+  shouldIgnoreDirectoryShortcutTarget,
   writeColumnLayout,
   type SavedViewColumnsConfig,
 } from '@/lib/power-user';
@@ -2194,9 +2195,17 @@ function Directory({
     if (document.querySelector('.crm-chord-toast')) return;
 
     const key = event.key.toLowerCase();
+    const interactiveTarget = shouldIgnoreDirectoryShortcutTarget(event.target);
+
+    if (event.key === '/' && !event.shiftKey) {
+      if (previewEditMode || interactiveTarget) return;
+      event.preventDefault();
+      searchInput.current?.focus();
+      return;
+    }
 
     if (key === 'c') {
-      if (previewEditMode || !allowNew) return;
+      if (previewEditMode || interactiveTarget || !allowNew) return;
       event.preventDefault();
       closePreview();
       setCreateOpen(true);
@@ -2204,6 +2213,13 @@ function Directory({
     }
 
     if (viewMode !== 'table' || sortedRows.length === 0) return;
+
+    if (key === 'x') {
+      if (previewEditMode || interactiveTarget || !focusedRow) return;
+      event.preventDefault();
+      toggleSelectRow(String(focusedRow.id));
+      return;
+    }
 
     if (key === 'j' || key === 'k' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!mayDiscard()) return;
@@ -2253,13 +2269,7 @@ function Directory({
     }
 
     if (event.key === 'Enter') {
-      if (previewEditMode || !focusedRow) return;
-      if (
-        event.target instanceof HTMLElement &&
-        event.target.closest('a, button, [role="button"], [role="combobox"], [role="menuitem"]')
-      ) {
-        return;
-      }
+      if (previewEditMode || !focusedRow || interactiveTarget) return;
       event.preventDefault();
       if (!paused && !changingQuery) {
         setPreviewRecordId(String(focusedRow.id));

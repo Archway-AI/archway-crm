@@ -42,6 +42,7 @@ import {
 import { SequenceTemplatesPanel, deliveryRules, previewSequenceText } from '@/components/SequenceTemplatesPanel';
 import { isDealRoomActivity, isDealRoomThread } from '@/lib/deal-room-helpers';
 import { formatCurrencyCents, formatWorkDate, formatHumanLabel, formatRelativeTime, recordOwnerLabel } from '@/lib/format';
+import { isPrimarySubmitKeydown } from '@/lib/power-user';
 
 type InboxPerson = { id: string; first_name?: string; last_name?: string; consent_state?: string; primary_email_norm?: string; company_name?: string };
 type InboxTab = 'threads' | 'templates' | 'sequences';
@@ -1473,6 +1474,20 @@ export function InboxWorkspace({
                         placeholder="Write your reply…"
                         value={replyBody}
                         onChange={(e) => updateReplyDraft(activeThread.thread_key, { body: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (!isPrimarySubmitKeydown(e)) return;
+                          e.preventDefault();
+                          if (
+                            !effectiveReplySenderEmail ||
+                            Boolean(retainedEmail) ||
+                            unresolvedReplyFields.length > 0 ||
+                            sendingReply ||
+                            draftingKey === activeThread.thread_key
+                          ) {
+                            return;
+                          }
+                          e.currentTarget.form?.requestSubmit();
+                        }}
                         readOnly={Boolean(retainedEmail) || sendingReply || draftingKey === activeThread.thread_key}
                       />
                     </div>
@@ -2574,6 +2589,12 @@ function NewEmailPanel({
             placeholder="Write your email..."
             value={body}
             onChange={(e) => setBody(e.target.value)}
+            onKeyDown={(e) => {
+              if (!isPrimarySubmitKeydown(e)) return;
+              e.preventDefault();
+              if (sending || !canSubmit) return;
+              e.currentTarget.form?.requestSubmit();
+            }}
           />
         </div>
         {unresolvedFields.length > 0 && (
@@ -2769,6 +2790,12 @@ function InternalNotesPanel({
             value={draft}
             readOnly={saving}
             onChange={(e) => onDraftChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (!isPrimarySubmitKeydown(e)) return;
+              e.preventDefault();
+              if (saving || !draft.trim()) return;
+              e.currentTarget.form?.requestSubmit();
+            }}
           />
           {error && <div className="crm-gate-callout" role="alert">{error}</div>}
           <div style={{ ...TOOL_ROW, justifyContent: 'space-between' }}>

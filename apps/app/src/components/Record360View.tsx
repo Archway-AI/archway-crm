@@ -57,6 +57,7 @@ import {
 } from '@/lib/format';
 import { computeDealHealthScore } from '@/lib/deal-health';
 import { useDraftTabGuard } from '@/lib/draft-navigation';
+import { isPrimarySubmitKeydown } from '@/lib/power-user';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
@@ -2597,6 +2598,12 @@ export function Record360View({
                       value={emailBody}
                       readOnly={Boolean(retainedEmail) || busy}
                       onChange={(e) => setEmailBody(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (!isPrimarySubmitKeydown(e)) return;
+                        e.preventDefault();
+                        if (busy || Boolean(retainedEmail) || unresolvedEmailFields.length > 0) return;
+                        e.currentTarget.form?.requestSubmit();
+                      }}
                     />
                   </div>
         <div className="crm-section-head crm-email-notice">{(() => {
@@ -2632,7 +2639,13 @@ export function Record360View({
         <div className="crm-form-field">
           <label className="crm-form-label" htmlFor={formId + "-details"}>Details</label>
           <textarea id={formId + "-details"} className="crm-textarea" aria-label="Activity details"
-            value={noteBody} onChange={e => setNoteBody(e.target.value)} />
+            value={noteBody} onChange={e => setNoteBody(e.target.value)}
+            onKeyDown={(e) => {
+              if (!isPrimarySubmitKeydown(e)) return;
+              e.preventDefault();
+              if (busy) return;
+              e.currentTarget.form?.requestSubmit();
+            }} />
           <small>Optional</small>
         </div>
         {crudNotice && <p role="alert">{crudNotice}</p>}

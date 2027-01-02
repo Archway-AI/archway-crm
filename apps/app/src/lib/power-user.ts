@@ -169,6 +169,25 @@ export function writeWidgetOrder(dashboardSlug: string, slugs: readonly string[]
   }
 }
 
+export interface PrimarySubmitKeydownLike {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  repeat?: boolean;
+  isComposing?: boolean;
+  nativeEvent?: { isComposing?: boolean };
+}
+
+export function isPrimarySubmitKeydown(event: PrimarySubmitKeydownLike): boolean {
+  if (event.repeat) return false;
+  if (event.isComposing || event.nativeEvent?.isComposing) return false;
+  if (event.altKey || event.shiftKey) return false;
+  if (!event.metaKey && !event.ctrlKey) return false;
+  return event.key === 'Enter';
+}
+
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false;
   const el = target as { tagName?: string; isContentEditable?: boolean; closest?: (sel: string) => unknown };
@@ -183,9 +202,36 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+const DIRECTORY_INTERACTIVE_TARGET_SELECTOR =
+  'a, button, [role="button"], [role="combobox"], [role="menuitem"]';
+
+export function shouldIgnoreDirectoryShortcutTarget(target: EventTarget | null): boolean {
+  if (isTypingTarget(target)) return true;
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = (el.tagName ?? '').toUpperCase();
+  if (tag === 'A' || tag === 'BUTTON') return true;
+  if (typeof el.getAttribute === 'function') {
+    const role = (el.getAttribute('role') ?? '').toLowerCase();
+    if (role === 'button' || role === 'combobox' || role === 'menuitem') return true;
+  }
+  if (typeof el.closest === 'function') {
+    if (el.closest(DIRECTORY_INTERACTIVE_TARGET_SELECTOR)) return true;
+  }
+  return false;
+}
+
 export function hasOpenModalDialog(): boolean {
   if (typeof document === 'undefined') return false;
-  return Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"][aria-modal="true"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+    ),
+  );
 }
 
 export function buildViewColumnsPayload<T extends { key: string; label: string; locked?: boolean }>(

@@ -40,6 +40,10 @@ import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { bookingRecord, MeetingPrepPanel } from './MeetingPrepPanel';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { SETUP_DISMISSED_KEY, TodayOnboardingChecklist } from './TodayOnboardingChecklist';
+import {
+  FirstRunOnboardingChecklist,
+  shouldShowFirstRunOnboarding,
+} from './FirstRunOnboardingChecklist';
 
 interface TodayData {
   source: 'live' | 'preview';
@@ -1011,9 +1015,22 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const automations = (initialData.recentActivities ?? []).filter(activity => activity.actor_kind === 'flow' &&
     (!owner || activity.owner_id === owner) && activity.record_id && activity.object_slug);
   const hasSchedule = visibleBookings.length > 0 || automations.length > 0;
-  const firstDay = !tasks.length && !rottingDeals.length && !quotes.length && !proposals.length
-    && !bookings.length && summary.openDealsCount === 0;
-  const showSetup = !review && (setupRequested || firstDay && setupDismissed === false);
+  const showFirstRunChecklist =
+    !review &&
+    !setupRequested &&
+    shouldShowFirstRunOnboarding(
+      {
+        summary,
+        pendingQuotes: quotes,
+        agentProposals: proposals,
+        rottingDeals,
+        openTasks: tasks,
+        recentActivities: initialData.recentActivities,
+        upcomingBookings: bookings,
+      },
+      setupDismissed !== false,
+    );
+  const showSetup = !review && setupRequested;
 
   return (
     <div className="crm-page" data-reviewing={!!review}>
@@ -1111,6 +1128,13 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       {showSetup ? <TodayOnboardingChecklist organizationName={organizationName} organizationConnected={organizationConnected}
         mailboxCount={onboardingCounts?.mailboxCount ?? 0}
         agentReady={Boolean(onboardingCounts?.agentCount && onboardingCounts?.evalRunCount)} onDismiss={dismissSetup}/> : <>
+      {showFirstRunChecklist && (
+        <FirstRunOnboardingChecklist
+          previewMode={sample}
+          onDismiss={dismissSetup}
+          onReloadSampleWorkspace={sample ? () => router.refresh() : undefined}
+        />
+      )}
       {taskOpen && <RecordPanel title="New task" submit="Add task" busy={savingTask}
         onClose={() => {setTaskOpen(false); setNewTaskTitle('');}} onSubmit={handleAddTask}>
         <label className="crm-form-field"><span className="crm-form-label">Task</span><input id="new-task" className="crm-input" required disabled={savingTask}

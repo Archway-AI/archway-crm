@@ -18,6 +18,7 @@ import type {
 } from '@archwayai/crm-contracts';
 import { Check, ChevronDown, ChevronRight, Database, Ellipsis, PanelLeft, MessageSquare, Trash2 } from 'lucide-react';
 import { formatHumanLabel, formatShortDate, formatRelativeTime } from '@/lib/format';
+import { isPrimarySubmitKeydown } from '@/lib/power-user';
 import { recordRecentChat } from '@/lib/recent-chats';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
@@ -974,8 +975,17 @@ export function AskWorkspace({ initialBootstrap, missingThreadId }: AskWorkspace
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    const isPlainEnter =
+      e.key === 'Enter' &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.repeat &&
+      !e.nativeEvent.isComposing;
+    if (isPrimarySubmitKeydown(e) || isPlainEnter) {
       e.preventDefault();
+      if (Boolean(missingThread) || loadingThreadId !== null || streamingTurn !== null || !composer.trim()) return;
       void submitQuestion(composer);
     }
   };
