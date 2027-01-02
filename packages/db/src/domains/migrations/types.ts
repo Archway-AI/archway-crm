@@ -1,14 +1,29 @@
 import type { PoolClient } from 'pg';
 import type {
+  InferredCustomFieldMetadata,
   MigrationConsentState,
   MigrationDateFormat,
+  MigrationImportSource,
   MigrationNumberFormat,
   MigrationSource,
+  MigrationV2ItemAction,
+  MigrationV2ItemEntityType,
+  MigrationV2OrphanedAssociation,
   PipelineStageRef,
   parseIncumbentCrmExport,
 } from '@archwayai/crm-contracts';
 import type { ActorContext } from '../../repository.js';
 import type { OrgQuotaPolicy } from '../snapshots-quotas.js';
+
+export interface MigrationJobItemRecordInput {
+  entityType: MigrationV2ItemEntityType;
+  action: MigrationV2ItemAction;
+  recordId: string | null;
+  sourceRowNumber: number | null;
+  sourceExternalId: string | null;
+  beforeSnapshot: Record<string, unknown> | null;
+  recordUpdatedAtAfter: string | null;
+}
 
 export interface MigrationConflict {
   object: 'company' | 'person' | 'deal';
@@ -64,7 +79,7 @@ export interface MigrationStageDistributionEntry {
 }
 
 export interface ExecuteIncumbentMigrationInput {
-  source: MigrationSource;
+  source: MigrationImportSource;
   defaultPipelineSlug?: string;
   companiesCsv?: string;
   peopleCsv?: string;
@@ -74,10 +89,16 @@ export interface ExecuteIncumbentMigrationInput {
   dateFormat?: MigrationDateFormat;
   confirmAmbiguousMatches?: boolean;
   stageMap?: Readonly<Record<string, string>>;
+  ownerMap?: Readonly<Record<string, string>>;
+  pipelineMap?: Readonly<Record<string, string>>;
+  preserveCustomSchema?: boolean;
+  columnMaps?: Readonly<
+    Partial<Record<'company' | 'person' | 'deal' | 'activity' | 'list', Readonly<Record<string, string>>>>
+  >;
 }
 
 export interface ExecuteIncumbentMigrationResult {
-  source: MigrationSource;
+  source: MigrationImportSource;
   dry_run: boolean;
   import_batch_id: string;
   imported: { companies: number; people: number; deals: number; lists: number; listEntries: number };
@@ -94,6 +115,8 @@ export interface ExecuteIncumbentMigrationResult {
   won_revenue_by_quarter: Record<string, Record<string, number>>;
   unattributed_won_cents: number;
   stage_distribution?: MigrationStageDistributionEntry[];
+  unmapped_owners?: string[];
+  inferred_custom_fields?: InferredCustomFieldMetadata[];
   warnings: string[];
 }
 
@@ -115,6 +138,7 @@ export interface PendingRecordLink {
 }
 
 export interface PreparedCompany {
+  source_row_number?: number | null;
   name: string | null;
   domain_norm: string | null;
   industry: string | null;
@@ -143,12 +167,15 @@ export interface ExistingCompanyRow {
   industry: string | null;
   arr_cents: string | null;
   currency: string;
+  owner_id?: string | null;
   lifecycle_stage: string;
   ext_id: string | null;
   external_refs: Record<string, unknown> | null;
+  custom_fields?: Record<string, unknown> | null;
 }
 
 export interface PreparedPerson {
+  source_row_number?: number | null;
   first_name: string | null;
   last_name: string | null;
   primary_email_norm: string | null;
@@ -169,15 +196,20 @@ export interface ExistingPersonRow {
   first_name: string | null;
   last_name: string | null;
   primary_email_norm: string | null;
+  emails_json?: unknown;
+  phones_json?: unknown;
   title: string | null;
   company_id: string | null;
+  owner_id?: string | null;
   consent_state: MigrationConsentState;
   ext_id: string | null;
   external_refs: Record<string, unknown> | null;
+  custom_fields?: Record<string, unknown> | null;
 }
 
 export interface PreparedDeal {
   source_row_index: number;
+  source_row_number?: number | null;
   title: string;
   pipeline_slug: string | null;
   stage_slug: string | null;
@@ -197,6 +229,7 @@ export interface PreparedDeal {
   secondaryCompanyIds: string[];
   person_id: string | null;
   secondaryPersonIds: string[];
+  owner_id?: string | null;
   ext_id: string | null;
   has_pipeline: boolean;
   has_stage: boolean;
@@ -219,13 +252,16 @@ export interface ExistingDealRow {
   probability_bps: number;
   close_date: string | null;
   won_date: string | null;
+  won_at?: string | null;
   company_id: string | null;
   primary_person_id: string | null;
+  owner_id?: string | null;
   ext_id: string | null;
   external_refs: Record<string, unknown> | null;
+  custom_fields?: Record<string, unknown> | null;
 }
 
-export type MigrationBundle = ReturnType<typeof parseIncumbentCrmExport>;
+export type MigrationBundle = ReturnType<typeof parseIncumbentCrmExport<MigrationImportSource>>;
 
 export interface MigrationTxContext {
   client: PoolClient;
@@ -259,6 +295,10 @@ export interface MigrationTxContext {
   personIdByExtId: Map<string, string>;
   dryPersonKeyByEmail: Map<string, string>;
   dryPersonKeyByExtId: Map<string, string>;
+  dealIdByExtId?: Map<string, string>;
+  dryDealKeyByExtId?: Map<string, string>;
+  jobItems?: MigrationJobItemRecordInput[];
+  orphanedAssociations?: MigrationV2OrphanedAssociation[];
   auditObjSlugs: string[];
   auditRecIds: string[];
   auditActions: string[];

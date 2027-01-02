@@ -32,3 +32,4 @@ export * from './buyer-outbox.js';
 export * from './ops-health.js';
 export * from './seed.js';
 export * from './apollo-prospects.js';
+export * from './migrations-v2.js';

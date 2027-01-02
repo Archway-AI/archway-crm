@@ -1,0 +1,3502 @@
+import type { Pool, PoolClient } from 'pg';
+import {
+  CsvMalformedError,
+  combineCsvChunks,
+  migrationV2OptionsSchema,
+  normalizeDomain,
+  normalizeEmail,
+  parseCsvRecords,
+  parseIncumbentActivitiesCsv,
+  parseIncumbentCrmExport,
+  resolveImportedPipelineSlug,
+  slugify,
+  sortWonRevenueByQuarter,
+  type InferredCustomFieldMetadata,
+  type MigrationImportSource,
+  type MigrationV2ChunkEntityType,
+  type MigrationV2EntityCounts,
+  type MigrationV2ItemEntityType,
+  type MigrationV2Job,
+  type MigrationV2JobChunk,
+  type MigrationV2JobStatus,
+  type MigrationV2Options,
+  type MigrationV2OrphanedAssociation,
+  type MigrationV2Source,
+  type ParsedIncumbentActivity,
+  type PipelineRef,
+  type PipelineStageRef,
+} from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
+import { canonicalDefaultPipelineOrderSql } from './default-pipeline.js';
+import { withOrgRead, withOrgTx } from './pool.js';
+import {
+  CrmDomainError,
+  type ActorContext,
+  type CrmRepository,
+  type ImportManifestRecord,
+} from './repository.js';
+import {
+  countActiveRecordsTx,
+  createOrgQuotaCache,
+  getOrgQuotas,
+  type OrgQuotaCache,
+} from './domains/snapshots-quotas.js';
+import { migrateAssociationsAndAuditTx } from './domains/migrations/associations.js';
+import { migrateCompaniesTx } from './domains/migrations/companies.js';
+import { migrateDealsTx } from './domains/migrations/deals.js';
+import { recordStageDistribution } from './domains/migrations/helpers.js';
+import { migratePeopleTx } from './domains/migrations/people.js';
+import type {
+  MigrationConflict,
+  MigrationJobItemRecordInput,
+  MigrationStageDistributionEntry,
+  MigrationTxContext,
+} from './domains/migrations/types.js';
+import { resolvePeopleByEmailIdentitiesTx } from './suppressions.js';
+
+export interface OrgTotalsSnapshot {
+  companies: number;
+  people: number;
+  deals: number;
+  activities: number;
+  tasks: number;
+  lists: number;
+  list_entries: number;
+  withdrawn_suppressions: number;
+  withdrawn_people: number;
+  deal_totals_by_status_currency: {
+    open: Record<string, number>;
+    won: Record<string, number>;
+    lost: Record<string, number>;
+  };
+}
+
+export interface MigrationV2EntityReconciliationRow {
+  source_rows: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  rejected: number;
+  orphaned: number;
+  balanced: boolean;
+}
+
+export interface MigrationV2ReconciliationReport {
+  job_id: string;
+  source: MigrationV2Source;
+  status: MigrationV2JobStatus;
+  committed_at: string | null;
+  rolled_back_at: string | null;
+  file_hashes: Record<string, unknown>;
+  before_totals: OrgTotalsSnapshot;
+  after_totals: OrgTotalsSnapshot;
+  deltas: {
+    companies: number;
+    people: number;
+    deals: number;
+    activities: number;
+    tasks: number;
+    lists: number;
+    list_entries: number;
+    withdrawn_suppressions: number;
+    withdrawn_people: number;
+  };
+  deal_pipeline_totals: {
+    before: OrgTotalsSnapshot['deal_totals_by_status_currency'];
+    after: OrgTotalsSnapshot['deal_totals_by_status_currency'];
+    delta: OrgTotalsSnapshot['deal_totals_by_status_currency'];
+  };
+  totals_by_entity: Record<MigrationV2ItemEntityType, MigrationV2EntityReconciliationRow>;
+  withdrawn_addresses: {
+    before_suppressions: number;
+    after_suppressions: number;
+    newly_suppressed: number;
+    suppressed_emails: string[];
+  };
+  orphaned_associations: MigrationV2OrphanedAssociation[];
+  conflicts: MigrationConflict[];
+  unmapped_owners: string[];
+  stage_distribution: MigrationStageDistributionEntry[];
+  custom_fields_registered: Array<{
+    object_slug: string;
+    slug: string;
+    label: string;
+    field_type: string;
+  }>;
+  unconfirmed_chunks: number;
+  balanced: boolean;
+  warnings: string[];
+}
+
+export interface MigrationV2PlanResult {
+  job_id: string;
+  status: MigrationV2JobStatus;
+  plan_sha256: string;
+  staged_chunks: number;
+  would_create: Record<MigrationV2ItemEntityType, number>;
+  would_update: Record<MigrationV2ItemEntityType, number>;
+  estimated_counts: Record<MigrationV2ItemEntityType, MigrationV2EntityCounts>;
+  unmapped_owners: string[];
+  unmapped_stages: string[];
+  stage_distribution: MigrationStageDistributionEntry[];
+  custom_fields_to_register: InferredCustomFieldMetadata[];
+  orphaned_associations: MigrationV2OrphanedAssociation[];
+  conflicts: MigrationConflict[];
+  suppressed_contacts: number;
+  suppressed_emails: string[];
+  total_deal_amount_by_currency: Record<string, number>;
+  won_revenue_by_quarter: Record<string, Record<string, number>>;
+  ambiguous_matches: number;
+  warnings: string[];
+}
+
+export interface MigrationV2RollbackConflict {
+  item_id: string;
+  entity_type: MigrationV2ItemEntityType;
+  record_id: string;
+  reason: string;
+}
+
+export interface MigrationV2RollbackResult {
+  job_id: string;
+  status: MigrationV2JobStatus;
+  dry_run: boolean;
+  reverted_created: number;
+  reverted_updated: number;
+  skipped_modified: number;
+  preserved_suppressions_count: number;
+  reverted_by_entity: Record<string, number>;
+  conflicts: MigrationV2RollbackConflict[];
+}
+
+export interface ImportManifestRollbackResult {
+  manifest_id: string;
+  object_slug: string;
+  status: 'running' | 'completed' | 'partial' | 'failed' | 'rolled_back';
+  dry_run: boolean;
+  reverted_created: number;
+  reverted_updated: number;
+  skipped_modified: number;
+  preserved_suppressions_count: number;
+  conflicts: Array<{
+    source_row_number: number;
+    record_id: string;
+    reason: string;
+  }>;
+}
+
+export interface CreateMigrationJobInput {
+  source: MigrationV2Source;
+  options?: Partial<MigrationV2Options>;
+}
+
+export interface StageMigrationChunkInput {
+  entityType: MigrationV2ChunkEntityType;
+  chunkIndex: number;
+  fileSha256: string;
+  csvText: string;
+  rowStart?: number;
+  rowCount?: number;
+}
+
+export interface PlanMigrationJobInput {
+  defaultPipelineSlug?: string;
+  numberFormat?: 'auto' | 'us' | 'eu';
+  dateFormat?: 'auto' | 'iso' | 'mdy' | 'dmy';
+  confirmAmbiguousMatches?: boolean;
+  preserveCustomSchema?: boolean;
+  createMissingCustomFields?: boolean;
+  ownerMap?: Record<string, string>;
+  pipelineMap?: Record<string, string>;
+  stageMap?: Record<string, string>;
+  columnMaps?: Partial<Record<MigrationV2ChunkEntityType, Record<string, string>>>;
+}
+
+export interface CommitMigrationJobOptions {
+  chunkLimit?: number;
+  expectedPlanSha256?: string;
+}
+
+export interface RollbackOptions {
+  reason?: string;
+  force?: boolean;
+  forceSkipModified?: boolean;
+  dryRun?: boolean;
+}
+
+const ALL_ITEM_ENTITY_TYPES: readonly MigrationV2ItemEntityType[] = [
+  'company',
+  'person',
+  'deal',
+  'activity',
+  'task',
+  'record_link',
+  'list',
+  'list_entry',
+  'custom_field',
+];
+
+const CHUNK_ENTITY_ORDER: readonly MigrationV2ChunkEntityType[] = [
+  'company',
+  'person',
+  'deal',
+  'activity',
+  'list',
+];
+
+function emptyEntityCounts(): Record<MigrationV2ItemEntityType, MigrationV2EntityCounts> {
+  return {
+    company: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    person: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    deal: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    activity: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    task: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    record_link: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    list: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    list_entry: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+    custom_field: { created: 0, updated: 0, skipped: 0, rejected: 0, orphaned: 0 },
+  };
+}
+
+function emptyNumberByEntity(): Record<MigrationV2ItemEntityType, number> {
+  return {
+    company: 0,
+    person: 0,
+    deal: 0,
+    activity: 0,
+    task: 0,
+    record_link: 0,
+    list: 0,
+    list_entry: 0,
+    custom_field: 0,
+  };
+}
+
+function emptyOrgTotals(): OrgTotalsSnapshot {
+  return {
+    companies: 0,
+    people: 0,
+    deals: 0,
+    activities: 0,
+    tasks: 0,
+    lists: 0,
+    list_entries: 0,
+    withdrawn_suppressions: 0,
+    withdrawn_people: 0,
+    deal_totals_by_status_currency: { open: {}, won: {}, lost: {} },
+  };
+}
+
+function parseOrgTotals(raw: unknown): OrgTotalsSnapshot {
+  const base = emptyOrgTotals();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const r = raw as Record<string, unknown>;
+  const num = (k: string) => (typeof r[k] === 'number' && Number.isFinite(r[k]) ? Math.trunc(r[k]) : 0);
+  const parseBucket = (b: unknown): Record<string, number> => {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(b as Record<string, unknown>)) {
+      const n = Number(v);
+      if (Number.isFinite(n)) out[k] = Math.trunc(n);
+    }
+    return out;
+  };
+  const dt = (r.deal_totals_by_status_currency && typeof r.deal_totals_by_status_currency === 'object'
+    ? r.deal_totals_by_status_currency
+    : {}) as Record<string, unknown>;
+  return {
+    companies: num('companies'),
+    people: num('people'),
+    deals: num('deals'),
+    activities: num('activities'),
+    tasks: num('tasks'),
+    lists: num('lists'),
+    list_entries: num('list_entries'),
+    withdrawn_suppressions: num('withdrawn_suppressions'),
+    withdrawn_people: num('withdrawn_people'),
+    deal_totals_by_status_currency: {
+      open: parseBucket(dt.open),
+      won: parseBucket(dt.won),
+      lost: parseBucket(dt.lost),
+    },
+  };
+}
+
+function diffPipelineTotals(
+  before: OrgTotalsSnapshot['deal_totals_by_status_currency'],
+  after: OrgTotalsSnapshot['deal_totals_by_status_currency'],
+): OrgTotalsSnapshot['deal_totals_by_status_currency'] {
+  const diffStatus = (b: Record<string, number>, a: Record<string, number>): Record<string, number> => {
+    const keys = [...new Set([...Object.keys(b), ...Object.keys(a)])].sort();
+    const out: Record<string, number> = {};
+    for (const ccy of keys) {
+      out[ccy] = (a[ccy] ?? 0) - (b[ccy] ?? 0);
+    }
+    return out;
+  };
+  return {
+    open: diffStatus(before.open, after.open),
+    won: diffStatus(before.won, after.won),
+    lost: diffStatus(before.lost, after.lost),
+  };
+}
+
+async function snapshotOrgTotalsTx(client: PoolClient): Promise<OrgTotalsSnapshot> {
+  const res = await client.query<{
+    payload: {
+      companies: number;
+      people: number;
+      deals: number;
+      activities: number;
+      tasks: number;
+      lists: number;
+      list_entries: number;
+      withdrawn_suppressions: number;
+      withdrawn_people: number;
+      deal_buckets: Array<{ status: 'open' | 'won' | 'lost'; currency: string; total_cents: string }>;
+    };
+  }>(
+    `SELECT jsonb_build_object(
+       'companies', (SELECT count(*)::int FROM public.crm_companies WHERE archived_at IS NULL),
+       'people', (SELECT count(*)::int FROM public.crm_people WHERE archived_at IS NULL),
+       'deals', (SELECT count(*)::int FROM public.crm_deals WHERE archived_at IS NULL),
+       'activities', (SELECT count(*)::int FROM public.crm_activities),
+       'tasks', (SELECT count(*)::int FROM public.crm_tasks),
+       'lists', (SELECT count(*)::int FROM public.crm_lists),
+       'list_entries', (SELECT count(*)::int FROM public.crm_list_entries),
+       'withdrawn_suppressions', (SELECT count(*)::int FROM public.crm_email_suppressions WHERE status = 'suppressed'),
+       'withdrawn_people', (SELECT count(*)::int FROM public.crm_people WHERE consent_state = 'withdrawn'),
+       'deal_buckets', COALESCE((
+         SELECT jsonb_agg(jsonb_build_object('status', status, 'currency', currency, 'total_cents', total_cents::text))
+         FROM (
+           SELECT status, currency, COALESCE(SUM(amount_cents), 0)::bigint AS total_cents
+           FROM public.crm_deals
+           WHERE archived_at IS NULL
+           GROUP BY status, currency
+           ORDER BY status ASC, currency ASC
+         ) agg
+       ), '[]'::jsonb)
+     ) AS payload`,
+  );
+  const p = res.rows[0]?.payload;
+  const out = emptyOrgTotals();
+  if (!p) return out;
+  out.companies = Number(p.companies ?? 0);
+  out.people = Number(p.people ?? 0);
+  out.deals = Number(p.deals ?? 0);
+  out.activities = Number(p.activities ?? 0);
+  out.tasks = Number(p.tasks ?? 0);
+  out.lists = Number(p.lists ?? 0);
+  out.list_entries = Number(p.list_entries ?? 0);
+  out.withdrawn_suppressions = Number(p.withdrawn_suppressions ?? 0);
+  out.withdrawn_people = Number(p.withdrawn_people ?? 0);
+  for (const b of p.deal_buckets ?? []) {
+    if (b.status === 'open' || b.status === 'won' || b.status === 'lost') {
+      out.deal_totals_by_status_currency[b.status][b.currency] = Number(b.total_cents ?? 0);
+    }
+  }
+  return out;
+}
+
+function normalizeJobRow(row: Record<string, unknown>): MigrationV2Job {
+  const toIso = (v: unknown): string => {
+    if (v instanceof Date) return v.toISOString();
+    if (typeof v === 'string') return new Date(v).toISOString();
+    return new Date().toISOString();
+  };
+  const toNullableIso = (v: unknown): string | null => {
+    if (v === null || v === undefined) return null;
+    return toIso(v);
+  };
+  return {
+    id: String(row.id),
+    org_id: String(row.org_id),
+    source: row.source as MigrationV2Source,
+    status: row.status as MigrationV2JobStatus,
+    options_json:
+      row.options_json && typeof row.options_json === 'object' && !Array.isArray(row.options_json)
+        ? (row.options_json as Record<string, unknown>)
+        : {},
+    file_hashes_json:
+      row.file_hashes_json && typeof row.file_hashes_json === 'object' && !Array.isArray(row.file_hashes_json)
+        ? (row.file_hashes_json as Record<string, unknown>)
+        : {},
+    before_totals_json:
+      row.before_totals_json && typeof row.before_totals_json === 'object' && !Array.isArray(row.before_totals_json)
+        ? (row.before_totals_json as Record<string, unknown>)
+        : {},
+    after_totals_json:
+      row.after_totals_json && typeof row.after_totals_json === 'object' && !Array.isArray(row.after_totals_json)
+        ? (row.after_totals_json as Record<string, unknown>)
+        : {},
+    reconciliation_json:
+      row.reconciliation_json && typeof row.reconciliation_json === 'object' && !Array.isArray(row.reconciliation_json)
+        ? (row.reconciliation_json as Record<string, unknown>)
+        : {},
+    orphaned_associations_json: Array.isArray(row.orphaned_associations_json)
+      ? (row.orphaned_associations_json as MigrationV2OrphanedAssociation[])
+      : [],
+    created_by: String(row.created_by),
+    committed_at: toNullableIso(row.committed_at),
+    rolled_back_at: toNullableIso(row.rolled_back_at),
+    rolled_back_by: row.rolled_back_by ? String(row.rolled_back_by) : null,
+    created_at: toIso(row.created_at),
+    updated_at: toIso(row.updated_at),
+  };
+}
+
+function normalizeChunkRow(row: Record<string, unknown>): MigrationV2JobChunk {
+  const toIso = (v: unknown): string => (v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString());
+  return {
+    org_id: String(row.org_id),
+    job_id: String(row.job_id),
+    entity_type: row.entity_type as MigrationV2ChunkEntityType,
+    chunk_index: Number(row.chunk_index),
+    file_sha256: String(row.file_sha256),
+    row_start: Number(row.row_start),
+    row_count: Number(row.row_count),
+    status: row.status as MigrationV2JobChunk['status'],
+    committed_at: row.committed_at ? toIso(row.committed_at) : null,
+    created_at: toIso(row.created_at),
+  };
+}
+
+interface RawChunkRow {
+  org_id: string;
+  job_id: string;
+  entity_type: MigrationV2ChunkEntityType;
+  chunk_index: number;
+  file_sha256: string;
+  row_start: number;
+  row_count: number;
+  payload_csv: string;
+  status: 'staged' | 'committed' | 'rolled_back' | 'failed';
+  committed_at: string | null;
+  created_at: string;
+}
+
+function buildFileHashesSummary(chunks: readonly RawChunkRow[]): Record<string, unknown> {
+  const byEntity: Record<
+    string,
+    {
+      chunk_count: number;
+      total_rows: number;
+      combined_sha256: string;
+      chunks: Array<{ chunk_index: number; sha256: string; row_start: number; row_count: number }>;
+    }
+  > = {};
+  for (const entityType of CHUNK_ENTITY_ORDER) {
+    const group = chunks
+      .filter((c) => c.entity_type === entityType)
+      .sort((a, b) => a.chunk_index - b.chunk_index);
+    if (group.length === 0) continue;
+    const chunkEntries = group.map((c) => ({
+      chunk_index: Number(c.chunk_index),
+      sha256: c.file_sha256,
+      row_start: Number(c.row_start),
+      row_count: Number(c.row_count),
+    }));
+    const combinedSha =
+      chunkEntries.length === 1
+        ? chunkEntries[0]!.sha256
+        : sha256Hex(chunkEntries.map((e) => `${e.chunk_index}:${e.sha256}`).join('\n'));
+    byEntity[entityType] = {
+      chunk_count: chunkEntries.length,
+      total_rows: chunkEntries.reduce((sum, e) => sum + e.row_count, 0),
+      combined_sha256: combinedSha,
+      chunks: chunkEntries,
+    };
+  }
+  return byEntity;
+}
+
+function mergeMigrationOptions(
+  stored: Record<string, unknown>,
+  override?: PlanMigrationJobInput,
+): MigrationV2Options {
+  const mergedRaw: Record<string, unknown> = {
+    ...stored,
+  };
+  if (override) {
+    if (override.defaultPipelineSlug !== undefined) mergedRaw.default_pipeline_slug = override.defaultPipelineSlug;
+    if (override.numberFormat !== undefined) mergedRaw.number_format = override.numberFormat;
+    if (override.dateFormat !== undefined) mergedRaw.date_format = override.dateFormat;
+    if (override.confirmAmbiguousMatches !== undefined) {
+      mergedRaw.confirm_ambiguous_matches = override.confirmAmbiguousMatches;
+    }
+    if (override.preserveCustomSchema !== undefined) {
+      mergedRaw.preserve_custom_schema = override.preserveCustomSchema;
+    }
+    if (override.createMissingCustomFields !== undefined) {
+      mergedRaw.create_missing_custom_fields = override.createMissingCustomFields;
+    }
+    if (override.ownerMap !== undefined) mergedRaw.owner_map = override.ownerMap;
+    if (override.pipelineMap !== undefined) mergedRaw.pipeline_map = override.pipelineMap;
+    if (override.stageMap !== undefined) mergedRaw.stage_map = override.stageMap;
+    if (override.columnMaps !== undefined) mergedRaw.column_maps = override.columnMaps;
+  }
+  const parsed = migrationV2OptionsSchema.safeParse(mergedRaw);
+  if (parsed.success) return parsed.data;
+  return migrationV2OptionsSchema.parse({});
+}
+
+interface StandaloneListRow {
+  sourceRowNumber: number;
+  listName: string;
+  listSlug: string;
+  targetObject: 'company' | 'person' | 'deal';
+  email: string | null;
+  domain: string | null;
+  externalId: string | null;
+  entryValues: Record<string, unknown>;
+}
+
+function parseStandaloneListsCsv(
+  source: MigrationImportSource,
+  csvText: string,
+  columnMap?: Record<string, string>,
+): { rows: StandaloneListRow[]; warnings: string[] } {
+  const warnings: string[] = [];
+  if (!csvText.trim()) return { rows: [], warnings };
+  const parsed = parseCsvRecords(csvText, 'raw_import', columnMap);
+  if (parsed.fatalError) {
+    throw new CsvMalformedError(parsed.fatalError.message, parsed.fatalError.line, {
+      ...(parsed.fatalError.details ?? {}),
+      file: 'lists_csv',
+      object: 'list',
+      source,
+    });
+  }
+  const rows: StandaloneListRow[] = [];
+  for (let i = 0; i < parsed.rows.length; i += 1) {
+    const r = parsed.rows[i]!;
+    const sourceRowNumber = parsed.rowSourceNumbers[i] ?? i + 1;
+    const listName = String(r.list_name ?? r.list ?? r.group ?? r.name ?? '').trim();
+    if (!listName) {
+      warnings.push(`${source}: skipped list row ${sourceRowNumber} without list_name`);
+      continue;
+    }
+    const rawSlug = String(r.list_slug ?? r.slug ?? '').trim();
+    const listSlug =
+      rawSlug && /^[a-z][a-z0-9_]{1,62}$/.test(rawSlug)
+        ? rawSlug
+        : slugify(listName, { prefix: 'l', maxLength: 62, fallback: 'imported_list', collapseUnderscores: true });
+    const rawTarget = String(r.target_object ?? r.target_object_slug ?? r.object_slug ?? '').trim().toLowerCase();
+    const email = normalizeEmail(r.contact_email ?? r.person_email ?? r.email);
+    const domain = normalizeDomain(r.company_domain ?? r.domain);
+    const externalId = String(r.external_id ?? r.record_external_id ?? r.source_external_id ?? '').trim() || null;
+    const targetObject: 'company' | 'person' | 'deal' =
+      rawTarget === 'company' || (!rawTarget && domain && !email)
+        ? 'company'
+        : rawTarget === 'deal'
+          ? 'deal'
+          : 'person';
+    const entryValues: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(r)) {
+      if (
+        ![
+          'list_name',
+          'list',
+          'group',
+          'name',
+          'list_slug',
+          'slug',
+          'target_object',
+          'target_object_slug',
+          'object_slug',
+          'contact_email',
+          'person_email',
+          'email',
+          'company_domain',
+          'domain',
+          'external_id',
+          'record_external_id',
+          'source_external_id',
+        ].includes(k) &&
+        v !== undefined &&
+        v !== ''
+      ) {
+        entryValues[k] = v;
+      }
+    }
+    rows.push({
+      sourceRowNumber,
+      listName,
+      listSlug: listSlug.length < 2 ? `l_${listSlug}` : listSlug,
+      targetObject,
+      email,
+      domain,
+      externalId,
+      entryValues,
+    });
+  }
+  return { rows, warnings };
+}
+
+async function resolveMissingCustomFieldsTx(
+  client: PoolClient,
+  orgId: string,
+  inferredFields: readonly InferredCustomFieldMetadata[],
+  opts: { apply: boolean; jobItems?: MigrationJobItemRecordInput[] },
+): Promise<{
+  toRegister: InferredCustomFieldMetadata[];
+  registered: Array<{ object_slug: string; slug: string; label: string; field_type: string }>;
+}> {
+  if (inferredFields.length === 0) {
+    return { toRegister: [], registered: [] };
+  }
+  const objectSlugs = [...new Set(inferredFields.map((f) => f.object_slug))];
+  const objRes = await client.query<{ id: string; slug: string }>(
+    `SELECT id, slug FROM public.crm_object_definitions WHERE slug = ANY($1::text[])`,
+    [objectSlugs],
+  );
+  const objectIdBySlug = new Map(objRes.rows.map((r) => [r.slug, r.id]));
+
+  if (opts.apply) {
+    const missingObjSlugs = objectSlugs.filter((s) => !objectIdBySlug.has(s));
+    if (missingObjSlugs.length > 0) {
+      const singularBySlug: Record<string, string> = { company: 'Company', person: 'Person', deal: 'Deal' };
+      const pluralBySlug: Record<string, string> = { company: 'Companies', person: 'People', deal: 'Deals' };
+      const tableBySlug: Record<string, string> = {
+        company: 'crm_companies',
+        person: 'crm_people',
+        deal: 'crm_deals',
+      };
+      const insObjRes = await client.query<{ id: string; slug: string }>(
+        `INSERT INTO public.crm_object_definitions
+           (org_id, slug, singular_name, plural_name, kind, storage_table)
+         SELECT $1, u.slug, u.singular, u.plural, 'standard', u.storage_table
+         FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
+           AS u(slug, singular, plural, storage_table)
+         ON CONFLICT (org_id, slug) DO UPDATE SET updated_at = public.crm_object_definitions.updated_at
+         RETURNING id, slug`,
+        [
+          orgId,
+          missingObjSlugs,
+          missingObjSlugs.map((s) => singularBySlug[s] ?? s),
+          missingObjSlugs.map((s) => pluralBySlug[s] ?? `${s}s`),
+          missingObjSlugs.map((s) => tableBySlug[s] ?? 'crm_custom_records'),
+        ],
+      );
+      for (const r of insObjRes.rows) objectIdBySlug.set(r.slug, r.id);
+    }
+  }
+
+  const objIds = [...objectIdBySlug.values()];
+  const existingKeys = new Set<string>();
+  if (objIds.length > 0) {
+    const fieldRes = await client.query<{ object_id: string; slug: string }>(
+      `SELECT object_id, slug FROM public.crm_field_definitions WHERE object_id = ANY($1::uuid[])`,
+      [objIds],
+    );
+    const slugByObjId = new Map([...objectIdBySlug.entries()].map(([s, id]) => [id, s]));
+    for (const r of fieldRes.rows) {
+      const oSlug = slugByObjId.get(r.object_id);
+      if (oSlug) existingKeys.add(`${oSlug}:${r.slug}`);
+    }
+  }
+
+  const toRegister = inferredFields.filter((f) => !existingKeys.has(`${f.object_slug}:${f.slug}`));
+  if (!opts.apply || toRegister.length === 0) {
+    return { toRegister, registered: [] };
+  }
+
+  const insertable = toRegister
+    .map((f) => ({ field: f, objectId: objectIdBySlug.get(f.object_slug) }))
+    .filter((x): x is { field: InferredCustomFieldMetadata; objectId: string } => Boolean(x.objectId));
+  if (insertable.length === 0) {
+    return { toRegister, registered: [] };
+  }
+
+  const insFields = await client.query<{
+    id: string;
+    object_id: string;
+    slug: string;
+    label: string;
+    field_type: string;
+    updated_at: string;
+  }>(
+    `INSERT INTO public.crm_field_definitions
+       (org_id, object_id, slug, label, field_type, is_required, is_unique, is_indexed, pii_class, config_json)
+     SELECT $1, u.object_id, u.slug, u.label, u.field_type, false, false, false, 'none', u.config_json
+     FROM unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
+       AS u(object_id, slug, label, field_type, config_json)
+     ON CONFLICT (org_id, object_id, slug) DO NOTHING
+     RETURNING id, object_id, slug, label, field_type, updated_at::text`,
+    [
+      orgId,
+      insertable.map((x) => x.objectId),
+      insertable.map((x) => x.field.slug),
+      insertable.map((x) => x.field.label),
+      insertable.map((x) => x.field.inferred_field_type),
+      insertable.map((x) =>
+        JSON.stringify({
+          ...(x.field.options ? { options: x.field.options } : {}),
+          migrated_inferred: true,
+        }),
+      ),
+    ],
+  );
+
+  const slugByObjId = new Map([...objectIdBySlug.entries()].map(([s, id]) => [id, s]));
+  const registered: Array<{ object_slug: string; slug: string; label: string; field_type: string }> = [];
+  for (const r of insFields.rows) {
+    const objectSlug = slugByObjId.get(r.object_id) ?? 'company';
+    registered.push({
+      object_slug: objectSlug,
+      slug: r.slug,
+      label: r.label,
+      field_type: r.field_type,
+    });
+    opts.jobItems?.push({
+      entityType: 'custom_field',
+      action: 'created',
+      recordId: r.id,
+      sourceRowNumber: null,
+      sourceExternalId: `${objectSlug}:${r.slug}`,
+      beforeSnapshot: null,
+      recordUpdatedAtAfter: r.updated_at,
+    });
+  }
+  return { toRegister, registered };
+}
+
+async function migrateActivitiesAndTasksTx(
+  txCtx: MigrationTxContext,
+  activities: readonly ParsedIncumbentActivity[],
+): Promise<{
+  activitiesCreated: number;
+  activitiesSkipped: number;
+  activitiesOrphaned: number;
+  tasksCreated: number;
+  tasksSkipped: number;
+  tasksOrphaned: number;
+}> {
+  if (activities.length === 0) {
+    return {
+      activitiesCreated: 0,
+      activitiesSkipped: 0,
+      activitiesOrphaned: 0,
+      tasksCreated: 0,
+      tasksSkipped: 0,
+      tasksOrphaned: 0,
+    };
+  }
+
+  const {
+    client,
+    ctx,
+    migCtx,
+    input,
+    dryRun,
+    extRefKey,
+    companyIdByDomain,
+    companyIdByExtId,
+    dryCompanyKeyByDomain,
+    dryCompanyKeyByExtId,
+    personIdByEmail,
+    personIdByExtId,
+    dryPersonKeyByEmail,
+    dryPersonKeyByExtId,
+    dealIdByExtId,
+    dryDealKeyByExtId,
+    orphanedAssociations,
+    jobItems,
+  } = txCtx;
+
+  const dealMap = dealIdByExtId ?? new Map<string, string>();
+  const dryDealMap = dryDealKeyByExtId ?? new Map<string, string>();
+
+  // Batch-lookup any pre-existing deals, people, and companies referenced by activities
+  const missingDealExtIds = new Set<string>();
+  const missingContactExtIds = new Set<string>();
+  const missingContactEmails = new Set<string>();
+  const missingCompanyExtIds = new Set<string>();
+  const missingCompanyDomains = new Set<string>();
+
+  for (const a of activities) {
+    for (const did of a.deal_external_ids) {
+      if (!dealMap.has(did) && !dryDealMap.has(did)) missingDealExtIds.add(did);
+    }
+    for (const cid of a.contact_external_ids) {
+      if (!personIdByExtId.has(cid) && !dryPersonKeyByExtId.has(cid)) missingContactExtIds.add(cid);
+    }
+    if (a.contact_email && !personIdByEmail.has(a.contact_email) && !dryPersonKeyByEmail.has(a.contact_email)) {
+      missingContactEmails.add(a.contact_email);
+    }
+    for (const coid of a.company_external_ids) {
+      if (!companyIdByExtId.has(coid) && !dryCompanyKeyByExtId.has(coid)) missingCompanyExtIds.add(coid);
+    }
+    if (a.company_domain && !companyIdByDomain.has(a.company_domain) && !dryCompanyKeyByDomain.has(a.company_domain)) {
+      missingCompanyDomains.add(a.company_domain);
+    }
+  }
+
+  if (missingDealExtIds.size > 0) {
+    const dRes = await client.query<{ id: string; ext_id: string }>(
+      `SELECT id, custom_fields->'external_refs'->>$1 AS ext_id
+       FROM public.crm_deals
+       WHERE archived_at IS NULL
+         AND custom_fields->'external_refs'->>$1 = ANY($2::text[])`,
+      [extRefKey, [...missingDealExtIds]],
+    );
+    for (const r of dRes.rows) {
+      if (r.ext_id && !dealMap.has(r.ext_id)) dealMap.set(r.ext_id, r.id);
+    }
+  }
+
+  if (missingContactExtIds.size > 0) {
+    const pRes = await client.query<{ id: string; ext_id: string }>(
+      `SELECT id, custom_fields->'external_refs'->>$1 AS ext_id
+       FROM public.crm_people
+       WHERE archived_at IS NULL
+         AND custom_fields->'external_refs'->>$1 = ANY($2::text[])`,
+      [extRefKey, [...missingContactExtIds]],
+    );
+    for (const r of pRes.rows) {
+      if (r.ext_id && !personIdByExtId.has(r.ext_id)) personIdByExtId.set(r.ext_id, r.id);
+    }
+  }
+
+  if (missingContactEmails.size > 0) {
+    const resolvedIdentities = await resolvePeopleByEmailIdentitiesTx(client, ctx.orgId, [...missingContactEmails]);
+    for (const [emailNorm, entry] of resolvedIdentities.entries()) {
+      if (entry.status === 'resolved' && entry.personId && !personIdByEmail.has(emailNorm)) {
+        personIdByEmail.set(emailNorm, entry.personId);
+      }
+    }
+  }
+
+  if (missingCompanyExtIds.size > 0 || missingCompanyDomains.size > 0) {
+    const cRes = await client.query<{ id: string; domain_norm: string | null; ext_id: string | null }>(
+      `SELECT id, domain_norm, external_refs->>$1 AS ext_id
+       FROM public.crm_companies
+       WHERE archived_at IS NULL
+         AND (
+           (cardinality($2::text[]) > 0 AND external_refs->>$1 = ANY($2::text[]))
+           OR (cardinality($3::text[]) > 0 AND domain_norm = ANY($3::text[]))
+         )`,
+      [extRefKey, [...missingCompanyExtIds], [...missingCompanyDomains]],
+    );
+    for (const r of cRes.rows) {
+      if (r.ext_id && !companyIdByExtId.has(r.ext_id)) companyIdByExtId.set(r.ext_id, r.id);
+      if (r.domain_norm && !companyIdByDomain.has(r.domain_norm.toLowerCase())) {
+        companyIdByDomain.set(r.domain_norm.toLowerCase(), r.id);
+      }
+    }
+  }
+
+  interface ResolvedTargetItem {
+    activity: ParsedIncumbentActivity;
+    objectSlug: 'deal' | 'person' | 'company';
+    recordId: string | null;
+  }
+
+  const resolvedActivities: ResolvedTargetItem[] = [];
+  const resolvedTasks: ResolvedTargetItem[] = [];
+  let activitiesOrphaned = 0;
+  let tasksOrphaned = 0;
+
+  for (const act of activities) {
+    let targetObject: 'deal' | 'person' | 'company' | null = null;
+    let targetId: string | null = null;
+    let resolvedDry = false;
+
+    for (const did of act.deal_external_ids) {
+      const id = dealMap.get(did);
+      if (id) {
+        targetObject = 'deal';
+        targetId = id;
+        break;
+      }
+      if (dryRun && dryDealMap.has(did)) {
+        targetObject = 'deal';
+        resolvedDry = true;
+        break;
+      }
+    }
+
+    if (!targetObject) {
+      for (const cid of act.contact_external_ids) {
+        const id = personIdByExtId.get(cid);
+        if (id) {
+          targetObject = 'person';
+          targetId = id;
+          break;
+        }
+        if (dryRun && dryPersonKeyByExtId.has(cid)) {
+          targetObject = 'person';
+          resolvedDry = true;
+          break;
+        }
+      }
+    }
+
+    if (!targetObject && act.contact_email) {
+      const id = personIdByEmail.get(act.contact_email);
+      if (id) {
+        targetObject = 'person';
+        targetId = id;
+      } else if (dryRun && dryPersonKeyByEmail.has(act.contact_email)) {
+        targetObject = 'person';
+        resolvedDry = true;
+      }
+    }
+
+    if (!targetObject) {
+      for (const coid of act.company_external_ids) {
+        const id = companyIdByExtId.get(coid);
+        if (id) {
+          targetObject = 'company';
+          targetId = id;
+          break;
+        }
+        if (dryRun && dryCompanyKeyByExtId.has(coid)) {
+          targetObject = 'company';
+          resolvedDry = true;
+          break;
+        }
+      }
+    }
+
+    if (!targetObject && act.company_domain) {
+      const id = companyIdByDomain.get(act.company_domain);
+      if (id) {
+        targetObject = 'company';
+        targetId = id;
+      } else if (dryRun && dryCompanyKeyByDomain.has(act.company_domain)) {
+        targetObject = 'company';
+        resolvedDry = true;
+      }
+    }
+
+    if (!targetObject || (!targetId && !resolvedDry)) {
+      const entityType: 'task' | 'activity' = act.kind === 'task' ? 'task' : 'activity';
+      if (entityType === 'task') tasksOrphaned += 1;
+      else activitiesOrphaned += 1;
+
+      const targetEntityType: MigrationV2ItemEntityType = act.deal_external_id
+        ? 'deal'
+        : act.contact_external_id || act.contact_email
+          ? 'person'
+          : 'company';
+      const targetRef =
+        act.deal_external_id ??
+        act.contact_external_id ??
+        act.contact_email ??
+        act.company_external_id ??
+        act.company_domain ??
+        '(missing association key)';
+      orphanedAssociations?.push({
+        entity_type: entityType,
+        source_row_number: act.source_row_number,
+        source_external_id: act.source_external_id,
+        target_entity_type: targetEntityType,
+        target_ref: targetRef,
+        reason: `No matching ${targetEntityType} found for reference "${targetRef}" on ${entityType} "${act.summary}"`,
+      });
+      jobItems?.push({
+        entityType,
+        action: 'orphaned',
+        recordId: null,
+        sourceRowNumber: act.source_row_number,
+        sourceExternalId: act.source_external_id,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+      continue;
+    }
+
+    if (act.kind === 'task') {
+      resolvedTasks.push({ activity: act, objectSlug: targetObject, recordId: targetId });
+    } else {
+      resolvedActivities.push({ activity: act, objectSlug: targetObject, recordId: targetId });
+    }
+  }
+
+  let activitiesCreated = 0;
+  let activitiesSkipped = 0;
+  let tasksCreated = 0;
+  let tasksSkipped = 0;
+
+  // Dedupe keyed activities within the batch before inserting/planning
+  const dedupedKeyedActivities: ResolvedTargetItem[] = [];
+  const seenActExtIds = new Set<string>();
+  const unkeyedActivities: ResolvedTargetItem[] = [];
+  for (const item of resolvedActivities) {
+    const ext = item.activity.source_external_id;
+    if (ext) {
+      if (seenActExtIds.has(ext)) {
+        activitiesSkipped += 1;
+        jobItems?.push({
+          entityType: 'activity',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: item.activity.source_row_number,
+          sourceExternalId: ext,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
+      seenActExtIds.add(ext);
+      dedupedKeyedActivities.push(item);
+    } else {
+      unkeyedActivities.push(item);
+    }
+  }
+
+  // Dedupe keyed tasks within the batch
+  const dedupedTasks: ResolvedTargetItem[] = [];
+  const seenTaskExtIds = new Set<string>();
+  for (const item of resolvedTasks) {
+    const ext = item.activity.source_external_id;
+    if (ext) {
+      if (seenTaskExtIds.has(ext)) {
+        tasksSkipped += 1;
+        jobItems?.push({
+          entityType: 'task',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: item.activity.source_row_number,
+          sourceExternalId: ext,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+        continue;
+      }
+      seenTaskExtIds.add(ext);
+    }
+    dedupedTasks.push(item);
+  }
+
+  if (dryRun) {
+    let existingKeyedActSet = new Set<string>();
+    if (dedupedKeyedActivities.length > 0) {
+      const exActRes = await client.query<{ source_external_id: string }>(
+        `SELECT source_external_id
+         FROM public.crm_activities
+         WHERE source_vendor = $1 AND source_external_id = ANY($2::text[])`,
+        [input.source, dedupedKeyedActivities.map((x) => x.activity.source_external_id!)],
+      );
+      existingKeyedActSet = new Set(exActRes.rows.map((r) => r.source_external_id));
+    }
+    for (const item of dedupedKeyedActivities) {
+      if (existingKeyedActSet.has(item.activity.source_external_id!)) activitiesSkipped += 1;
+      else activitiesCreated += 1;
+    }
+    activitiesCreated += unkeyedActivities.length;
+
+    const existingTasksWithId = dedupedTasks.filter((t) => Boolean(t.recordId));
+    const existingTaskSigSet = new Set<string>();
+    if (existingTasksWithId.length > 0) {
+      const exTaskRes = await client.query<{
+        object_slug: string | null;
+        record_id: string | null;
+        title: string;
+        due_at: string | null;
+      }>(
+        `SELECT object_slug, record_id, title, due_at::text
+         FROM public.crm_tasks
+         WHERE record_id = ANY($1::uuid[])`,
+        [[...new Set(existingTasksWithId.map((t) => t.recordId!))]],
+      );
+      for (const r of exTaskRes.rows) {
+        const dueKey = r.due_at ? new Date(r.due_at).toISOString() : '';
+        existingTaskSigSet.add(`${r.object_slug ?? ''}::${r.record_id ?? ''}::${r.title.trim().toLowerCase()}::${dueKey}`);
+      }
+    }
+    for (const item of dedupedTasks) {
+      const dueKey = item.activity.due_at ? new Date(item.activity.due_at).toISOString() : '';
+      const sig = `${item.objectSlug}::${item.recordId ?? ''}::${item.activity.summary.trim().toLowerCase()}::${dueKey}`;
+      if (item.recordId && existingTaskSigSet.has(sig)) tasksSkipped += 1;
+      else tasksCreated += 1;
+    }
+    return {
+      activitiesCreated,
+      activitiesSkipped,
+      activitiesOrphaned,
+      tasksCreated,
+      tasksSkipped,
+      tasksOrphaned,
+    };
+  }
+
+  // Commit path: batched inserts with ON CONFLICT DO NOTHING for keyed activities
+  if (dedupedKeyedActivities.length > 0) {
+    const insRes = await client.query<{
+      id: string;
+      source_external_id: string;
+      created_at: string;
+    }>(
+      `INSERT INTO public.crm_activities
+         (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at, source_vendor, source_external_id)
+       SELECT $1, u.object_slug, u.record_id, u.kind, u.summary, u.body_text, 'workspace', $10, u.actor_id, COALESCE(u.occurred_at, now()), $11, u.source_external_id
+       FROM unnest(
+         $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[], $9::text[]
+       ) AS u(object_slug, record_id, kind, summary, body_text, actor_id, occurred_at, source_external_id)
+       ON CONFLICT (org_id, source_vendor, source_external_id)
+         WHERE source_vendor IS NOT NULL AND source_external_id IS NOT NULL
+       DO NOTHING
+       RETURNING id, source_external_id, created_at::text`,
+      [
+        ctx.orgId,
+        dedupedKeyedActivities.map((x) => x.objectSlug),
+        dedupedKeyedActivities.map((x) => x.recordId!),
+        dedupedKeyedActivities.map((x) => x.activity.kind),
+        dedupedKeyedActivities.map((x) => x.activity.summary),
+        dedupedKeyedActivities.map((x) => x.activity.body_text),
+        dedupedKeyedActivities.map((x) => x.activity.owner_id ?? migCtx.actorId),
+        dedupedKeyedActivities.map((x) => x.activity.occurred_at),
+        dedupedKeyedActivities.map((x) => x.activity.source_external_id!),
+        migCtx.actorKind,
+        input.source,
+      ],
+    );
+    const insertedByExtId = new Map(insRes.rows.map((r) => [r.source_external_id, r]));
+    for (const item of dedupedKeyedActivities) {
+      const ext = item.activity.source_external_id!;
+      const created = insertedByExtId.get(ext);
+      if (created) {
+        activitiesCreated += 1;
+        jobItems?.push({
+          entityType: 'activity',
+          action: 'created',
+          recordId: created.id,
+          sourceRowNumber: item.activity.source_row_number,
+          sourceExternalId: ext,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: created.created_at,
+        });
+      } else {
+        activitiesSkipped += 1;
+        jobItems?.push({
+          entityType: 'activity',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: item.activity.source_row_number,
+          sourceExternalId: ext,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+      }
+    }
+  }
+
+  if (unkeyedActivities.length > 0) {
+    const insRes = await client.query<{ id: string; created_at: string }>(
+      `INSERT INTO public.crm_activities
+         (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at, source_vendor)
+       SELECT $1, u.object_slug, u.record_id, u.kind, u.summary, u.body_text, 'workspace', $9, u.actor_id, COALESCE(u.occurred_at, now()), $10
+       FROM unnest(
+         $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[]
+       ) AS u(object_slug, record_id, kind, summary, body_text, actor_id, occurred_at)
+       RETURNING id, created_at::text`,
+      [
+        ctx.orgId,
+        unkeyedActivities.map((x) => x.objectSlug),
+        unkeyedActivities.map((x) => x.recordId!),
+        unkeyedActivities.map((x) => x.activity.kind),
+        unkeyedActivities.map((x) => x.activity.summary),
+        unkeyedActivities.map((x) => x.activity.body_text),
+        unkeyedActivities.map((x) => x.activity.owner_id ?? migCtx.actorId),
+        unkeyedActivities.map((x) => x.activity.occurred_at),
+        migCtx.actorKind,
+        input.source,
+      ],
+    );
+    insRes.rows.forEach((r, idx) => {
+      activitiesCreated += 1;
+      const src = unkeyedActivities[idx]!;
+      jobItems?.push({
+        entityType: 'activity',
+        action: 'created',
+        recordId: r.id,
+        sourceRowNumber: src.activity.source_row_number,
+        sourceExternalId: null,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: r.created_at,
+      });
+    });
+  }
+
+  if (dedupedTasks.length > 0) {
+    const taskRecordIds = [...new Set(dedupedTasks.map((t) => t.recordId!).filter(Boolean))];
+    const existingTaskSigSet = new Set<string>();
+    if (taskRecordIds.length > 0) {
+      const exTaskRes = await client.query<{
+        object_slug: string | null;
+        record_id: string | null;
+        title: string;
+        due_at: string | null;
+      }>(
+        `SELECT object_slug, record_id, title, due_at::text
+         FROM public.crm_tasks
+         WHERE record_id = ANY($1::uuid[])`,
+        [taskRecordIds],
+      );
+      for (const r of exTaskRes.rows) {
+        const dueKey = r.due_at ? new Date(r.due_at).toISOString() : '';
+        existingTaskSigSet.add(`${r.object_slug ?? ''}::${r.record_id ?? ''}::${r.title.trim().toLowerCase()}::${dueKey}`);
+      }
+    }
+
+    const toInsertTasks: ResolvedTargetItem[] = [];
+    for (const item of dedupedTasks) {
+      const dueKey = item.activity.due_at ? new Date(item.activity.due_at).toISOString() : '';
+      const sig = `${item.objectSlug}::${item.recordId!}::${item.activity.summary.trim().toLowerCase()}::${dueKey}`;
+      if (existingTaskSigSet.has(sig)) {
+        tasksSkipped += 1;
+        jobItems?.push({
+          entityType: 'task',
+          action: 'skipped',
+          recordId: null,
+          sourceRowNumber: item.activity.source_row_number,
+          sourceExternalId: item.activity.source_external_id,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: null,
+        });
+      } else {
+        existingTaskSigSet.add(sig);
+        toInsertTasks.push(item);
+      }
+    }
+
+    if (toInsertTasks.length > 0) {
+      const tRes = await client.query<{ id: string; updated_at: string }>(
+        `INSERT INTO public.crm_tasks
+           (org_id, object_slug, record_id, title, status, priority, assignee_id, due_at)
+         SELECT $1, u.object_slug, u.record_id, u.title, u.status, u.priority, u.assignee_id, u.due_at
+         FROM unnest(
+           $2::text[], $3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[]
+         ) AS u(object_slug, record_id, title, status, priority, assignee_id, due_at)
+         RETURNING id, updated_at::text`,
+        [
+          ctx.orgId,
+          toInsertTasks.map((x) => x.objectSlug),
+          toInsertTasks.map((x) => x.recordId!),
+          toInsertTasks.map((x) => x.activity.summary),
+          toInsertTasks.map((x) => x.activity.task_status),
+          toInsertTasks.map((x) => x.activity.task_priority),
+          toInsertTasks.map((x) => x.activity.owner_id ?? migCtx.actorId),
+          toInsertTasks.map((x) => x.activity.due_at ?? x.activity.occurred_at),
+        ],
+      );
+      tRes.rows.forEach((r, idx) => {
+        tasksCreated += 1;
+        const src = toInsertTasks[idx]!;
+        jobItems?.push({
+          entityType: 'task',
+          action: 'created',
+          recordId: r.id,
+          sourceRowNumber: src.activity.source_row_number,
+          sourceExternalId: src.activity.source_external_id,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: r.updated_at,
+        });
+      });
+    }
+  }
+
+  return {
+    activitiesCreated,
+    activitiesSkipped,
+    activitiesOrphaned,
+    tasksCreated,
+    tasksSkipped,
+    tasksOrphaned,
+  };
+}
+
+async function migrateStandaloneListsTx(
+  txCtx: MigrationTxContext,
+  rows: readonly StandaloneListRow[],
+): Promise<{ listsCreated: number; listEntriesCreated: number; listEntriesOrphaned: number }> {
+  if (rows.length === 0) {
+    return { listsCreated: 0, listEntriesCreated: 0, listEntriesOrphaned: 0 };
+  }
+  const {
+    client,
+    ctx,
+    dryRun,
+    importBatchId,
+    input,
+    companyIdByDomain,
+    companyIdByExtId,
+    dryCompanyKeyByDomain,
+    dryCompanyKeyByExtId,
+    personIdByEmail,
+    personIdByExtId,
+    dryPersonKeyByEmail,
+    dryPersonKeyByExtId,
+    dealIdByExtId,
+    dryDealKeyByExtId,
+    orphanedAssociations,
+    jobItems,
+  } = txCtx;
+
+  const dealMap = dealIdByExtId ?? new Map<string, string>();
+  const dryDealMap = dryDealKeyByExtId ?? new Map<string, string>();
+
+  const resolved: Array<{ row: StandaloneListRow; recordId: string | null }> = [];
+  let listEntriesOrphaned = 0;
+
+  for (const row of rows) {
+    let recordId: string | null = null;
+    let dryOk = false;
+    if (row.targetObject === 'person') {
+      if (row.externalId) {
+        recordId = personIdByExtId.get(row.externalId) ?? null;
+        if (!recordId && dryRun && dryPersonKeyByExtId.has(row.externalId)) dryOk = true;
+      }
+      if (!recordId && !dryOk && row.email) {
+        recordId = personIdByEmail.get(row.email) ?? null;
+        if (!recordId && dryRun && dryPersonKeyByEmail.has(row.email)) dryOk = true;
+      }
+    } else if (row.targetObject === 'company') {
+      if (row.externalId) {
+        recordId = companyIdByExtId.get(row.externalId) ?? null;
+        if (!recordId && dryRun && dryCompanyKeyByExtId.has(row.externalId)) dryOk = true;
+      }
+      if (!recordId && !dryOk && row.domain) {
+        recordId = companyIdByDomain.get(row.domain) ?? null;
+        if (!recordId && dryRun && dryCompanyKeyByDomain.has(row.domain)) dryOk = true;
+      }
+    } else if (row.targetObject === 'deal' && row.externalId) {
+      recordId = dealMap.get(row.externalId) ?? null;
+      if (!recordId && dryRun && dryDealMap.has(row.externalId)) dryOk = true;
+    }
+
+    if (!recordId && !dryOk) {
+      listEntriesOrphaned += 1;
+      const targetRef = row.externalId ?? row.email ?? row.domain ?? '(missing ref)';
+      orphanedAssociations?.push({
+        entity_type: 'list_entry',
+        source_row_number: row.sourceRowNumber,
+        source_external_id: row.externalId,
+        target_entity_type: row.targetObject,
+        target_ref: targetRef,
+        reason: `Unresolved ${row.targetObject} "${targetRef}" for list "${row.listName}"`,
+      });
+      jobItems?.push({
+        entityType: 'list_entry',
+        action: 'orphaned',
+        recordId: null,
+        sourceRowNumber: row.sourceRowNumber,
+        sourceExternalId: row.externalId,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: null,
+      });
+      continue;
+    }
+    resolved.push({ row, recordId });
+  }
+
+  const uniqueLists = new Map<string, { slug: string; name: string; target: 'company' | 'person' | 'deal' }>();
+  for (const item of resolved) {
+    if (!uniqueLists.has(item.row.listSlug)) {
+      uniqueLists.set(item.row.listSlug, {
+        slug: item.row.listSlug,
+        name: item.row.listName,
+        target: item.row.targetObject,
+      });
+    }
+  }
+
+  if (dryRun || uniqueLists.size === 0) {
+    return {
+      listsCreated: uniqueLists.size,
+      listEntriesCreated: resolved.length,
+      listEntriesOrphaned,
+    };
+  }
+
+  const listArr = [...uniqueLists.values()];
+  const lRes = await client.query<{ id: string; slug: string; inserted: boolean; updated_at: string }>(
+    `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
+     SELECT $1, u.slug, u.name, u.target
+     FROM unnest($2::text[], $3::text[], $4::text[]) AS u(slug, name, target)
+     ON CONFLICT (org_id, slug) DO UPDATE SET name = public.crm_lists.name
+     RETURNING id, slug, (xmax = 0) AS inserted, updated_at::text`,
+    [
+      ctx.orgId,
+      listArr.map((l) => l.slug),
+      listArr.map((l) => l.name),
+      listArr.map((l) => l.target),
+    ],
+  );
+  const listIdBySlug = new Map(lRes.rows.map((r) => [r.slug, r.id]));
+  let listsCreated = 0;
+  for (const r of lRes.rows) {
+    if (r.inserted) {
+      listsCreated += 1;
+      jobItems?.push({
+        entityType: 'list',
+        action: 'created',
+        recordId: r.id,
+        sourceRowNumber: null,
+        sourceExternalId: r.slug,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: r.updated_at,
+      });
+    }
+  }
+
+  const entryMap = new Map<
+    string,
+    { listId: string; recordId: string; values: Record<string, unknown>; rowNum: number; extId: string | null }
+  >();
+  for (const item of resolved) {
+    const listId = listIdBySlug.get(item.row.listSlug);
+    if (!listId || !item.recordId) continue;
+    const key = `${listId}:${item.recordId}`;
+    if (!entryMap.has(key)) {
+      entryMap.set(key, {
+        listId,
+        recordId: item.recordId,
+        values: { ...item.row.entryValues, migrated_from: input.source, import_batch_id: importBatchId },
+        rowNum: item.row.sourceRowNumber,
+        extId: item.row.externalId,
+      });
+    }
+  }
+  const entries = [...entryMap.values()];
+  let listEntriesCreated = 0;
+  if (entries.length > 0) {
+    const eRes = await client.query<{ id: string; list_id: string; record_id: string; updated_at: string }>(
+      `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
+       SELECT $1, u.list_id, u.record_id, u.vals, $5
+       FROM unnest($2::uuid[], $3::uuid[], $4::jsonb[]) AS u(list_id, record_id, vals)
+       ON CONFLICT (org_id, list_id, record_id) DO NOTHING
+       RETURNING id, list_id, record_id, updated_at::text`,
+      [
+        ctx.orgId,
+        entries.map((e) => e.listId),
+        entries.map((e) => e.recordId),
+        entries.map((e) => JSON.stringify(e.values)),
+        ctx.actorId,
+      ],
+    );
+    for (const r of eRes.rows) {
+      listEntriesCreated += 1;
+      const src = entryMap.get(`${r.list_id}:${r.record_id}`);
+      jobItems?.push({
+        entityType: 'list_entry',
+        action: 'created',
+        recordId: r.id,
+        sourceRowNumber: src?.rowNum ?? null,
+        sourceExternalId: src?.extId ?? null,
+        beforeSnapshot: null,
+        recordUpdatedAtAfter: r.updated_at,
+      });
+    }
+  }
+
+  return { listsCreated, listEntriesCreated, listEntriesOrphaned };
+}
+
+async function runMigrationPipelineTx(
+  pool: Pool,
+  client: PoolClient,
+  ctx: ActorContext,
+  job: MigrationV2Job,
+  chunks: readonly RawChunkRow[],
+  options: MigrationV2Options,
+  opts: { dryRun: boolean; quotaCache: OrgQuotaCache },
+): Promise<{
+  companiesCreated: number;
+  companiesUpdated: number;
+  peopleCreated: number;
+  peopleUpdated: number;
+  dealsCreated: number;
+  dealsUpdated: number;
+  activitiesCreated: number;
+  activitiesSkipped: number;
+  activitiesOrphaned: number;
+  tasksCreated: number;
+  tasksSkipped: number;
+  tasksOrphaned: number;
+  listsCreated: number;
+  listEntriesCreated: number;
+  listEntriesOrphaned: number;
+  sourceRowsByEntity: Record<MigrationV2ChunkEntityType, number>;
+  customFieldsToRegister: InferredCustomFieldMetadata[];
+  customFieldsRegistered: Array<{ object_slug: string; slug: string; label: string; field_type: string }>;
+  unmappedOwners: string[];
+  suppressedContacts: number;
+  suppressedEmails: string[];
+  totalDealAmountByCurrency: Record<string, number>;
+  wonRevenueByQuarter: Record<string, Record<string, number>>;
+  stageDistribution: MigrationStageDistributionEntry[];
+  orphanedAssociations: MigrationV2OrphanedAssociation[];
+  conflicts: MigrationConflict[];
+  warnings: string[];
+  jobItems: MigrationJobItemRecordInput[];
+  netInsertedRecords: number;
+}> {
+  const combineByEntity = (entityType: MigrationV2ChunkEntityType) =>
+    combineCsvChunks(
+      chunks
+        .filter((c) => c.entity_type === entityType)
+        .map((c) => ({ chunkIndex: Number(c.chunk_index), csvText: c.payload_csv })),
+    );
+
+  let combinedCompany: { csvText: string; totalDataRows: number };
+  let combinedPerson: { csvText: string; totalDataRows: number };
+  let combinedDeal: { csvText: string; totalDataRows: number };
+  let combinedActivity: { csvText: string; totalDataRows: number };
+  let combinedList: { csvText: string; totalDataRows: number };
+
+  try {
+    combinedCompany = combineByEntity('company');
+    combinedPerson = combineByEntity('person');
+    combinedDeal = combineByEntity('deal');
+    combinedActivity = combineByEntity('activity');
+    combinedList = combineByEntity('list');
+  } catch (err) {
+    if (err instanceof CsvMalformedError) {
+      throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+    }
+    throw err;
+  }
+
+  let resolvedPipelineSlug = options.default_pipeline_slug?.trim() || undefined;
+  const activePipelines: PipelineRef[] = [];
+  const stagesByPipeline = new Map<string, PipelineStageRef[]>();
+  const preParseWarnings: string[] = [];
+
+  if (combinedDeal.csvText.trim()) {
+    const pipelineStagesRes = await client.query<{
+      pipeline_slug: string;
+      pipeline_name: string;
+      slug: string | null;
+      name: string | null;
+      stage_category: 'open' | 'won' | 'lost' | null;
+      position: number | null;
+      probability_bps: number | null;
+    }>(
+      `SELECT p.slug AS pipeline_slug, p.name AS pipeline_name,
+              s.slug, s.name, s.stage_category, s.position, s.probability_bps
+       FROM public.crm_pipelines p
+       LEFT JOIN public.crm_pipeline_stages s
+         ON s.org_id = p.org_id AND s.pipeline_id = p.id
+       WHERE p.archived_at IS NULL
+       ORDER BY ${canonicalDefaultPipelineOrderSql('p')}, s.position ASC, s.slug ASC`,
+    );
+    const seenPipelines = new Set<string>();
+    for (const row of pipelineStagesRes.rows) {
+      if (!seenPipelines.has(row.pipeline_slug)) {
+        seenPipelines.add(row.pipeline_slug);
+        activePipelines.push({ slug: row.pipeline_slug, name: row.pipeline_name });
+        stagesByPipeline.set(row.pipeline_slug, []);
+      }
+      if (row.slug !== null) {
+        const list = stagesByPipeline.get(row.pipeline_slug)!;
+        list.push({
+          slug: row.slug,
+          name: row.name ?? row.slug,
+          stage_category: row.stage_category ?? 'open',
+          position: row.position ?? list.length,
+          probability_bps: row.probability_bps !== null ? Number(row.probability_bps) : null,
+        });
+      }
+    }
+    const activeDefaultPipelineSlug = activePipelines[0]?.slug ?? 'sales';
+    if (!resolvedPipelineSlug) {
+      resolvedPipelineSlug = activeDefaultPipelineSlug;
+    } else if (activePipelines.length > 0) {
+      const matchedDefault = resolveImportedPipelineSlug(resolvedPipelineSlug, activePipelines, stagesByPipeline);
+      if (matchedDefault.slug) {
+        resolvedPipelineSlug = matchedDefault.slug;
+      } else {
+        preParseWarnings.push(
+          `${job.source}: unknown default pipeline "${resolvedPipelineSlug}" (falling back to active default pipeline "${activeDefaultPipelineSlug}")`,
+        );
+        resolvedPipelineSlug = activeDefaultPipelineSlug;
+      }
+    }
+  }
+
+  const defaultStages = resolvedPipelineSlug ? (stagesByPipeline.get(resolvedPipelineSlug) ?? []) : [];
+  const preserveSchema = Boolean(options.preserve_custom_schema || options.create_missing_custom_fields);
+  const parseOpts = {
+    defaultPipelineSlug: resolvedPipelineSlug,
+    validPipelines: activePipelines,
+    validStages: defaultStages,
+    validStagesByPipeline: stagesByPipeline,
+    numberFormat: options.number_format,
+    dateFormat: options.date_format,
+    stageMap: options.stage_map,
+    ownerMap: options.owner_map,
+    pipelineMap: options.pipeline_map,
+    preserveCustomSchema: preserveSchema,
+    columnMaps: options.column_maps,
+    confirmAmbiguousMatches: options.confirm_ambiguous_matches,
+    deferUnqualifiedMoneyPrecision: true,
+  };
+
+  let bundle: ReturnType<typeof parseIncumbentCrmExport<MigrationImportSource>>;
+  let parsedActivities: ReturnType<typeof parseIncumbentActivitiesCsv<MigrationImportSource>>;
+  let parsedLists: ReturnType<typeof parseStandaloneListsCsv>;
+  try {
+    bundle = parseIncumbentCrmExport<MigrationImportSource>(
+      job.source,
+      {
+        companiesCsv: combinedCompany.csvText || undefined,
+        peopleCsv: combinedPerson.csvText || undefined,
+        dealsCsv: combinedDeal.csvText || undefined,
+      },
+      parseOpts,
+    );
+    parsedActivities = parseIncumbentActivitiesCsv<MigrationImportSource>(
+      job.source,
+      combinedActivity.csvText,
+      parseOpts,
+    );
+    parsedLists = parseStandaloneListsCsv(
+      job.source,
+      combinedList.csvText,
+      options.column_maps?.list,
+    );
+  } catch (err) {
+    if (err instanceof CsvMalformedError) {
+      throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+    }
+    throw err;
+  }
+
+  const importBatchId = `migv2_${job.id}`;
+  const migCtx: ActorContext = { ...ctx, sourceKind: 'bulk' };
+  const quotaPolicy = !opts.dryRun ? await getOrgQuotas(pool, opts.quotaCache, ctx.orgId) : null;
+  const initialActiveRecords = !opts.dryRun ? await countActiveRecordsTx(client) : 0;
+
+  const jobItems: MigrationJobItemRecordInput[] = [];
+  const orphanedAssociations: MigrationV2OrphanedAssociation[] = [];
+
+  const txCtx: MigrationTxContext = {
+    client,
+    ctx,
+    migCtx,
+    input: {
+      source: job.source,
+      defaultPipelineSlug: resolvedPipelineSlug,
+      companiesCsv: combinedCompany.csvText || undefined,
+      peopleCsv: combinedPerson.csvText || undefined,
+      dealsCsv: combinedDeal.csvText || undefined,
+      dryRun: opts.dryRun,
+      numberFormat: options.number_format,
+      dateFormat: options.date_format,
+      confirmAmbiguousMatches: options.confirm_ambiguous_matches,
+      stageMap: options.stage_map,
+      ownerMap: options.owner_map,
+      pipelineMap: options.pipeline_map,
+      preserveCustomSchema: preserveSchema,
+      columnMaps: options.column_maps,
+    },
+    dryRun: opts.dryRun,
+    confirmAmbiguous: options.confirm_ambiguous_matches,
+    importBatchId,
+    extRefKey: `${job.source}_id`,
+    resolvedPipelineSlug,
+    stagesByPipeline,
+    bundle,
+    warnings: [...preParseWarnings, ...bundle.warnings, ...parsedActivities.warnings, ...parsedLists.warnings],
+    conflicts: [
+      ...(bundle.conflicts as MigrationConflict[]),
+      ...(parsedActivities.conflicts as MigrationConflict[]),
+    ],
+    totalDealAmountByCurrency: {},
+    wonRevenueByQuarterRaw: {},
+    unattributedWonCents: 0,
+    stageDistributionMap: new Map(),
+    quotaPolicy,
+    initialActiveRecords,
+    netInsertedRecords: 0,
+    pendingRecordLinks: new Map(),
+    companyIdByDomain: new Map(),
+    companyIdByName: new Map(),
+    companyIdByExtId: new Map(),
+    dryCompanyKeyByDomain: new Map(),
+    dryCompanyKeyByName: new Map(),
+    dryCompanyKeyByExtId: new Map(),
+    personIdByEmail: new Map(),
+    personIdByExtId: new Map(),
+    dryPersonKeyByEmail: new Map(),
+    dryPersonKeyByExtId: new Map(),
+    dealIdByExtId: new Map(),
+    dryDealKeyByExtId: new Map(),
+    jobItems,
+    orphanedAssociations,
+    auditObjSlugs: [],
+    auditRecIds: [],
+    auditActions: [],
+    auditChanges: [],
+  };
+
+  for (const c of bundle.conflicts) {
+    if (c.object === 'deal' && (c.reason === 'unmapped_stage' || c.reason === 'ambiguous_stage')) {
+      recordStageDistribution(txCtx, {
+        sourceStage: c.incoming_stage,
+        pipelineSlug: resolvedPipelineSlug ?? 'sales',
+        stageSlug: null,
+        status: 'unmapped',
+        requiresMapping: true,
+        currency: c.incoming_currency ?? 'USD',
+        amountCents: c.incoming_amount_cents ?? 0,
+      });
+    }
+  }
+
+  // Register custom fields first when preserve_custom_schema / create_missing_custom_fields is enabled
+  const customFieldResult = preserveSchema
+    ? await resolveMissingCustomFieldsTx(client, ctx.orgId, bundle.inferredCustomFields, {
+        apply: !opts.dryRun,
+        jobItems,
+      })
+    : { toRegister: [] as InferredCustomFieldMetadata[], registered: [] };
+
+  // Strict dependency order: company -> person -> deal -> activity/task -> list & associations
+  const { companiesCreated, companiesUpdated } = await migrateCompaniesTx(txCtx);
+  const { peopleCreated, peopleUpdated, suppressedContacts, suppressedEmails } = await migratePeopleTx(txCtx);
+  const { dealsCreated, dealsUpdated } = await migrateDealsTx(txCtx);
+  const actRes = await migrateActivitiesAndTasksTx(txCtx, parsedActivities.activities);
+  const assocRes = await migrateAssociationsAndAuditTx(txCtx);
+  const listChunkRes = await migrateStandaloneListsTx(txCtx, parsedLists.rows);
+
+  // Record conflict/skipped rows in jobItems for complete reconciliation ledger
+  for (const conflict of txCtx.conflicts) {
+    if (conflict.action !== 'skipped') continue;
+    const entityType: MigrationV2ItemEntityType =
+      conflict.object === 'company' || conflict.object === 'person' || conflict.object === 'deal'
+        ? conflict.object
+        : 'activity';
+    jobItems.push({
+      entityType,
+      action: 'rejected',
+      recordId: null,
+      sourceRowNumber: conflict.source_row_number ?? null,
+      sourceExternalId: conflict.incoming_external_id ?? null,
+      beforeSnapshot: null,
+      recordUpdatedAtAfter: null,
+    });
+  }
+
+  const unmappedOwners = [
+    ...new Set([...bundle.unmappedOwners, ...parsedActivities.unmappedOwners]),
+  ].sort((a, b) => a.localeCompare(b));
+
+  return {
+    companiesCreated,
+    companiesUpdated,
+    peopleCreated,
+    peopleUpdated,
+    dealsCreated,
+    dealsUpdated,
+    activitiesCreated: actRes.activitiesCreated,
+    activitiesSkipped: actRes.activitiesSkipped,
+    activitiesOrphaned: actRes.activitiesOrphaned,
+    tasksCreated: actRes.tasksCreated,
+    tasksSkipped: actRes.tasksSkipped,
+    tasksOrphaned: actRes.tasksOrphaned,
+    listsCreated: assocRes.lists + listChunkRes.listsCreated,
+    listEntriesCreated: assocRes.listEntries + listChunkRes.listEntriesCreated,
+    listEntriesOrphaned: listChunkRes.listEntriesOrphaned,
+    sourceRowsByEntity: {
+      company: combinedCompany.totalDataRows,
+      person: combinedPerson.totalDataRows,
+      deal: combinedDeal.totalDataRows,
+      activity: combinedActivity.totalDataRows,
+      list: combinedList.totalDataRows,
+    },
+    customFieldsToRegister: customFieldResult.toRegister,
+    customFieldsRegistered: customFieldResult.registered,
+    unmappedOwners,
+    suppressedContacts,
+    suppressedEmails,
+    totalDealAmountByCurrency: txCtx.totalDealAmountByCurrency,
+    wonRevenueByQuarter: sortWonRevenueByQuarter(txCtx.wonRevenueByQuarterRaw),
+    stageDistribution: [...txCtx.stageDistributionMap.values()],
+    orphanedAssociations,
+    conflicts: txCtx.conflicts,
+    warnings: txCtx.warnings,
+    jobItems,
+    netInsertedRecords: txCtx.netInsertedRecords,
+  };
+}
+
+function buildReconciliationFromExecution(input: {
+  job: MigrationV2Job;
+  beforeTotals: OrgTotalsSnapshot;
+  afterTotals: OrgTotalsSnapshot;
+  fileHashes: Record<string, unknown>;
+  unconfirmedChunks: number;
+  exec: Awaited<ReturnType<typeof runMigrationPipelineTx>>;
+}): MigrationV2ReconciliationReport {
+  const { job, beforeTotals, afterTotals, fileHashes, unconfirmedChunks, exec } = input;
+  const counts = emptyEntityCounts();
+  for (const item of exec.jobItems) {
+    counts[item.entityType][item.action] += 1;
+  }
+
+  const buildRow = (
+    entity: MigrationV2ItemEntityType,
+    sourceRows: number,
+  ): MigrationV2EntityReconciliationRow => {
+    const c = counts[entity];
+    const accounted = c.created + c.updated + c.skipped + c.rejected + c.orphaned;
+    const unchanged = Math.max(0, sourceRows - accounted);
+    const balanced = sourceRows === 0 ? true : c.created + c.updated + unchanged + c.skipped + c.rejected + c.orphaned === sourceRows;
+    return {
+      source_rows: sourceRows,
+      created: c.created,
+      updated: c.updated,
+      unchanged,
+      skipped: c.skipped,
+      rejected: c.rejected,
+      orphaned: c.orphaned,
+      balanced,
+    };
+  };
+
+  const activityTotalSource = exec.sourceRowsByEntity.activity;
+  const taskAccounted =
+    counts.task.created + counts.task.updated + counts.task.skipped + counts.task.rejected + counts.task.orphaned;
+  const activitySourceRows = Math.max(0, activityTotalSource - taskAccounted);
+
+  const totalsByEntity: Record<MigrationV2ItemEntityType, MigrationV2EntityReconciliationRow> = {
+    company: buildRow('company', exec.sourceRowsByEntity.company),
+    person: buildRow('person', exec.sourceRowsByEntity.person),
+    deal: buildRow('deal', exec.sourceRowsByEntity.deal),
+    activity: buildRow('activity', activitySourceRows),
+    task: buildRow('task', taskAccounted),
+    record_link: buildRow('record_link', counts.record_link.created),
+    list: buildRow('list', counts.list.created),
+    list_entry: buildRow('list_entry', Math.max(exec.sourceRowsByEntity.list, counts.list_entry.created + counts.list_entry.orphaned)),
+    custom_field: buildRow('custom_field', counts.custom_field.created),
+  };
+
+  const balanced =
+    unconfirmedChunks === 0 &&
+    ALL_ITEM_ENTITY_TYPES.every((entity) => totalsByEntity[entity].balanced);
+
+  return {
+    job_id: job.id,
+    source: job.source,
+    status: job.status,
+    committed_at: job.committed_at,
+    rolled_back_at: job.rolled_back_at,
+    file_hashes: fileHashes,
+    before_totals: beforeTotals,
+    after_totals: afterTotals,
+    deltas: {
+      companies: afterTotals.companies - beforeTotals.companies,
+      people: afterTotals.people - beforeTotals.people,
+      deals: afterTotals.deals - beforeTotals.deals,
+      activities: afterTotals.activities - beforeTotals.activities,
+      tasks: afterTotals.tasks - beforeTotals.tasks,
+      lists: afterTotals.lists - beforeTotals.lists,
+      list_entries: afterTotals.list_entries - beforeTotals.list_entries,
+      withdrawn_suppressions: afterTotals.withdrawn_suppressions - beforeTotals.withdrawn_suppressions,
+      withdrawn_people: afterTotals.withdrawn_people - beforeTotals.withdrawn_people,
+    },
+    deal_pipeline_totals: {
+      before: beforeTotals.deal_totals_by_status_currency,
+      after: afterTotals.deal_totals_by_status_currency,
+      delta: diffPipelineTotals(
+        beforeTotals.deal_totals_by_status_currency,
+        afterTotals.deal_totals_by_status_currency,
+      ),
+    },
+    totals_by_entity: totalsByEntity,
+    withdrawn_addresses: {
+      before_suppressions: beforeTotals.withdrawn_suppressions,
+      after_suppressions: afterTotals.withdrawn_suppressions,
+      newly_suppressed: Math.max(0, afterTotals.withdrawn_suppressions - beforeTotals.withdrawn_suppressions),
+      suppressed_emails: exec.suppressedEmails,
+    },
+    orphaned_associations: exec.orphanedAssociations,
+    conflicts: exec.conflicts,
+    unmapped_owners: exec.unmappedOwners,
+    stage_distribution: exec.stageDistribution,
+    custom_fields_registered: exec.customFieldsRegistered,
+    unconfirmed_chunks: unconfirmedChunks,
+    balanced,
+    warnings: exec.warnings,
+  };
+}
+
+function neutralizeCsvFormulaCell(raw: string): string {
+  const cleaned = raw.replace(/^[\u0000-\u0008\u000B\u000C\u000E-\u001F]+/, '');
+  if (/^[=+\-@\t\r]/.test(cleaned) || /^\s+[=+\-@]/.test(cleaned)) {
+    return `'${cleaned}`;
+  }
+  return cleaned;
+}
+
+function csvEscapeCell(val: unknown): string {
+  const s = neutralizeCsvFormulaCell(val === null || val === undefined ? '' : String(val));
+  if (/[",\r\n]/.test(s)) return `"${s.replaceAll('"', '""')}"`;
+  return s;
+}
+
+export function formatMigrationReconciliationCsv(report: MigrationV2ReconciliationReport): string {
+  const header = 'category,entity_type,source_row_number,source_external_id,target_entity_type,target_ref,reason';
+  const lines = [header];
+  for (const orphan of report.orphaned_associations ?? []) {
+    lines.push(
+      [
+        'orphaned_association',
+        orphan.entity_type,
+        orphan.source_row_number ?? '',
+        orphan.source_external_id ?? '',
+        orphan.target_entity_type,
+        orphan.target_ref,
+        orphan.reason,
+      ]
+        .map(csvEscapeCell)
+        .join(','),
+    );
+  }
+  for (const conflict of report.conflicts ?? []) {
+    lines.push(
+      [
+        'conflict',
+        conflict.object,
+        conflict.source_row_number ?? conflict.line ?? '',
+        conflict.incoming_external_id ?? '',
+        conflict.object,
+        conflict.incoming_email ?? conflict.incoming_domain ?? conflict.incoming_title ?? conflict.incoming_name ?? '',
+        conflict.message ?? conflict.reason,
+      ]
+        .map(csvEscapeCell)
+        .join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+// =========================================================================
+// PUBLIC ENGINE OPERATIONS (100% BATCHED SQL, ZERO DB LOOPS)
+// =========================================================================
+
+export async function createMigrationJob(
+  pool: Pool,
+  ctx: ActorContext,
+  input: CreateMigrationJobInput,
+): Promise<MigrationV2Job> {
+  const options = migrationV2OptionsSchema.parse(input.options ?? {});
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const beforeTotals = await snapshotOrgTotalsTx(client);
+    const res = await client.query<Record<string, unknown>>(
+      `INSERT INTO public.crm_migration_jobs
+         (org_id, source, status, options_json, file_hashes_json, before_totals_json, created_by)
+       VALUES ($1, $2, 'staging', $3::jsonb, '{}'::jsonb, $4::jsonb, $5)
+       RETURNING *`,
+      [ctx.orgId, input.source, JSON.stringify(options), JSON.stringify(beforeTotals), ctx.actorId],
+    );
+    return normalizeJobRow(res.rows[0]!);
+  });
+}
+
+export async function listMigrationJobs(
+  pool: Pool,
+  ctx: ActorContext,
+  opts: { status?: MigrationV2JobStatus; limit?: number } = {},
+): Promise<MigrationV2Job[]> {
+  const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 25), 100));
+  return withOrgRead(pool, ctx.orgId, async (client) => {
+    const res = await client.query<Record<string, unknown>>(
+      `SELECT *
+       FROM public.crm_migration_jobs
+       WHERE ($1::text IS NULL OR status = $1)
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [opts.status ?? null, limit],
+    );
+    return res.rows.map(normalizeJobRow);
+  });
+}
+
+export async function getMigrationJob(
+  pool: Pool,
+  ctx: ActorContext,
+  jobId: string,
+): Promise<{
+  job: MigrationV2Job;
+  chunks: MigrationV2JobChunk[];
+  items_summary: Record<MigrationV2ItemEntityType, MigrationV2EntityCounts>;
+}> {
+  return withOrgRead(pool, ctx.orgId, async (client) => {
+    const res = await client.query<{
+      job: Record<string, unknown> | null;
+      chunks: Record<string, unknown>[];
+      item_counts: Array<{ entity_type: MigrationV2ItemEntityType; action: keyof MigrationV2EntityCounts; cnt: number }>;
+    }>(
+      `SELECT
+         (SELECT row_to_json(j) FROM public.crm_migration_jobs j WHERE j.id = $1::uuid LIMIT 1) AS job,
+         COALESCE((
+           SELECT jsonb_agg(
+             jsonb_build_object(
+               'org_id', ch.org_id,
+               'job_id', ch.job_id,
+               'entity_type', ch.entity_type,
+               'chunk_index', ch.chunk_index,
+               'file_sha256', ch.file_sha256,
+               'row_start', ch.row_start,
+               'row_count', ch.row_count,
+               'status', ch.status,
+               'committed_at', ch.committed_at,
+               'created_at', ch.created_at
+             )
+             ORDER BY ch.entity_type ASC, ch.chunk_index ASC
+           )
+           FROM public.crm_migration_job_chunks ch
+           WHERE ch.job_id = $1::uuid
+         ), '[]'::jsonb) AS chunks,
+         COALESCE((
+           SELECT jsonb_agg(jsonb_build_object('entity_type', entity_type, 'action', action, 'cnt', cnt))
+           FROM (
+             SELECT entity_type, action, count(*)::int AS cnt
+             FROM public.crm_migration_job_items
+             WHERE job_id = $1::uuid
+             GROUP BY entity_type, action
+           ) agg
+         ), '[]'::jsonb) AS item_counts`,
+      [jobId],
+    );
+    const payload = res.rows[0];
+    if (!payload?.job) {
+      throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
+    }
+    const itemsSummary = emptyEntityCounts();
+    for (const ic of payload.item_counts ?? []) {
+      if (itemsSummary[ic.entity_type] && ic.action in itemsSummary[ic.entity_type]) {
+        itemsSummary[ic.entity_type][ic.action] = Number(ic.cnt ?? 0);
+      }
+    }
+    return {
+      job: normalizeJobRow(payload.job),
+      chunks: (payload.chunks ?? []).map(normalizeChunkRow),
+      items_summary: itemsSummary,
+    };
+  });
+}
+
+export async function stageMigrationChunk(
+  pool: Pool,
+  ctx: ActorContext,
+  jobId: string,
+  input: StageMigrationChunkInput,
+): Promise<{ chunk: MigrationV2JobChunk; job: MigrationV2Job }> {
+  const expectedSha = input.fileSha256.trim().toLowerCase();
+  const actualSha = sha256Hex(input.csvText);
+  if (actualSha !== expectedSha) {
+    throw new CrmDomainError(
+      422,
+      'CHECKSUM_MISMATCH',
+      `Chunk SHA-256 mismatch for ${input.entityType}[${input.chunkIndex}]: expected ${expectedSha}, computed ${actualSha}`,
+      {
+        entity_type: input.entityType,
+        chunk_index: input.chunkIndex,
+        expected_sha256: expectedSha,
+        actual_sha256: actualSha,
+      },
+    );
+  }
+
+  let computedRowCount: number;
+  try {
+    const combined = combineCsvChunks([{ chunkIndex: input.chunkIndex, csvText: input.csvText }]);
+    computedRowCount = input.rowCount ?? combined.totalDataRows;
+  } catch (err) {
+    if (err instanceof CsvMalformedError) {
+      throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+    }
+    throw err;
+  }
+
+  const rowStart = Math.max(0, Math.trunc(input.rowStart ?? 0));
+  const rowCount = Math.max(0, Math.trunc(computedRowCount));
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const jobRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_migration_jobs WHERE id = $1::uuid FOR UPDATE`,
+      [jobId],
+    );
+    const jobRow = jobRes.rows[0];
+    if (!jobRow) {
+      throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
+    }
+    const status = String(jobRow.status);
+    if (status === 'completed' || status === 'rolled_back') {
+      throw new CrmDomainError(
+        409,
+        'MIGRATION_JOB_LOCKED',
+        `Cannot stage chunks on migration job '${jobId}' with status '${status}'`,
+        { job_id: jobId, status },
+      );
+    }
+
+    const chunkRes = await client.query<Record<string, unknown>>(
+      `INSERT INTO public.crm_migration_job_chunks
+         (org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, payload_csv, status)
+       VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'staged')
+       ON CONFLICT (org_id, job_id, entity_type, chunk_index) DO UPDATE SET
+         file_sha256 = EXCLUDED.file_sha256,
+         row_start = EXCLUDED.row_start,
+         row_count = EXCLUDED.row_count,
+         payload_csv = EXCLUDED.payload_csv,
+         status = 'staged',
+         committed_at = NULL
+       RETURNING org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, status, committed_at, created_at`,
+      [ctx.orgId, jobId, input.entityType, input.chunkIndex, expectedSha, rowStart, rowCount, input.csvText],
+    );
+
+    const allChunksRes = await client.query<RawChunkRow>(
+      `SELECT org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, ''::text AS payload_csv, status, committed_at::text, created_at::text
+       FROM public.crm_migration_job_chunks
+       WHERE job_id = $1::uuid
+       ORDER BY entity_type ASC, chunk_index ASC`,
+      [jobId],
+    );
+    const fileHashes = buildFileHashesSummary(allChunksRes.rows);
+
+    const updatedJobRes = await client.query<Record<string, unknown>>(
+      `UPDATE public.crm_migration_jobs
+       SET file_hashes_json = $2::jsonb,
+           status = 'staging',
+           updated_at = now()
+       WHERE id = $1::uuid
+       RETURNING *`,
+      [jobId, JSON.stringify(fileHashes)],
+    );
+
+    return {
+      chunk: normalizeChunkRow(chunkRes.rows[0]!),
+      job: normalizeJobRow(updatedJobRes.rows[0]!),
+    };
+  });
+}
+
+export async function planMigrationJob(
+  pool: Pool,
+  ctx: ActorContext,
+  jobId: string,
+  override?: PlanMigrationJobInput,
+  quotaCache: OrgQuotaCache = createOrgQuotaCache(),
+): Promise<MigrationV2PlanResult> {
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const jobRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_migration_jobs WHERE id = $1::uuid FOR UPDATE`,
+      [jobId],
+    );
+    const jobRow = jobRes.rows[0];
+    if (!jobRow) {
+      throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
+    }
+    const job = normalizeJobRow(jobRow);
+    const options = mergeMigrationOptions(job.options_json, override);
+
+    const chunksRes = await client.query<RawChunkRow>(
+      `SELECT org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, payload_csv, status, committed_at::text, created_at::text
+       FROM public.crm_migration_job_chunks
+       WHERE job_id = $1::uuid
+       ORDER BY entity_type ASC, chunk_index ASC`,
+      [jobId],
+    );
+    const chunks = chunksRes.rows;
+    const fileHashes = buildFileHashesSummary(chunks);
+
+    const exec = await runMigrationPipelineTx(pool, client, ctx, job, chunks, options, {
+      dryRun: true,
+      quotaCache,
+    });
+
+    const wouldCreate = emptyNumberByEntity();
+    wouldCreate.company = exec.companiesCreated;
+    wouldCreate.person = exec.peopleCreated;
+    wouldCreate.deal = exec.dealsCreated;
+    wouldCreate.activity = exec.activitiesCreated;
+    wouldCreate.task = exec.tasksCreated;
+    wouldCreate.list = exec.listsCreated;
+    wouldCreate.list_entry = exec.listEntriesCreated;
+    wouldCreate.custom_field = exec.customFieldsToRegister.length;
+
+    const wouldUpdate = emptyNumberByEntity();
+    wouldUpdate.company = exec.companiesUpdated;
+    wouldUpdate.person = exec.peopleUpdated;
+    wouldUpdate.deal = exec.dealsUpdated;
+
+    const estimatedCounts = emptyEntityCounts();
+    for (const entity of ALL_ITEM_ENTITY_TYPES) {
+      estimatedCounts[entity].created = wouldCreate[entity];
+      estimatedCounts[entity].updated = wouldUpdate[entity];
+    }
+    estimatedCounts.activity.skipped = exec.activitiesSkipped;
+    estimatedCounts.activity.orphaned = exec.activitiesOrphaned;
+    estimatedCounts.task.skipped = exec.tasksSkipped;
+    estimatedCounts.task.orphaned = exec.tasksOrphaned;
+    estimatedCounts.list_entry.orphaned = exec.listEntriesOrphaned;
+    for (const c of exec.conflicts) {
+      const ent: MigrationV2ItemEntityType =
+        c.object === 'company' || c.object === 'person' || c.object === 'deal' ? c.object : 'activity';
+      estimatedCounts[ent].rejected += 1;
+    }
+
+    const unmappedStages = [
+      ...new Set(
+        exec.stageDistribution
+          .filter((s) => s.requires_mapping || s.status === 'unmapped')
+          .map((s) => s.source_stage),
+      ),
+    ].sort((a, b) => a.localeCompare(b));
+
+    const ambiguousMatches = exec.conflicts.filter((c) =>
+      ['multiple_title_matches', 'multiple_name_matches', 'existing_has_external_id', 'identity_conflict'].includes(
+        c.reason,
+      ),
+    ).length;
+
+    const planSha = sha256Hex(
+      JSON.stringify({
+        job_id: job.id,
+        source: job.source,
+        file_hashes: fileHashes,
+        options,
+        would_create: wouldCreate,
+        would_update: wouldUpdate,
+      }),
+    );
+
+    const nextStatus: MigrationV2JobStatus =
+      job.status === 'completed' || job.status === 'rolled_back' ? job.status : 'planning';
+
+    await client.query(
+      `UPDATE public.crm_migration_jobs
+       SET options_json = $2::jsonb,
+           file_hashes_json = $3::jsonb,
+           orphaned_associations_json = $4::jsonb,
+           status = $5,
+           updated_at = now()
+       WHERE id = $1::uuid`,
+      [jobId, JSON.stringify(options), JSON.stringify(fileHashes), JSON.stringify(exec.orphanedAssociations), nextStatus],
+    );
+
+    return {
+      job_id: job.id,
+      status: nextStatus,
+      plan_sha256: planSha,
+      staged_chunks: chunks.length,
+      would_create: wouldCreate,
+      would_update: wouldUpdate,
+      estimated_counts: estimatedCounts,
+      unmapped_owners: exec.unmappedOwners,
+      unmapped_stages: unmappedStages,
+      stage_distribution: exec.stageDistribution,
+      custom_fields_to_register: exec.customFieldsToRegister,
+      orphaned_associations: exec.orphanedAssociations,
+      conflicts: exec.conflicts,
+      suppressed_contacts: exec.suppressedContacts,
+      suppressed_emails: exec.suppressedEmails,
+      total_deal_amount_by_currency: exec.totalDealAmountByCurrency,
+      won_revenue_by_quarter: exec.wonRevenueByQuarter,
+      ambiguous_matches: ambiguousMatches,
+      warnings: exec.warnings,
+    };
+  });
+}
+
+export async function commitMigrationJob(
+  pool: Pool,
+  ctx: ActorContext,
+  jobId: string,
+  opts: CommitMigrationJobOptions & { core?: CrmRepository; quotaCache?: OrgQuotaCache } = {},
+): Promise<{ job: MigrationV2Job; reconciliation: MigrationV2ReconciliationReport }> {
+  const quotaCache = opts.quotaCache ?? createOrgQuotaCache();
+
+  const out = await withOrgTx(pool, ctx.orgId, async (client) => {
+    const jobRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_migration_jobs WHERE id = $1::uuid FOR UPDATE`,
+      [jobId],
+    );
+    const jobRow = jobRes.rows[0];
+    if (!jobRow) {
+      throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
+    }
+    const job = normalizeJobRow(jobRow);
+
+    if (job.status === 'completed') {
+      return {
+        job,
+        reconciliation: job.reconciliation_json as unknown as MigrationV2ReconciliationReport,
+        netInsertedRecords: 0,
+        invalidateMeta: false,
+      };
+    }
+    if (job.status === 'rolled_back') {
+      throw new CrmDomainError(
+        409,
+        'MIGRATION_ALREADY_ROLLED_BACK',
+        `Migration job '${jobId}' was already rolled back and cannot be re-committed`,
+      );
+    }
+
+    const chunksRes = await client.query<RawChunkRow>(
+      `SELECT org_id, job_id, entity_type, chunk_index, file_sha256, row_start, row_count, payload_csv, status, committed_at::text, created_at::text
+       FROM public.crm_migration_job_chunks
+       WHERE job_id = $1::uuid
+       ORDER BY entity_type ASC, chunk_index ASC`,
+      [jobId],
+    );
+    const chunks = chunksRes.rows;
+    if (chunks.length === 0) {
+      throw new CrmDomainError(422, 'NO_STAGED_CHUNKS', `Migration job '${jobId}' has no staged chunks to commit`);
+    }
+
+    const options = mergeMigrationOptions(job.options_json);
+    const fileHashes = buildFileHashesSummary(chunks);
+    const beforeTotals = parseOrgTotals(job.before_totals_json);
+
+    if (opts.expectedPlanSha256) {
+      // Compute dry-run hash verification against expected_plan_sha256
+      const dryExec = await runMigrationPipelineTx(pool, client, ctx, job, chunks, options, {
+        dryRun: true,
+        quotaCache,
+      });
+      const dryCreate = emptyNumberByEntity();
+      dryCreate.company = dryExec.companiesCreated;
+      dryCreate.person = dryExec.peopleCreated;
+      dryCreate.deal = dryExec.dealsCreated;
+      dryCreate.activity = dryExec.activitiesCreated;
+      dryCreate.task = dryExec.tasksCreated;
+      dryCreate.list = dryExec.listsCreated;
+      dryCreate.list_entry = dryExec.listEntriesCreated;
+      dryCreate.custom_field = dryExec.customFieldsToRegister.length;
+      const dryUpdate = emptyNumberByEntity();
+      dryUpdate.company = dryExec.companiesUpdated;
+      dryUpdate.person = dryExec.peopleUpdated;
+      dryUpdate.deal = dryExec.dealsUpdated;
+      const currentPlanSha = sha256Hex(
+        JSON.stringify({
+          job_id: job.id,
+          source: job.source,
+          file_hashes: fileHashes,
+          options,
+          would_create: dryCreate,
+          would_update: dryUpdate,
+        }),
+      );
+      if (currentPlanSha !== opts.expectedPlanSha256.toLowerCase()) {
+        throw new CrmDomainError(
+          409,
+          'PLAN_HASH_MISMATCH',
+          `Migration plan hash changed before commit (expected ${opts.expectedPlanSha256}, current ${currentPlanSha}); re-run /plan before committing`,
+          { expected_plan_sha256: opts.expectedPlanSha256, current_plan_sha256: currentPlanSha },
+        );
+      }
+    }
+
+    const exec = await runMigrationPipelineTx(pool, client, ctx, job, chunks, options, {
+      dryRun: false,
+      quotaCache,
+    });
+
+    // Persist ALL touched items in ONE batched unnest(...) INSERT (0 DB loops!)
+    if (exec.jobItems.length > 0) {
+      await client.query(
+        `INSERT INTO public.crm_migration_job_items
+           (org_id, job_id, entity_type, action, record_id, source_row_number, source_external_id, before_snapshot_json, record_updated_at_after)
+         SELECT $1, $2::uuid, u.entity_type, u.action, u.record_id, u.source_row_number, u.source_external_id, u.before_snapshot_json, u.record_updated_at_after
+         FROM unnest(
+           $3::text[], $4::text[], $5::uuid[], $6::integer[], $7::text[], $8::jsonb[], $9::timestamptz[]
+         ) AS u(entity_type, action, record_id, source_row_number, source_external_id, before_snapshot_json, record_updated_at_after)`,
+        [
+          ctx.orgId,
+          jobId,
+          exec.jobItems.map((i) => i.entityType),
+          exec.jobItems.map((i) => i.action),
+          exec.jobItems.map((i) => i.recordId),
+          exec.jobItems.map((i) => i.sourceRowNumber),
+          exec.jobItems.map((i) => i.sourceExternalId),
+          exec.jobItems.map((i) => (i.beforeSnapshot ? JSON.stringify(i.beforeSnapshot) : null)),
+          exec.jobItems.map((i) => i.recordUpdatedAtAfter),
+        ],
+      );
+    }
+
+    await client.query(
+      `UPDATE public.crm_migration_job_chunks
+       SET status = 'committed', committed_at = now()
+       WHERE job_id = $1::uuid AND status = 'staged'`,
+      [jobId],
+    );
+
+    const afterTotals = await snapshotOrgTotalsTx(client);
+    const committedAt = new Date().toISOString();
+    const committedJobStub: MigrationV2Job = {
+      ...job,
+      status: 'completed',
+      committed_at: committedAt,
+    };
+
+    const reconciliation = buildReconciliationFromExecution({
+      job: committedJobStub,
+      beforeTotals,
+      afterTotals,
+      fileHashes,
+      unconfirmedChunks: 0,
+      exec,
+    });
+
+    const updatedRes = await client.query<Record<string, unknown>>(
+      `UPDATE public.crm_migration_jobs
+       SET status = 'completed',
+           file_hashes_json = $2::jsonb,
+           after_totals_json = $3::jsonb,
+           reconciliation_json = $4::jsonb,
+           orphaned_associations_json = $5::jsonb,
+           committed_at = $6::timestamptz,
+           updated_at = now()
+       WHERE id = $1::uuid
+       RETURNING *`,
+      [
+        jobId,
+        JSON.stringify(fileHashes),
+        JSON.stringify(afterTotals),
+        JSON.stringify(reconciliation),
+        JSON.stringify(exec.orphanedAssociations),
+        committedAt,
+      ],
+    );
+
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+         (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+       VALUES ($1, 'migration_job', $2::uuid, 'migration.committed', $3, $4, $5, $6, $7::jsonb)`,
+      [
+        ctx.orgId,
+        jobId,
+        ctx.sourceKind,
+        ctx.actorKind,
+        ctx.actorId,
+        ctx.ledgerReceiptId ?? null,
+        JSON.stringify({
+          source: job.source,
+          balanced: reconciliation.balanced,
+          deltas: reconciliation.deltas,
+          orphaned_count: exec.orphanedAssociations.length,
+        }),
+      ],
+    );
+
+    return {
+      job: normalizeJobRow(updatedRes.rows[0]!),
+      reconciliation,
+      netInsertedRecords: exec.netInsertedRecords,
+      invalidateMeta: exec.customFieldsRegistered.length > 0 || exec.listsCreated > 0,
+    };
+  });
+
+  if (out.netInsertedRecords > 0) {
+    quotaCache.recordCountCache.delete(ctx.orgId);
+  }
+  if (out.invalidateMeta) {
+    opts.core?.invalidateOrgCache(ctx.orgId);
+  }
+  return { job: out.job, reconciliation: out.reconciliation };
+}
+
+export async function getMigrationReconciliation(
+  pool: Pool,
+  ctx: ActorContext,
+  jobId: string,
+): Promise<MigrationV2ReconciliationReport> {
+  return withOrgRead(pool, ctx.orgId, async (client) => {
+    const res = await client.query<{
+      job: Record<string, unknown> | null;
+      unconfirmed_chunks: number;
+    }>(
+      `SELECT
+         (SELECT row_to_json(j) FROM public.crm_migration_jobs j WHERE j.id = $1::uuid LIMIT 1) AS job,
+         (SELECT count(*)::int FROM public.crm_migration_job_chunks ch WHERE ch.job_id = $1::uuid AND ch.status <> 'committed') AS unconfirmed_chunks`,
+      [jobId],
+    );
+    const row = res.rows[0];
+    if (!row?.job) {
+      throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
+    }
+    const job = normalizeJobRow(row.job);
+    if (
+      job.reconciliation_json &&
+      typeof job.reconciliation_json === 'object' &&
+      'totals_by_entity' in job.reconciliation_json
+    ) {
+      return {
+        ...(job.reconciliation_json as unknown as MigrationV2ReconciliationReport),
+        status: job.status,
+        rolled_back_at: job.rolled_back_at,
+      };
+    }
+
+    // Job is not committed yet; synthesize live deterministic pre-commit reconciliation snapshot
+    const beforeTotals = parseOrgTotals(job.before_totals_json);
+    const currentTotals = await snapshotOrgTotalsTx(client);
+    const emptyRows: Record<MigrationV2ItemEntityType, MigrationV2EntityReconciliationRow> = {
+      company: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      person: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      deal: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      activity: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      task: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      record_link: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      list: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      list_entry: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+      custom_field: { source_rows: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, rejected: 0, orphaned: 0, balanced: false },
+    };
+    return {
+      job_id: job.id,
+      source: job.source,
+      status: job.status,
+      committed_at: job.committed_at,
+      rolled_back_at: job.rolled_back_at,
+      file_hashes: job.file_hashes_json,
+      before_totals: beforeTotals,
+      after_totals: currentTotals,
+      deltas: {
+        companies: currentTotals.companies - beforeTotals.companies,
+        people: currentTotals.people - beforeTotals.people,
+        deals: currentTotals.deals - beforeTotals.deals,
+        activities: currentTotals.activities - beforeTotals.activities,
+        tasks: currentTotals.tasks - beforeTotals.tasks,
+        lists: currentTotals.lists - beforeTotals.lists,
+        list_entries: currentTotals.list_entries - beforeTotals.list_entries,
+        withdrawn_suppressions: currentTotals.withdrawn_suppressions - beforeTotals.withdrawn_suppressions,
+        withdrawn_people: currentTotals.withdrawn_people - beforeTotals.withdrawn_people,
+      },
+      deal_pipeline_totals: {
+        before: beforeTotals.deal_totals_by_status_currency,
+        after: currentTotals.deal_totals_by_status_currency,
+        delta: diffPipelineTotals(
+          beforeTotals.deal_totals_by_status_currency,
+          currentTotals.deal_totals_by_status_currency,
+        ),
+      },
+      totals_by_entity: emptyRows,
+      withdrawn_addresses: {
+        before_suppressions: beforeTotals.withdrawn_suppressions,
+        after_suppressions: currentTotals.withdrawn_suppressions,
+        newly_suppressed: Math.max(0, currentTotals.withdrawn_suppressions - beforeTotals.withdrawn_suppressions),
+        suppressed_emails: [],
+      },
+      orphaned_associations: job.orphaned_associations_json,
+      conflicts: [],
+      unmapped_owners: [],
+      stage_distribution: [],
+      custom_fields_registered: [],
+      unconfirmed_chunks: Number(row.unconfirmed_chunks ?? 0),
+      balanced: false,
+      warnings: [],
+    };
+  });
+}
+
+// =========================================================================
+// CONSENT-PRESERVING ATOMIC ROLLBACK (MIGRATION V2 JOBS & BULK MANIFESTS)
+// =========================================================================
+
+interface JobItemRow {
+  id: string;
+  entity_type: MigrationV2ItemEntityType;
+  action: 'created' | 'updated';
+  record_id: string;
+  before_snapshot_json: Record<string, unknown> | null;
+  record_updated_at_after: string | null;
+}
+
+async function detectModifiedRecordsTx(
+  client: PoolClient,
+  tableName: 'crm_companies' | 'crm_people' | 'crm_deals' | 'crm_tasks' | 'crm_lists' | 'crm_list_entries' | 'crm_field_definitions' | 'crm_custom_records',
+  items: ReadonlyArray<{ itemId: string; entityType: MigrationV2ItemEntityType; recordId: string; expectedUpdatedAt: string | null }>,
+): Promise<MigrationV2RollbackConflict[]> {
+  const checkable = items.filter((i) => Boolean(i.expectedUpdatedAt));
+  if (checkable.length === 0) return [];
+  const res = await client.query<{ id: string; current_updated_at: string }>(
+    `SELECT t.id, t.updated_at::text AS current_updated_at
+     FROM public.${tableName} t
+     JOIN unnest($1::uuid[], $2::timestamptz[]) AS u(id, expected_updated_at)
+       ON t.id = u.id
+     WHERE t.updated_at > u.expected_updated_at`,
+    [checkable.map((i) => i.recordId), checkable.map((i) => i.expectedUpdatedAt)],
+  );
+  const modifiedById = new Map(res.rows.map((r) => [r.id, r.current_updated_at]));
+  const conflicts: MigrationV2RollbackConflict[] = [];
+  for (const item of checkable) {
+    const currentTs = modifiedById.get(item.recordId);
+    if (currentTs) {
+      conflicts.push({
+        item_id: item.itemId,
+        entity_type: item.entityType,
+        record_id: item.recordId,
+        reason: `Modified after import (current updated_at ${currentTs} > post-import ${item.expectedUpdatedAt})`,
+      });
+    }
+  }
+  return conflicts;
+}
+
+async function restoreUpdatedDealsTx(
+  client: PoolClient,
+  items: ReadonlyArray<{ recordId: string; snapshot: Record<string, unknown> }>,
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const res = await client.query<{ id: string }>(
+    `UPDATE public.crm_deals AS d
+     SET title = COALESCE(u.title, d.title),
+         pipeline_slug = COALESCE(u.pipeline_slug, d.pipeline_slug),
+         stage_slug = COALESCE(u.stage_slug, d.stage_slug),
+         status = COALESCE(u.status, d.status),
+         won_at = u.won_at,
+         forecast_category = COALESCE(u.forecast_category, d.forecast_category),
+         amount_cents = COALESCE(u.amount_cents, d.amount_cents),
+         currency = COALESCE(u.currency, d.currency),
+         probability_bps = COALESCE(u.probability_bps, d.probability_bps),
+         close_date = u.close_date,
+         company_id = u.company_id,
+         primary_person_id = u.primary_person_id,
+         owner_id = u.owner_id,
+         custom_fields = COALESCE(u.custom_fields, d.custom_fields),
+         updated_at = now()
+     FROM unnest(
+       $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::timestamptz[],
+       $7::text[], $8::bigint[], $9::text[], $10::smallint[], $11::date[],
+       $12::uuid[], $13::uuid[], $14::text[], $15::jsonb[]
+     ) AS u(
+       id, title, pipeline_slug, stage_slug, status, won_at,
+       forecast_category, amount_cents, currency, probability_bps, close_date,
+       company_id, primary_person_id, owner_id, custom_fields
+     )
+     WHERE d.id = u.id
+     RETURNING d.id`,
+    [
+      items.map((x) => x.recordId),
+      items.map((x) => (typeof x.snapshot.title === 'string' ? x.snapshot.title : null)),
+      items.map((x) => (typeof x.snapshot.pipeline_slug === 'string' ? x.snapshot.pipeline_slug : null)),
+      items.map((x) => (typeof x.snapshot.stage_slug === 'string' ? x.snapshot.stage_slug : null)),
+      items.map((x) => (typeof x.snapshot.status === 'string' ? x.snapshot.status : null)),
+      items.map((x) => (typeof x.snapshot.won_at === 'string' ? x.snapshot.won_at : null)),
+      items.map((x) => (typeof x.snapshot.forecast_category === 'string' ? x.snapshot.forecast_category : null)),
+      items.map((x) => (x.snapshot.amount_cents !== undefined && x.snapshot.amount_cents !== null ? Number(x.snapshot.amount_cents) : null)),
+      items.map((x) => (typeof x.snapshot.currency === 'string' ? x.snapshot.currency : null)),
+      items.map((x) => (x.snapshot.probability_bps !== undefined && x.snapshot.probability_bps !== null ? Number(x.snapshot.probability_bps) : null)),
+      items.map((x) => (typeof x.snapshot.close_date === 'string' ? x.snapshot.close_date : null)),
+      items.map((x) => (typeof x.snapshot.company_id === 'string' ? x.snapshot.company_id : null)),
+      items.map((x) => (typeof x.snapshot.primary_person_id === 'string' ? x.snapshot.primary_person_id : null)),
+      items.map((x) => (typeof x.snapshot.owner_id === 'string' ? x.snapshot.owner_id : null)),
+      items.map((x) =>
+        x.snapshot.custom_fields && typeof x.snapshot.custom_fields === 'object'
+          ? JSON.stringify(x.snapshot.custom_fields)
+          : null,
+      ),
+    ],
+  );
+  return res.rows.length;
+}
+
+/**
+ * Restores updated people from their pre-import snapshot while STRICTLY enforcing
+ * the compliance invariant: NEVER revert `consent_state` from `'withdrawn'` back to `'unknown'`/`'granted'`.
+ */
+async function restoreUpdatedPeopleTx(
+  client: PoolClient,
+  items: ReadonlyArray<{ recordId: string; snapshot: Record<string, unknown> }>,
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const res = await client.query<{ id: string }>(
+    `UPDATE public.crm_people AS p
+     SET first_name = u.first_name,
+         last_name = u.last_name,
+         primary_email_norm = u.primary_email_norm,
+         emails_json = COALESCE(u.emails_json, p.emails_json),
+         phones_json = COALESCE(u.phones_json, p.phones_json),
+         title = u.title,
+         company_id = u.company_id,
+         owner_id = u.owner_id,
+         consent_state = CASE
+           WHEN p.consent_state = 'withdrawn' THEN 'withdrawn'
+           ELSE COALESCE(u.consent_state, p.consent_state)
+         END,
+         custom_fields = COALESCE(u.custom_fields, p.custom_fields),
+         updated_at = now()
+     FROM unnest(
+       $1::uuid[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::jsonb[],
+       $7::text[], $8::uuid[], $9::text[], $10::text[], $11::jsonb[]
+     ) AS u(
+       id, first_name, last_name, primary_email_norm, emails_json, phones_json,
+       title, company_id, owner_id, consent_state, custom_fields
+     )
+     WHERE p.id = u.id
+     RETURNING p.id`,
+    [
+      items.map((x) => x.recordId),
+      items.map((x) => (typeof x.snapshot.first_name === 'string' ? x.snapshot.first_name : null)),
+      items.map((x) => (typeof x.snapshot.last_name === 'string' ? x.snapshot.last_name : null)),
+      items.map((x) => (typeof x.snapshot.primary_email_norm === 'string' ? x.snapshot.primary_email_norm : null)),
+      items.map((x) => (Array.isArray(x.snapshot.emails_json) ? JSON.stringify(x.snapshot.emails_json) : null)),
+      items.map((x) => (Array.isArray(x.snapshot.phones_json) ? JSON.stringify(x.snapshot.phones_json) : null)),
+      items.map((x) => (typeof x.snapshot.title === 'string' ? x.snapshot.title : null)),
+      items.map((x) => (typeof x.snapshot.company_id === 'string' ? x.snapshot.company_id : null)),
+      items.map((x) => (typeof x.snapshot.owner_id === 'string' ? x.snapshot.owner_id : null)),
+      items.map((x) => (typeof x.snapshot.consent_state === 'string' ? x.snapshot.consent_state : null)),
+      items.map((x) =>
+        x.snapshot.custom_fields && typeof x.snapshot.custom_fields === 'object'
+          ? JSON.stringify(x.snapshot.custom_fields)
+          : null,
+      ),
+    ],
+  );
+  return res.rows.length;
+}
+
+async function restoreUpdatedCompaniesTx(
+  client: PoolClient,
+  items: ReadonlyArray<{ recordId: string; snapshot: Record<string, unknown> }>,
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const res = await client.query<{ id: string }>(
+    `UPDATE public.crm_companies AS co
+     SET name = COALESCE(u.name, co.name),
+         domain_norm = u.domain_norm,
+         industry = u.industry,
+         arr_cents = u.arr_cents,
+         currency = COALESCE(u.currency, co.currency),
+         owner_id = u.owner_id,
+         lifecycle_stage = COALESCE(u.lifecycle_stage, co.lifecycle_stage),
+         external_refs = COALESCE(u.external_refs, co.external_refs),
+         custom_fields = COALESCE(u.custom_fields, co.custom_fields),
+         updated_at = now()
+     FROM unnest(
+       $1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[],
+       $7::text[], $8::text[], $9::jsonb[], $10::jsonb[]
+     ) AS u(
+       id, name, domain_norm, industry, arr_cents, currency,
+       owner_id, lifecycle_stage, external_refs, custom_fields
+     )
+     WHERE co.id = u.id
+     RETURNING co.id`,
+    [
+      items.map((x) => x.recordId),
+      items.map((x) => (typeof x.snapshot.name === 'string' ? x.snapshot.name : null)),
+      items.map((x) => (typeof x.snapshot.domain_norm === 'string' ? x.snapshot.domain_norm : null)),
+      items.map((x) => (typeof x.snapshot.industry === 'string' ? x.snapshot.industry : null)),
+      items.map((x) => (x.snapshot.arr_cents !== undefined && x.snapshot.arr_cents !== null ? Number(x.snapshot.arr_cents) : null)),
+      items.map((x) => (typeof x.snapshot.currency === 'string' ? x.snapshot.currency : null)),
+      items.map((x) => (typeof x.snapshot.owner_id === 'string' ? x.snapshot.owner_id : null)),
+      items.map((x) => (typeof x.snapshot.lifecycle_stage === 'string' ? x.snapshot.lifecycle_stage : null)),
+      items.map((x) =>
+        x.snapshot.external_refs && typeof x.snapshot.external_refs === 'object'
+          ? JSON.stringify(x.snapshot.external_refs)
+          : null,
+      ),
+      items.map((x) =>
+        x.snapshot.custom_fields && typeof x.snapshot.custom_fields === 'object'
+          ? JSON.stringify(x.snapshot.custom_fields)
+          : null,
+      ),
+    ],
+  );
+  return res.rows.length;
+}
+
+/**
+ * Reverses created people while strictly preserving withdrawn consent records:
+ * - Created people with `consent_state = 'withdrawn'` are archived (`archived_at = now(), company_id = NULL`)
+ *   so their withdrawn consent survives intact while freeing created parent companies for deletion.
+ * - Non-withdrawn created people are deleted when unreferenced (or archived if referenced by a kept child).
+ */
+async function reverseCreatedPeopleTx(client: PoolClient, ids: readonly string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const uniqueIds = [...new Set(ids)];
+  const archivedWithdrawnRes = await client.query<{ id: string }>(
+    `UPDATE public.crm_people
+     SET archived_at = COALESCE(archived_at, now()),
+         company_id = NULL,
+         updated_at = now()
+     WHERE id = ANY($1::uuid[]) AND consent_state = 'withdrawn'
+     RETURNING id`,
+    [uniqueIds],
+  );
+  const deletedRes = await client.query<{ id: string }>(
+    `DELETE FROM public.crm_people p
+     WHERE p.id = ANY($1::uuid[])
+       AND p.consent_state <> 'withdrawn'
+       AND NOT EXISTS (SELECT 1 FROM public.crm_deals d WHERE d.primary_person_id = p.id)
+     RETURNING p.id`,
+    [uniqueIds],
+  );
+  const handled = new Set([...archivedWithdrawnRes.rows.map((r) => r.id), ...deletedRes.rows.map((r) => r.id)]);
+  const remaining = uniqueIds.filter((id) => !handled.has(id));
+  let archivedRemaining = 0;
+  if (remaining.length > 0) {
+    const remRes = await client.query<{ id: string }>(
+      `UPDATE public.crm_people
+       SET archived_at = COALESCE(archived_at, now()),
+           company_id = NULL,
+           updated_at = now()
+       WHERE id = ANY($1::uuid[])
+       RETURNING id`,
+      [remaining],
+    );
+    archivedRemaining = remRes.rows.length;
+  }
+  return archivedWithdrawnRes.rows.length + deletedRes.rows.length + archivedRemaining;
+}
+
+async function reverseCreatedCompaniesTx(client: PoolClient, ids: readonly string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const uniqueIds = [...new Set(ids)];
+  const deletedRes = await client.query<{ id: string }>(
+    `DELETE FROM public.crm_companies c
+     WHERE c.id = ANY($1::uuid[])
+       AND NOT EXISTS (SELECT 1 FROM public.crm_deals d WHERE d.company_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM public.crm_people p WHERE p.company_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM public.crm_subscriptions s WHERE s.company_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM public.crm_companies child WHERE child.parent_company_id = c.id)
+     RETURNING c.id`,
+    [uniqueIds],
+  );
+  const deletedSet = new Set(deletedRes.rows.map((r) => r.id));
+  const remaining = uniqueIds.filter((id) => !deletedSet.has(id));
+  let archivedRemaining = 0;
+  if (remaining.length > 0) {
+    const archRes = await client.query<{ id: string }>(
+      `UPDATE public.crm_companies
+       SET archived_at = COALESCE(archived_at, now()),
+           updated_at = now()
+       WHERE id = ANY($1::uuid[])
+       RETURNING id`,
+      [remaining],
+    );
+    archivedRemaining = archRes.rows.length;
+  }
+  return deletedRes.rows.length + archivedRemaining;
+}
+
+export async function rollbackMigrationJob(
+  pool: Pool,
+  ctx: ActorContext,
+  jobId: string,
+  opts: RollbackOptions & { core?: CrmRepository } = {},
+): Promise<MigrationV2RollbackResult> {
+  const force = Boolean(opts.force);
+  const forceSkipModified = Boolean(opts.forceSkipModified);
+  const dryRun = Boolean(opts.dryRun);
+
+  const out = await withOrgTx(pool, ctx.orgId, async (client) => {
+    const jobRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_migration_jobs WHERE id = $1::uuid FOR UPDATE`,
+      [jobId],
+    );
+    const jobRow = jobRes.rows[0];
+    if (!jobRow) {
+      throw new CrmDomainError(404, 'MIGRATION_JOB_NOT_FOUND', `Migration job '${jobId}' not found`);
+    }
+    const job = normalizeJobRow(jobRow);
+
+    const suppCountRes = await client.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM public.crm_email_suppressions WHERE status = 'suppressed'`,
+    );
+    const preservedSuppressionsCount = Number(suppCountRes.rows[0]?.cnt ?? 0);
+
+    if (job.status === 'rolled_back') {
+      return {
+        result: {
+          job_id: job.id,
+          status: 'rolled_back' as MigrationV2JobStatus,
+          dry_run: dryRun,
+          reverted_created: 0,
+          reverted_updated: 0,
+          skipped_modified: 0,
+          preserved_suppressions_count: preservedSuppressionsCount,
+          reverted_by_entity: {},
+          conflicts: [],
+        },
+        invalidateMeta: false,
+      };
+    }
+
+    if (job.status !== 'completed' && job.status !== 'partial') {
+      throw new CrmDomainError(
+        409,
+        'MIGRATION_NOT_COMMITTED',
+        `Migration job '${jobId}' has status '${job.status}' and cannot be rolled back`,
+        { job_id: jobId, status: job.status },
+      );
+    }
+
+    const itemsRes = await client.query<JobItemRow>(
+      `SELECT id, entity_type, action, record_id, before_snapshot_json, record_updated_at_after::text
+       FROM public.crm_migration_job_items
+       WHERE job_id = $1::uuid
+         AND reverted_at IS NULL
+         AND action IN ('created', 'updated')
+         AND record_id IS NOT NULL
+       ORDER BY created_at DESC`,
+      [jobId],
+    );
+    const items = itemsRes.rows;
+
+    // Detect post-import edits across all mutable entity tables (batched, zero DB loops)
+    const byEntity = (et: MigrationV2ItemEntityType) =>
+      items
+        .filter((i) => i.entity_type === et)
+        .map((i) => ({
+          itemId: i.id,
+          entityType: i.entity_type,
+          recordId: i.record_id,
+          expectedUpdatedAt: i.record_updated_at_after,
+        }));
+
+    const conflicts: MigrationV2RollbackConflict[] = [
+      ...(await detectModifiedRecordsTx(client, 'crm_companies', byEntity('company'))),
+      ...(await detectModifiedRecordsTx(client, 'crm_people', byEntity('person'))),
+      ...(await detectModifiedRecordsTx(client, 'crm_deals', byEntity('deal'))),
+      ...(await detectModifiedRecordsTx(client, 'crm_tasks', byEntity('task'))),
+      ...(await detectModifiedRecordsTx(client, 'crm_lists', byEntity('list'))),
+      ...(await detectModifiedRecordsTx(client, 'crm_list_entries', byEntity('list_entry'))),
+      ...(await detectModifiedRecordsTx(client, 'crm_field_definitions', byEntity('custom_field'))),
+    ];
+
+    if (conflicts.length > 0 && !force && !forceSkipModified && !dryRun) {
+      throw new CrmDomainError(
+        409,
+        'ROLLBACK_CONFLICT',
+        `Cannot roll back migration job '${jobId}': ${conflicts.length} record(s) were modified after import. Pass force=true to override or force_skip_modified=true to skip modified records.`,
+        {
+          job_id: jobId,
+          modified_record_ids: [...new Set(conflicts.map((c) => c.record_id))],
+          conflicts,
+          preserved_suppressions_count: preservedSuppressionsCount,
+        },
+      );
+    }
+
+    const conflictedItemIds = new Set(conflicts.map((c) => c.item_id));
+    const actionableItems =
+      !force && forceSkipModified ? items.filter((i) => !conflictedItemIds.has(i.id)) : items;
+    const skippedModified = !force && forceSkipModified ? conflicts.length : 0;
+
+    if (dryRun) {
+      return {
+        result: {
+          job_id: job.id,
+          status: job.status,
+          dry_run: true,
+          reverted_created: actionableItems.filter((i) => i.action === 'created').length,
+          reverted_updated: actionableItems.filter((i) => i.action === 'updated').length,
+          skipped_modified: skippedModified,
+          preserved_suppressions_count: preservedSuppressionsCount,
+          reverted_by_entity: {},
+          conflicts,
+        },
+        invalidateMeta: false,
+      };
+    }
+
+    const createdIdsOf = (et: MigrationV2ItemEntityType) => [
+      ...new Set(actionableItems.filter((i) => i.entity_type === et && i.action === 'created').map((i) => i.record_id)),
+    ];
+    const updatedOf = (et: MigrationV2ItemEntityType) => {
+      const seen = new Set<string>();
+      const outArr: Array<{ recordId: string; snapshot: Record<string, unknown> }> = [];
+      for (const i of actionableItems) {
+        if (i.entity_type !== et || i.action !== 'updated' || !i.before_snapshot_json || seen.has(i.record_id)) {
+          continue;
+        }
+        seen.add(i.record_id);
+        outArr.push({ recordId: i.record_id, snapshot: i.before_snapshot_json });
+      }
+      return outArr;
+    };
+
+    const revertedByEntity: Record<string, number> = {};
+    let revertedCreated = 0;
+    let revertedUpdated = 0;
+
+    // Reverse dependency order:
+    // 1. list_entry -> 2. list -> 3. record_link -> 4. activity -> 5. task -> 6. deal -> 7. person -> 8. company -> 9. custom_field
+    const listEntryIds = createdIdsOf('list_entry');
+    if (listEntryIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_list_entries WHERE id = ANY($1::uuid[]) RETURNING id`,
+        [listEntryIds],
+      );
+      revertedByEntity.list_entry = r.rows.length;
+      revertedCreated += r.rows.length;
+    }
+
+    const listIds = createdIdsOf('list');
+    if (listIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_lists l
+         WHERE l.id = ANY($1::uuid[])
+           AND NOT EXISTS (SELECT 1 FROM public.crm_list_entries e WHERE e.list_id = l.id)
+         RETURNING l.id`,
+        [listIds],
+      );
+      revertedByEntity.list = r.rows.length;
+      revertedCreated += r.rows.length;
+    }
+
+    const linkIds = createdIdsOf('record_link');
+    if (linkIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_record_links WHERE id = ANY($1::uuid[]) RETURNING id`,
+        [linkIds],
+      );
+      revertedByEntity.record_link = r.rows.length;
+      revertedCreated += r.rows.length;
+    }
+
+    const activityIds = createdIdsOf('activity');
+    if (activityIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_activities WHERE id = ANY($1::uuid[]) RETURNING id`,
+        [activityIds],
+      );
+      revertedByEntity.activity = r.rows.length;
+      revertedCreated += r.rows.length;
+    }
+
+    const taskIds = createdIdsOf('task');
+    if (taskIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_tasks WHERE id = ANY($1::uuid[]) RETURNING id`,
+        [taskIds],
+      );
+      revertedByEntity.task = r.rows.length;
+      revertedCreated += r.rows.length;
+    }
+
+    // Deals: restore updated deals BEFORE deleting created people/companies, then delete created deals
+    const dealsRestored = await restoreUpdatedDealsTx(client, updatedOf('deal'));
+    revertedUpdated += dealsRestored;
+    const createdDealIds = createdIdsOf('deal');
+    let dealsDeleted = 0;
+    if (createdDealIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_deals WHERE id = ANY($1::uuid[]) RETURNING id`,
+        [createdDealIds],
+      );
+      dealsDeleted = r.rows.length;
+      revertedCreated += dealsDeleted;
+    }
+    if (dealsRestored + dealsDeleted > 0) revertedByEntity.deal = dealsRestored + dealsDeleted;
+
+    // People: restore updated people (NEVER weakening consent_state = 'withdrawn'), then reverse created people
+    const peopleRestored = await restoreUpdatedPeopleTx(client, updatedOf('person'));
+    revertedUpdated += peopleRestored;
+    const peopleReversed = await reverseCreatedPeopleTx(client, createdIdsOf('person'));
+    revertedCreated += peopleReversed;
+    if (peopleRestored + peopleReversed > 0) revertedByEntity.person = peopleRestored + peopleReversed;
+
+    // Companies: restore updated companies, then delete/archive created companies
+    const companiesRestored = await restoreUpdatedCompaniesTx(client, updatedOf('company'));
+    revertedUpdated += companiesRestored;
+    const companiesReversed = await reverseCreatedCompaniesTx(client, createdIdsOf('company'));
+    revertedCreated += companiesReversed;
+    if (companiesRestored + companiesReversed > 0) revertedByEntity.company = companiesRestored + companiesReversed;
+
+    // Custom fields registered during migration
+    const customFieldIds = createdIdsOf('custom_field');
+    if (customFieldIds.length > 0) {
+      const r = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_field_definitions WHERE id = ANY($1::uuid[]) RETURNING id`,
+        [customFieldIds],
+      );
+      revertedByEntity.custom_field = r.rows.length;
+      revertedCreated += r.rows.length;
+    }
+
+    if (actionableItems.length > 0) {
+      await client.query(
+        `UPDATE public.crm_migration_job_items
+         SET reverted_at = now()
+         WHERE id = ANY($1::uuid[])`,
+        [actionableItems.map((i) => i.id)],
+      );
+    }
+
+    await client.query(
+      `UPDATE public.crm_migration_job_chunks
+       SET status = 'rolled_back'
+       WHERE job_id = $1::uuid`,
+      [jobId],
+    );
+
+    await client.query(
+      `UPDATE public.crm_migration_jobs
+       SET status = 'rolled_back',
+           rolled_back_at = now(),
+           rolled_back_by = $2,
+           updated_at = now()
+       WHERE id = $1::uuid`,
+      [jobId, ctx.actorId],
+    );
+
+    // Re-read suppressions count inside the same transaction to prove zero suppressions were touched
+    const finalSuppRes = await client.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM public.crm_email_suppressions WHERE status = 'suppressed'`,
+    );
+    const finalPreservedSuppressions = Number(finalSuppRes.rows[0]?.cnt ?? 0);
+
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+         (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+       VALUES ($1, 'migration_job', $2::uuid, 'migration.rolled_back', $3, $4, $5, $6, $7::jsonb)`,
+      [
+        ctx.orgId,
+        jobId,
+        ctx.sourceKind,
+        ctx.actorKind,
+        ctx.actorId,
+        ctx.ledgerReceiptId ?? null,
+        JSON.stringify({
+          reason: opts.reason ?? null,
+          force,
+          force_skip_modified: forceSkipModified,
+          reverted_created: revertedCreated,
+          reverted_updated: revertedUpdated,
+          skipped_modified: skippedModified,
+          preserved_suppressions_count: finalPreservedSuppressions,
+        }),
+      ],
+    );
+
+    return {
+      result: {
+        job_id: job.id,
+        status: 'rolled_back' as MigrationV2JobStatus,
+        dry_run: false,
+        reverted_created: revertedCreated,
+        reverted_updated: revertedUpdated,
+        skipped_modified: skippedModified,
+        preserved_suppressions_count: finalPreservedSuppressions,
+        reverted_by_entity: revertedByEntity,
+        conflicts: force ? [] : conflicts,
+      },
+      invalidateMeta: customFieldIds.length > 0 || listIds.length > 0,
+    };
+  });
+
+  if (out.invalidateMeta) {
+    opts.core?.invalidateOrgCache(ctx.orgId);
+  }
+  return out.result;
+}
+
+export async function rollbackImportManifest(
+  pool: Pool,
+  ctx: ActorContext,
+  manifestId: string,
+  opts: RollbackOptions = {},
+): Promise<ImportManifestRollbackResult> {
+  const force = Boolean(opts.force);
+  const forceSkipModified = Boolean(opts.forceSkipModified);
+  const dryRun = Boolean(opts.dryRun);
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    const mRes = await client.query<ImportManifestRecord>(
+      `SELECT * FROM public.crm_import_manifests WHERE id = $1::uuid FOR UPDATE`,
+      [manifestId],
+    );
+    const manifest = mRes.rows[0];
+    if (!manifest) {
+      throw new CrmDomainError(404, 'IMPORT_MANIFEST_NOT_FOUND', `Import manifest '${manifestId}' not found`);
+    }
+
+    const suppRes = await client.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM public.crm_email_suppressions WHERE status = 'suppressed'`,
+    );
+    const preservedSuppressionsCount = Number(suppRes.rows[0]?.cnt ?? 0);
+
+    if (manifest.status === 'rolled_back') {
+      return {
+        manifest_id: manifest.id,
+        object_slug: manifest.object_slug,
+        status: 'rolled_back',
+        dry_run: dryRun,
+        reverted_created: 0,
+        reverted_updated: 0,
+        skipped_modified: 0,
+        preserved_suppressions_count: preservedSuppressionsCount,
+        conflicts: [],
+      };
+    }
+
+    interface AggregatedManifestRecord {
+      record_id: string;
+      was_created: boolean;
+      latest_updated_at_after: string | null;
+      latest_source_row_number: number;
+      source_row_numbers: number[];
+      earliest_before_snapshot_json: Record<string, unknown> | null;
+    }
+
+    const rowsRes = await client.query<AggregatedManifestRecord>(
+      `SELECT
+         record_id,
+         bool_or(disposition = 'created') AS was_created,
+         MAX(record_updated_at_after)::text AS latest_updated_at_after,
+         MAX(source_row_number)::int AS latest_source_row_number,
+         array_agg(source_row_number ORDER BY source_row_number ASC) AS source_row_numbers,
+         (
+           array_agg(
+             before_snapshot_json
+             ORDER BY COALESCE(record_updated_at_after, created_at) ASC, created_at ASC, source_row_number ASC
+           ) FILTER (WHERE disposition = 'updated' AND before_snapshot_json IS NOT NULL)
+         )[1] AS earliest_before_snapshot_json
+       FROM public.crm_import_manifest_rows
+       WHERE manifest_id = $1::uuid
+         AND reverted_at IS NULL
+         AND disposition IN ('created', 'updated')
+         AND record_id IS NOT NULL
+       GROUP BY record_id
+       ORDER BY MAX(source_row_number) DESC`,
+      [manifestId],
+    );
+    const records = rowsRes.rows;
+
+    const tableName =
+      manifest.object_slug === 'company'
+        ? 'crm_companies'
+        : manifest.object_slug === 'person'
+          ? 'crm_people'
+          : manifest.object_slug === 'deal'
+            ? 'crm_deals'
+            : 'crm_custom_records';
+
+    const entityType: MigrationV2ItemEntityType =
+      manifest.object_slug === 'company' || manifest.object_slug === 'person' || manifest.object_slug === 'deal'
+        ? manifest.object_slug
+        : 'company';
+
+    const rawConflicts = await detectModifiedRecordsTx(
+      client,
+      tableName,
+      records.map((r) => ({
+        itemId: String(r.latest_source_row_number),
+        entityType,
+        recordId: r.record_id,
+        expectedUpdatedAt: r.latest_updated_at_after ?? null,
+      })),
+    );
+    const conflicts = rawConflicts.map((c) => ({
+      source_row_number: Number(c.item_id),
+      record_id: c.record_id,
+      reason: c.reason,
+    }));
+
+    if (conflicts.length > 0 && !force && !forceSkipModified && !dryRun) {
+      throw new CrmDomainError(
+        409,
+        'ROLLBACK_CONFLICT',
+        `Cannot roll back import manifest '${manifestId}': ${conflicts.length} record(s) were modified after import.`,
+        {
+          manifest_id: manifestId,
+          modified_record_ids: [...new Set(conflicts.map((c) => c.record_id))],
+          conflicts,
+          preserved_suppressions_count: preservedSuppressionsCount,
+        },
+      );
+    }
+
+    const conflictedRecordIds = new Set(conflicts.map((c) => c.record_id));
+    const actionable =
+      !force && forceSkipModified ? records.filter((r) => !conflictedRecordIds.has(r.record_id)) : records;
+    const skippedModified = !force && forceSkipModified ? conflicts.length : 0;
+
+    if (dryRun) {
+      return {
+        manifest_id: manifest.id,
+        object_slug: manifest.object_slug,
+        status: manifest.status,
+        dry_run: true,
+        reverted_created: actionable.filter((r) => r.was_created).length,
+        reverted_updated: actionable.filter((r) => !r.was_created && Boolean(r.earliest_before_snapshot_json)).length,
+        skipped_modified: skippedModified,
+        preserved_suppressions_count: preservedSuppressionsCount,
+        conflicts,
+      };
+    }
+
+    const createdIds = actionable.filter((r) => r.was_created).map((r) => r.record_id);
+    const updatedPairs = actionable
+      .filter((r) => !r.was_created && Boolean(r.earliest_before_snapshot_json))
+      .map((r) => ({ recordId: r.record_id, snapshot: r.earliest_before_snapshot_json! }));
+
+    let revertedCreated = 0;
+    let revertedUpdated = 0;
+
+    if (manifest.object_slug === 'company') {
+      revertedUpdated = await restoreUpdatedCompaniesTx(client, updatedPairs);
+      revertedCreated = await reverseCreatedCompaniesTx(client, createdIds);
+    } else if (manifest.object_slug === 'person') {
+      revertedUpdated = await restoreUpdatedPeopleTx(client, updatedPairs);
+      revertedCreated = await reverseCreatedPeopleTx(client, createdIds);
+    } else if (manifest.object_slug === 'deal') {
+      revertedUpdated = await restoreUpdatedDealsTx(client, updatedPairs);
+      if (createdIds.length > 0) {
+        const dRes = await client.query<{ id: string }>(
+          `DELETE FROM public.crm_deals WHERE id = ANY($1::uuid[]) RETURNING id`,
+          [createdIds],
+        );
+        revertedCreated = dRes.rows.length;
+      }
+    } else if (createdIds.length > 0) {
+      const cRes = await client.query<{ id: string }>(
+        `UPDATE public.crm_custom_records
+         SET archived_at = COALESCE(archived_at, now()), updated_at = now()
+         WHERE id = ANY($1::uuid[])
+         RETURNING id`,
+        [createdIds],
+      );
+      revertedCreated = cRes.rows.length;
+    }
+
+    const actionableRowNumbers = actionable.flatMap((r) => r.source_row_numbers.map((n) => Number(n)));
+    if (actionableRowNumbers.length > 0) {
+      await client.query(
+        `UPDATE public.crm_import_manifest_rows
+         SET reverted_at = now()
+         WHERE manifest_id = $1::uuid AND source_row_number = ANY($2::integer[])`,
+        [manifestId, actionableRowNumbers],
+      );
+    }
+
+    await client.query(
+      `UPDATE public.crm_import_manifests
+       SET status = 'rolled_back',
+           rolled_back_at = now(),
+           rolled_back_by = $2,
+           updated_at = now()
+       WHERE id = $1::uuid`,
+      [manifestId, ctx.actorId],
+    );
+
+    const finalSuppRes = await client.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM public.crm_email_suppressions WHERE status = 'suppressed'`,
+    );
+    const finalPreserved = Number(finalSuppRes.rows[0]?.cnt ?? 0);
+
+    await client.query(
+      `INSERT INTO public.crm_audit_events
+         (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+       VALUES ($1, $2, $3::uuid, 'import_manifest.rolled_back', $4, $5, $6, $7, $8::jsonb)`,
+      [
+        ctx.orgId,
+        manifest.object_slug,
+        manifestId,
+        ctx.sourceKind,
+        ctx.actorKind,
+        ctx.actorId,
+        ctx.ledgerReceiptId ?? null,
+        JSON.stringify({
+          reason: opts.reason ?? null,
+          force,
+          force_skip_modified: forceSkipModified,
+          reverted_created: revertedCreated,
+          reverted_updated: revertedUpdated,
+          skipped_modified: skippedModified,
+          preserved_suppressions_count: finalPreserved,
+        }),
+      ],
+    );
+
+    return {
+      manifest_id: manifest.id,
+      object_slug: manifest.object_slug,
+      status: 'rolled_back',
+      dry_run: false,
+      reverted_created: revertedCreated,
+      reverted_updated: revertedUpdated,
+      skipped_modified: skippedModified,
+      preserved_suppressions_count: finalPreserved,
+      conflicts: force ? [] : conflicts,
+    };
+  });
+}
+
+export class CrmMigrationV2Repository {
+  private readonly quotaCache = createOrgQuotaCache();
+
+  constructor(
+    private readonly pool: Pool,
+    private readonly core?: CrmRepository,
+  ) {}
+
+  createMigrationJob(ctx: ActorContext, input: CreateMigrationJobInput): Promise<MigrationV2Job> {
+    return createMigrationJob(this.pool, ctx, input);
+  }
+
+  listMigrationJobs(
+    ctx: ActorContext,
+    opts?: { status?: MigrationV2JobStatus; limit?: number },
+  ): Promise<MigrationV2Job[]> {
+    return listMigrationJobs(this.pool, ctx, opts);
+  }
+
+  getMigrationJob(ctx: ActorContext, jobId: string) {
+    return getMigrationJob(this.pool, ctx, jobId);
+  }
+
+  stageMigrationChunk(
+    ctx: ActorContext,
+    jobId: string,
+    input: StageMigrationChunkInput,
+  ): Promise<{ chunk: MigrationV2JobChunk; job: MigrationV2Job }> {
+    return stageMigrationChunk(this.pool, ctx, jobId, input);
+  }
+
+  planMigrationJob(
+    ctx: ActorContext,
+    jobId: string,
+    override?: PlanMigrationJobInput,
+  ): Promise<MigrationV2PlanResult> {
+    return planMigrationJob(this.pool, ctx, jobId, override, this.quotaCache);
+  }
+
+  commitMigrationJob(
+    ctx: ActorContext,
+    jobId: string,
+    opts?: CommitMigrationJobOptions,
+  ): Promise<{ job: MigrationV2Job; reconciliation: MigrationV2ReconciliationReport }> {
+    return commitMigrationJob(this.pool, ctx, jobId, {
+      ...opts,
+      core: this.core,
+      quotaCache: this.quotaCache,
+    });
+  }
+
+  getMigrationReconciliation(
+    ctx: ActorContext,
+    jobId: string,
+  ): Promise<MigrationV2ReconciliationReport> {
+    return getMigrationReconciliation(this.pool, ctx, jobId);
+  }
+
+  rollbackMigrationJob(
+    ctx: ActorContext,
+    jobId: string,
+    opts?: RollbackOptions,
+  ): Promise<MigrationV2RollbackResult> {
+    return rollbackMigrationJob(this.pool, ctx, jobId, { ...opts, core: this.core });
+  }
+
+  rollbackImportManifest(
+    ctx: ActorContext,
+    manifestId: string,
+    opts?: RollbackOptions,
+  ): Promise<ImportManifestRollbackResult> {
+    return rollbackImportManifest(this.pool, ctx, manifestId, opts);
+  }
+}

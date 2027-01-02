@@ -3,19 +3,20 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { planConfigApply, validateConfigPack } from '@archwayai/crm-config';
-import { parseNaturalLanguageFilter, slugSchema } from '@archwayai/crm-contracts';
+import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
   applyCrmMigrations,
   createCrmPool,
   CrmPhase2Repository,
-  CrmPhase4Repository,
   CrmRepository,
   withOrgTx,
 } from '@archwayai/crm-db';
 import { formatCliOutput, type CliOutputFormat } from './v23-formatters.js';
+import { runCliImportCommand } from './cli-import-v2.js';
 
 export * from './v23-formatters.js';
+export * from './cli-import-v2.js';
 
 function emitFormatted(data: unknown, flags: Record<string, string | boolean>): void {
   const rawFmt = typeof flags.format === 'string' ? flags.format.toLowerCase() : 'json';
@@ -1088,69 +1089,10 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === 'import') {
-    const source = typeof flags.source === 'string' ? flags.source : '';
-    const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
-    if (!['salesforce', 'hubspot', 'folk', 'attio', 'apollo'].includes(source) || !dbUrl) {
-      console.error('Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org <orgId>] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--confirm-ambiguous-matches] [--companies f.csv] [--people f.csv] [--deals f.csv]');
-      return 2;
-    }
-    const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
-    let defaultPipelineSlug: string | undefined;
-    if (flags.pipeline !== undefined) {
-      const rawPipeline = typeof flags.pipeline === 'string' ? flags.pipeline.trim() : '';
-      const parsedSlug = slugSchema.safeParse(rawPipeline);
-      if (!parsedSlug.success) {
-        console.error('Invalid --pipeline slug (expected lowercase slug matching ^[a-z][a-z0-9_]{1,62}$)');
-        return 2;
-      }
-      defaultPipelineSlug = parsedSlug.data;
-    }
-    let numberFormat: 'auto' | 'us' | 'eu' | undefined;
-    if (flags['number-format'] !== undefined) {
-      const rawFmt = typeof flags['number-format'] === 'string' ? flags['number-format'].trim().toLowerCase() : '';
-      if (rawFmt !== 'auto' && rawFmt !== 'us' && rawFmt !== 'eu') {
-        console.error('Invalid --number-format (expected auto, us, or eu)');
-        return 2;
-      }
-      numberFormat = rawFmt;
-    }
-    const parsedDryRun = parseBooleanFlag('dry-run', flags['dry-run']);
-    if (!parsedDryRun.ok) {
-      console.error(parsedDryRun.error);
-      return 2;
-    }
-    const parsedConfirmAmbiguous = parseBooleanFlag(
-      'confirm-ambiguous-matches',
-      flags['confirm-ambiguous-matches'],
-    );
-    if (!parsedConfirmAmbiguous.ok) {
-      console.error(parsedConfirmAmbiguous.error);
-      return 2;
-    }
-    const dryRun = parsedDryRun.value;
-    const confirmAmbiguousMatches = parsedConfirmAmbiguous.value;
-    const pool = createCrmPool(dbUrl);
-    try {
-      const repo = new CrmRepository(pool);
-      const phase4 = new CrmPhase4Repository(pool, repo);
-      const out = await phase4.executeIncumbentMigration(
-        { orgId, actorId: 'cli_importer', actorKind: 'person', sourceKind: 'cli', role: 'admin' },
-        {
-          source: source as 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo',
-          defaultPipelineSlug,
-          dryRun,
-          numberFormat,
-          confirmAmbiguousMatches,
-          companiesCsv: typeof flags.companies === 'string' ? readFileSync(flags.companies, 'utf8') : undefined,
-          peopleCsv: typeof flags.people === 'string' ? readFileSync(flags.people, 'utf8') : undefined,
-          dealsCsv: typeof flags.deals === 'string' ? readFileSync(flags.deals, 'utf8') : undefined,
-        },
-      );
-      console.log(JSON.stringify({ ok: true, ...out }, null, 2));
-      return 0;
-    } finally {
-      await pool.end();
-    }
+    return runCliImportCommand(args, flags, {
+      resolveApiUrl,
+      parseBooleanFlag,
+    });
   }
 
   if (command === 'eval') {
@@ -1550,7 +1492,9 @@ export async function runCli(argv: string[]): Promise<number> {
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo] [--pack b2b-core] [--portal-secret <secret>]',
-        'import --source salesforce|hubspot|folk|attio|apollo --database-url <appUrl> [--org org_demo] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--confirm-ambiguous-matches] [--companies ... --people ... --deals ...]',
+        'import --source salesforce|hubspot|folk|attio|apollo|generic (--api-url <url> --token <token> | --database-url <appUrl>) [--org org_demo] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--date-format auto|iso|mdy|dmy] [--confirm-ambiguous-matches] [--preserve-custom-schema] [--owner-map file.json] [--pipeline-map file.json] [--stage-map file.json] [--reconciliation-out file.json] [--companies ... --people ... --deals ... --activities ... --lists ...]',
+        'import status <jobId> [--api-url <url>] [--token <token>] [--reconciliation-out file.json]',
+        'import rollback <jobId> [--force] [--force-skip-modified] [--dry-run] [--api-url <url>] [--token <token>]',
         'validate <pack.json>',
         'plan <pack.json> [--prune]',
         'apply <pack.json> --dry-run=false',

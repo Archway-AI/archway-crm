@@ -31,6 +31,7 @@ import type {
 function mergeDeal(prev: PreparedDeal, next: PreparedDeal): PreparedDeal {
   return {
     source_row_index: prev.source_row_index,
+    source_row_number: prev.source_row_number ?? next.source_row_number ?? null,
     title: next.title || prev.title,
     pipeline_slug: next.has_pipeline
       ? next.pipeline_slug
@@ -54,6 +55,7 @@ function mergeDeal(prev: PreparedDeal, next: PreparedDeal): PreparedDeal {
     secondaryCompanyIds: mergeUniqueIds(prev.secondaryCompanyIds, next.secondaryCompanyIds),
     person_id: next.person_id ?? prev.person_id,
     secondaryPersonIds: mergeUniqueIds(prev.secondaryPersonIds, next.secondaryPersonIds),
+    owner_id: next.owner_id ?? prev.owner_id ?? null,
     ext_id: next.ext_id ?? prev.ext_id,
     has_pipeline: prev.has_pipeline || next.has_pipeline,
     has_stage: prev.has_stage || next.has_stage,
@@ -162,6 +164,17 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       warnings.push(
         `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for deal "${title}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
       );
+      const dealExtForOrphan = mergeObj(d.external_refs, undefined)[extRefKey];
+      for (const unresolvedCid of unresolvedAssocCompanyIds) {
+        txCtx.orphanedAssociations?.push({
+          entity_type: 'deal',
+          source_row_number: typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1,
+          source_external_id: typeof dealExtForOrphan === 'string' ? dealExtForOrphan : null,
+          target_entity_type: 'company',
+          target_ref: unresolvedCid,
+          reason: `Unresolved associated company ID "${unresolvedCid}" on deal "${title}"`,
+        });
+      }
     }
 
     const resolvedAssocPersonIds: string[] = [];
@@ -183,6 +196,17 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       warnings.push(
         `${input.source}: unresolved associated contact ID(s) "${unresolvedAssocPersonIds.join(', ')}" for deal "${title}" (additional_associations_unlinked=${unresolvedAssocPersonIds.length})`,
       );
+      const dealExtForOrphan = mergeObj(d.external_refs, undefined)[extRefKey];
+      for (const unresolvedPid of unresolvedAssocPersonIds) {
+        txCtx.orphanedAssociations?.push({
+          entity_type: 'deal',
+          source_row_number: typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1,
+          source_external_id: typeof dealExtForOrphan === 'string' ? dealExtForOrphan : null,
+          target_entity_type: 'person',
+          target_ref: unresolvedPid,
+          reason: `Unresolved associated contact ID "${unresolvedPid}" on deal "${title}"`,
+        });
+      }
     }
 
     const compDom = normalizeDomain(d.company_domain);
@@ -252,6 +276,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
     const rawStatus = d.status === 'won' || d.status === 'lost' ? d.status : (d.status === 'open' ? 'open' : null);
     const prepared: PreparedDeal = {
       source_row_index: rowIdx,
+      source_row_number: typeof d.source_row_number === 'number' ? d.source_row_number : rowIdx + 1,
       title,
       pipeline_slug: typeof d.pipeline_slug === 'string' && d.pipeline_slug.trim() ? d.pipeline_slug.trim() : null,
       stage_slug: hasStage && typeof d.stage_slug === 'string' ? d.stage_slug : null,
@@ -271,6 +296,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       secondaryCompanyIds,
       person_id: personId,
       secondaryPersonIds,
+      owner_id: typeof d.owner_id === 'string' && d.owner_id.trim() ? d.owner_id.trim() : null,
       ext_id: extId,
       has_pipeline: hasPipeline,
       has_stage: hasStage,
@@ -466,6 +492,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
 
     dedupedDeals.set(`ext:${extId}`, {
       source_row_index: Math.min(...group.map((r) => r.source_row_index)),
+      source_row_number: group.find((r) => r.source_row_number != null)?.source_row_number ?? null,
       title: distinctTitles[0] ?? group[0]!.title,
       pipeline_slug: pipelineSource?.pipeline_slug ?? group.find((r) => r.pipeline_slug)?.pipeline_slug ?? null,
       stage_slug: stageSource?.stage_slug ?? null,
@@ -485,6 +512,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       secondaryCompanyIds: allCompanyIds.slice(1),
       person_id: allPersonIds[0] ?? null,
       secondaryPersonIds: allPersonIds.slice(1),
+      owner_id: group.find((r) => r.owner_id)?.owner_id ?? null,
       ext_id: extId,
       has_pipeline: Boolean(pipelineSource),
       has_stage: Boolean(stageSource),
@@ -514,14 +542,16 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
           `SELECT id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency,
                   probability_bps, close_date::text,
                   CASE WHEN won_at IS NOT NULL THEN to_char(won_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') ELSE NULL END AS won_date,
-                  company_id, primary_person_id,
+                  won_at::text,
+                  company_id, primary_person_id, owner_id,
                   custom_fields->'external_refs'->>$1 AS ext_id,
                   CASE
                     WHEN jsonb_typeof(custom_fields->'external_refs') = 'object'
                       AND custom_fields->'external_refs' <> '{}'::jsonb
                     THEN custom_fields->'external_refs'
                     ELSE NULL
-                  END AS external_refs
+                  END AS external_refs,
+                  custom_fields
            FROM public.crm_deals
            WHERE archived_at IS NULL
              AND (
@@ -540,6 +570,9 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       const list = existingDealByExtId.get(row.ext_id) ?? [];
       list.push(row);
       existingDealByExtId.set(row.ext_id, list);
+      if (txCtx.dealIdByExtId && !txCtx.dealIdByExtId.has(row.ext_id)) {
+        txCtx.dealIdByExtId.set(row.ext_id, row.id);
+      }
     }
     const ctKey = `${row.company_id ?? ''}::${row.title.toLowerCase()}`;
     const ctList = existingDealsByCompanyTitle.get(ctKey) ?? [];
@@ -943,6 +976,14 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
   dealsUpdated = resolvedUpdates.length;
   dealsCreated = resolvedInserts.length;
 
+  if (dryRun) {
+    resolvedInserts.forEach((x, idx) => {
+      if (x.deal.ext_id && txCtx.dryDealKeyByExtId) {
+        txCtx.dryDealKeyByExtId.set(x.deal.ext_id, `dry_deal:${idx}`);
+      }
+    });
+  }
+
   if (!dryRun) {
     if (resolvedUpdates.length > 0) {
       const res = await client.query<{
@@ -958,6 +999,8 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         close_date: string | null;
         company_id: string | null;
         primary_person_id: string | null;
+        ext_id: string | null;
+        updated_at: string;
       }>(
         `UPDATE public.crm_deals AS d
          SET title = COALESCE(NULLIF(u.title, ''), d.title),
@@ -982,6 +1025,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
              close_date = COALESCE(u.close_date, d.close_date),
              company_id = COALESCE(u.company_id, d.company_id),
              primary_person_id = COALESCE(u.person_id, d.primary_person_id),
+             owner_id = COALESCE(u.owner_id, d.owner_id),
              stage_entered_at = CASE WHEN u.stage_changed THEN now() ELSE d.stage_entered_at END,
              custom_fields = CASE
                WHEN u.custom_fields ? 'external_refs' THEN
@@ -995,10 +1039,10 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
              END,
              updated_at = now()
          FROM unnest(
-           $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::jsonb[], $13::text[], $14::boolean[]
-         ) AS u(id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, custom_fields, forecast_category, stage_changed)
+           $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::jsonb[], $13::text[], $14::boolean[], $15::text[]
+         ) AS u(id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, custom_fields, forecast_category, stage_changed, owner_id)
          WHERE d.id = u.id
-         RETURNING d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.forecast_category, d.amount_cents::text, d.currency, d.probability_bps, d.close_date::text, d.company_id, d.primary_person_id`,
+         RETURNING d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.forecast_category, d.amount_cents::text, d.currency, d.probability_bps, d.close_date::text, d.company_id, d.primary_person_id, d.custom_fields->'external_refs'->>$16 AS ext_id, d.updated_at::text`,
         [
           resolvedUpdates.map((x) => x.existing.id),
           resolvedUpdates.map((x) => x.deal.title),
@@ -1014,12 +1058,40 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
           resolvedUpdates.map((x) => JSON.stringify(x.deal.custom_fields)),
           resolvedUpdates.map((x) => x.nextForecastCategory),
           resolvedUpdates.map((x) => x.stageChanged),
+          resolvedUpdates.map((x) => x.deal.owner_id ?? null),
+          extRefKey,
         ],
       );
       const afterById = new Map(res.rows.map((r) => [r.id, r]));
       for (const x of resolvedUpdates) {
         const after = afterById.get(x.existing.id);
         if (!after) continue;
+        if (after.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(after.ext_id, after.id);
+        if (x.deal.ext_id && txCtx.dealIdByExtId) txCtx.dealIdByExtId.set(x.deal.ext_id, after.id);
+        txCtx.jobItems?.push({
+          entityType: 'deal',
+          action: 'updated',
+          recordId: after.id,
+          sourceRowNumber: x.deal.source_row_number ?? null,
+          sourceExternalId: x.deal.ext_id ?? after.ext_id ?? null,
+          beforeSnapshot: {
+            title: x.existing.title,
+            pipeline_slug: x.existing.pipeline_slug,
+            stage_slug: x.existing.stage_slug,
+            status: x.existing.status,
+            won_at: x.existing.won_at ?? null,
+            forecast_category: x.existing.forecast_category,
+            amount_cents: Number(x.existing.amount_cents),
+            currency: x.existing.currency,
+            probability_bps: Number(x.existing.probability_bps),
+            close_date: x.existing.close_date,
+            company_id: x.existing.company_id,
+            primary_person_id: x.existing.primary_person_id,
+            owner_id: x.existing.owner_id ?? null,
+            custom_fields: x.existing.custom_fields ?? {},
+          },
+          recordUpdatedAtAfter: after.updated_at,
+        });
         for (const secCompanyId of x.deal.secondaryCompanyIds) {
           if (secCompanyId === after.company_id) continue;
           queueSecondaryLink(txCtx, {
@@ -1095,6 +1167,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         close_date: string | null;
         company_id: string | null;
         primary_person_id: string | null;
+        updated_at: string;
       }>(
         `INSERT INTO public.crm_deals
           (org_id, title, pipeline_slug, stage_slug, status, won_at, forecast_category, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
@@ -1104,7 +1177,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
          FROM unnest(
            $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::smallint[], $9::date[], $10::uuid[], $11::uuid[], $12::text[], $13::jsonb[], $14::text[]
          ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, person_id, owner_id, custom_fields, forecast_category)
-         RETURNING id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency, probability_bps, close_date::text, company_id, primary_person_id`,
+         RETURNING id, title, pipeline_slug, stage_slug, status, forecast_category, amount_cents::text, currency, probability_bps, close_date::text, company_id, primary_person_id, updated_at::text`,
         [
           ctx.orgId,
           resolvedInserts.map((x) => x.deal.title),
@@ -1117,7 +1190,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
           resolvedInserts.map((x) => x.deal.close_date),
           resolvedInserts.map((x) => x.deal.company_id),
           resolvedInserts.map((x) => x.deal.person_id),
-          resolvedInserts.map(() => migCtx.actorId),
+          resolvedInserts.map((x) => x.deal.owner_id ?? migCtx.actorId),
           resolvedInserts.map((x) => JSON.stringify(x.deal.custom_fields)),
           resolvedInserts.map((x) => x.forecastCategory),
         ],
@@ -1125,6 +1198,18 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
       res.rows.forEach((r, idx) => {
         txCtx.netInsertedRecords += 1;
         const srcDeal = resolvedInserts[idx]?.deal;
+        if (srcDeal?.ext_id && txCtx.dealIdByExtId) {
+          txCtx.dealIdByExtId.set(srcDeal.ext_id, r.id);
+        }
+        txCtx.jobItems?.push({
+          entityType: 'deal',
+          action: 'created',
+          recordId: r.id,
+          sourceRowNumber: srcDeal?.source_row_number ?? null,
+          sourceExternalId: srcDeal?.ext_id ?? null,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: r.updated_at,
+        });
         if (srcDeal) {
           for (const secCompanyId of srcDeal.secondaryCompanyIds) {
             if (secCompanyId === r.company_id) continue;

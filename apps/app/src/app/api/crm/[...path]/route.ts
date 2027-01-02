@@ -158,7 +158,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       (joined === 'events/stream' && req.method === 'GET') ||
       (joined === 'agent/ask/stream' && req.method === 'POST');
     const forwardedHeaders: Record<string, string> = {};
-    for (const headerName of ['idempotency-key', 'x-idempotency-key', 'if-match'] as const) {
+    for (const headerName of ['idempotency-key', 'x-idempotency-key', 'if-match', 'x-archway-warrant'] as const) {
       const value = req.headers.get(headerName);
       if (value && value.trim()) {
         forwardedHeaders[headerName] = value.trim();
@@ -251,7 +251,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health')
+          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined.startsWith('bulk/csv/manifests/') || joined === 'migrations/jobs' || joined.startsWith('migrations/jobs/') || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health')
             ? {'Cache-Control':'no-store'}
             : {}) },
       });

@@ -119,6 +119,7 @@ import {
   computeRestIdempotencyDigest,
   CrmBuyerEffectOutboxRepository,
   CrmCoordinationRepository,
+  CrmMigrationV2Repository,
   CrmDealRoomRepository,
   CrmDomainError,
   CrmEnterpriseRepository,
@@ -321,6 +322,7 @@ import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-
 import { registerCsvExportRoutes } from './routes-export.js';
 import { registerOpsHealthRoutes } from './routes-ops-health.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
+import { registerMigrationV2Routes } from './routes-migrations-v2.js';
 import { classifyMailDeliveryResult, type ClassifiedMailDelivery } from './delivery-status.js';
 import {
   assertMergeAllowed,
@@ -446,7 +448,7 @@ export interface CrmApiConfig {
 const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
 const LARGE_BODY_LIMIT_BYTES = LARGE_CSV_BODY_LIMIT_BYTES;
 const LARGE_BODY_ROUTE_RE =
-  /^\/v1\/(?:objects\/[^/]+\/records\/[^/]+\/documents(?:\/upload)?|public\/quotes\/[^/]+\/documents|bulk\/(?:csv(?:\/chunked)?|jobs)|import\/migrate)$/;
+  /^\/v1\/(?:objects\/[^/]+\/records\/[^/]+\/documents(?:\/upload)?|public\/quotes\/[^/]+\/documents|bulk\/(?:csv(?:\/chunked)?|jobs)|import\/migrate|migrations\/jobs\/[^/]+\/chunks)$/;
 const MCP_READ_ONLY_RPC_METHODS = new Set([
   'initialize',
   'notifications/initialized',
@@ -14164,6 +14166,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
   });
 
   registerCsvExportRoutes(app, { repo: cfg.repo, resolveActorPolicy });
+  registerMigrationV2Routes(app, {
+    repo: cfg.repo,
+    migrationsV2: new CrmMigrationV2Repository(cfg.repo.pool, cfg.repo),
+    events,
+    ledger: effectiveLedger,
+    isLocalLedger: Boolean(localLedger && !cfg.ledger),
+  });
   registerOpsHealthRoutes(app, {
     pool: cfg.repo.pool,
     buyerEffectOutbox,
