@@ -22,6 +22,8 @@ const HOSTED_OPENAPI_URL = 'https://api.crm.archwayai.com';
 const LOCAL_OPENAPI_URL = 'http://127.0.0.1:4201';
 
 const DOCKER_VERIFICATION = {
+  receipt_kind: 'commit_pinned_execution_receipt',
+  host_label: 'archwayai-mac-studio',
   measured_at_utc: '2027-01-01T21:41:40Z..22:12:12Z',
   commit: '7cf01de9c7a4882ce3daebdebafa3b3ec8176e83',
   docker_engine: '29.10.2',
@@ -56,6 +58,35 @@ const DOCKER_VERIFICATION = {
     runtime_privilege_smoke: 'passed',
   },
   amd64_native_linux_host: 'pending_operator_gate',
+};
+
+const EVIDENCE_SEPARATION = {
+  source_inventory_fields: [
+    'version',
+    'migrations_count',
+    'migrations_sha256',
+    'migrations_range',
+    'rls_tenant_tables',
+    'public_tables',
+    'openapi',
+    'mcp',
+    'suites',
+    'module_lines',
+  ],
+  source_inventory_note:
+    'Static source inventory computed directly from checked-in SQL, TypeScript, script, and compiled dist artifacts at current HEAD. Inventory counts describe checked-in surface area and do not substitute for runtime execution receipts.',
+  execution_receipt_fields: ['docker_verification'],
+  execution_receipt_note:
+    'Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.',
+  ci_and_local_verification_scope: {
+    founder_suite:
+      'pnpm run verify:founder runs 60 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
+    browser_e2e_suite:
+      'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 14 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
+    release_gate:
+      'pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1',
+    live_third_party_provider_accounts: 'pending_operator_gate',
+  },
 };
 
 const PENDING_OPERATOR_GATES = [
@@ -267,6 +298,7 @@ export async function computeReleaseEvidence(root = DEFAULT_ROOT, { allowMissing
   return {
     evidence: {
       version: String(pkg.version),
+      evidence_separation: EVIDENCE_SEPARATION,
       migrations_count: migrations.migrations_count,
       migrations_sha256: migrations.migrations_sha256,
       migrations_range: migrations.migrations_range,
