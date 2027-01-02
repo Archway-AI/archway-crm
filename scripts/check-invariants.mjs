@@ -673,8 +673,6 @@ const DOC_EVIDENCE_PARITY_FILES = [
   'docs/LAUNCH-KIT.md',
 ];
 
-const HISTORICAL_RECEIPT_COMMIT_RE = /\b7cf01de(?:9c7a4882ce3daebdebafa3b3ec8176e83)?\b/i;
-
 export function checkDocEvidenceParity(root = ROOT) {
   const evidencePath = path.join(root, 'docs', 'RELEASE-EVIDENCE.json');
   if (!existsSync(evidencePath)) return [];
@@ -693,38 +691,65 @@ export function checkDocEvidenceParity(root = ROOT) {
   const mcpTotal = Number(evidence.mcp?.total_tools);
   const founderJourneys = Number(evidence.suites?.founder_journeys);
   const browserFlows = Number(evidence.suites?.browser_e2e_flows);
+  const rawReceiptCommit =
+    typeof evidence.docker_verification?.commit === 'string' &&
+    /^[0-9a-f]{7,40}$/i.test(evidence.docker_verification.commit.trim())
+      ? evidence.docker_verification.commit.trim()
+      : '7cf01de';
+  const shortReceiptCommit = rawReceiptCommit.slice(0, 7);
+  const receiptCommitSuffix = rawReceiptCommit.slice(7);
+  const historicalReceiptCommitRe = receiptCommitSuffix
+    ? new RegExp(`\\b${shortReceiptCommit}(?:${receiptCommitSuffix})?\\b`, 'i')
+    : new RegExp(`\\b${shortReceiptCommit}\\b`, 'i');
   const legacyDigest =
     typeof evidence.docker_verification?.migrations_sha256 === 'string' &&
     evidence.docker_verification.migrations_sha256 !== migrationsSha
       ? evidence.docker_verification.migrations_sha256
       : '9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b';
 
-  const stalePatterns = [
-    ...(migrationsCount !== 38
-      ? [
-          {
-            label: 'stale migration count (38)',
-            re: /(?:\b38`?\s*(?:-file\b|(?:forward-only\s+|numbered\s+)?(?:SQL\s+)?migrations?\b)|migrations?\s+`?0001`?\s+(?:through|to|\.\.)\s+`?0038`?)/i,
-          },
-        ]
-      : []),
-    ...(rlsTables !== 103
-      ? [
-          {
-            label: 'stale FORCE RLS table count (103)',
-            re: /\b103`?\s+(?:`?(?:FORCE\s+ROW\s+LEVEL\s+SECURITY|FORCE\s+RLS|forced-RLS)`?\s+)?(?:tenant\s+)?(?:crm_\*\s+)?tables?\b/i,
-          },
-        ]
-      : []),
-    ...(legacyDigest && legacyDigest !== migrationsSha
-      ? [
-          {
-            label: `stale legacy migration digest (${legacyDigest.slice(0, 12)}...)`,
-            re: new RegExp(legacyDigest, 'i'),
-          },
-        ]
-      : []),
-  ];
+  const stalePatterns = [];
+  if (Number.isInteger(migrationsCount) && migrationsCount > 38) {
+    for (let n = 38; n < migrationsCount; n += 1) {
+      const padded = String(n).padStart(4, '0');
+      stalePatterns.push({
+        label: `stale migration count (${n})`,
+        re: new RegExp(
+          `(?:\\b${n}\`?(?:-file\\b|\\s+(?:forward-only\\s+|numbered\\s+)?(?:SQL\\s+)?migrations?\\b)|\\bmigrations?\\s+\\(?\`?0001\`?(?:\\s+(?:through|to)\\s+|\\s*\\.\\.\\s*)\`?${padded}\\b\`?)`,
+          'i',
+        ),
+      });
+    }
+  }
+  if (rlsTables !== 103) {
+    stalePatterns.push({
+      label: 'stale FORCE RLS table count (103)',
+      re: /\b103`?\s+(?:`?(?:FORCE\s+ROW\s+LEVEL\s+SECURITY|FORCE\s+RLS|forced-RLS)`?\s+)?(?:tenant\s+)?(?:crm_\*\s+)?tables?\b/i,
+    });
+  }
+  if (Number.isInteger(mcpTotal) && mcpTotal > 94) {
+    stalePatterns.push({
+      label: 'stale MCP tool count (94)',
+      re: /\b94(?:\/94)?`?(?:-tool\b|\s+(?:Zod-derived\s+)?(?:MCP\s+)?tools?\b|\s+tool\s+schemas?\b|\s+Zod-derived\b)/i,
+    });
+  }
+  if (Number.isInteger(founderJourneys) && founderJourneys > 60) {
+    stalePatterns.push({
+      label: 'stale founder journey count (60)',
+      re: /\b60`?(?:-journey\b|\s+(?:live\s+)?(?:PostgreSQL\s+18(?:\.\d+)?\s+)?(?:founder\s+)?journeys?\b)/i,
+    });
+  }
+  if (Number.isInteger(browserFlows) && browserFlows > 14) {
+    stalePatterns.push({
+      label: 'stale browser E2E flow count (14)',
+      re: /\b14`?(?:-flow\b|(?:\s+(?:production-backed|headless|Playwright|Chromium|browser|E2E|end-to-end|operator|and|buyer))*\s+flows?\b)/i,
+    });
+  }
+  if (legacyDigest && legacyDigest !== migrationsSha) {
+    stalePatterns.push({
+      label: `stale legacy migration digest (${legacyDigest.slice(0, 12)}...)`,
+      re: new RegExp(legacyDigest, 'i'),
+    });
+  }
 
   const scanFiles = [...DOC_EVIDENCE_PARITY_FILES, ...(existsSync(path.join(root, 'SECURITY.md')) ? ['SECURITY.md'] : [])];
   for (const relPath of scanFiles) {
@@ -734,11 +759,11 @@ export function checkDocEvidenceParity(root = ROOT) {
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      if (HISTORICAL_RECEIPT_COMMIT_RE.test(line)) continue;
+      if (historicalReceiptCommitRe.test(line)) continue;
       for (const pat of stalePatterns) {
         if (pat.re.test(line)) {
           errors.push(
-            `[doc-evidence-parity] ${relPath}:${i + 1} contains ${pat.label} outside a commit-pinned historical receipt. Update it to match docs/RELEASE-EVIDENCE.json (${migrationsCount} migrations, ${rlsTables} FORCE RLS tables, digest ${migrationsSha}).`,
+            `[doc-evidence-parity] ${relPath}:${i + 1} contains ${pat.label} outside a commit-pinned historical receipt. Update it to match docs/RELEASE-EVIDENCE.json (${migrationsCount} migrations, ${rlsTables} FORCE RLS tables, ${mcpTotal} MCP tools, ${founderJourneys} journeys, ${browserFlows} flows, digest ${migrationsSha}).`,
           );
         }
       }

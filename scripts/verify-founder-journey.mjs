@@ -9705,7 +9705,7 @@ async function main() {
         assert.equal(llmsRes.status, 200);
         assert.match(llmsRes.text, /FORCE RLS \(111 tables\)/);
 
-        return `Resend retry=2/SES dead_letter=1+crash safe+confirm-sent RBAC, GCal+M365 pending!=Join link, OpenAPI 111/40 (${strictV1Ops} strict /v1 ops)`;
+        return `Resend retry=2/SES dead_letter=1+crash safe+confirm-sent RBAC, GCal+M365 pending!=Join link, OpenAPI 111/41 (${strictV1Ops} strict /v1 ops)`;
       } finally {
         delete process.env[gcalEnvKey];
         delete process.env[m365EnvKey];
@@ -13692,6 +13692,7 @@ async function main() {
           )
         ).rows[0];
         assert.match(probeDbRow.probe_token_hash, /^[0-9a-f]{64}$/);
+        assert.ok(typeof rawProbeToken === 'string' && rawProbeToken.length >= 16, 'Expected non-empty X-Archway-Reply-Probe header');
         assert.equal(probeDbRow.checks_txt.includes(rawProbeToken), false);
 
         const inboundProbe = await j62Http('POST', '/v1/mail/inbound/reply', {
