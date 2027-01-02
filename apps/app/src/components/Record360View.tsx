@@ -1305,7 +1305,7 @@ export function Record360View({
                Book a time
             </button>}
             {(slug === 'company' || slug === 'deal') && (
-              <BuyerRoomAction slug={slug} placement="menu" disabled={mintingPortal} onClick={() => void handleMintAbmRoom()} />
+              <BuyerRoomAction placement="menu" disabled={mintingPortal} onClick={() => void handleMintAbmRoom()} />
             )}
             {slug === 'deal' && Boolean(record.is_rotting) && (
               <StaleDealRescueButton
@@ -1408,7 +1408,7 @@ export function Record360View({
           {!showIssuedLink ? <>
             <p>The previous link stays active. Create a new link to share it.</p>
             {linkKind === 'room' ? (
-              <BuyerRoomAction slug={slug} placement="panel" disabled={mintingPortal} onClick={() => void handleMintAbmRoom()} />
+              <BuyerRoomAction placement="panel" disabled={mintingPortal} onClick={() => void handleMintAbmRoom()} />
             ) : (
               <Button variant="secondary" disabled={mintingPortal} onClick={() =>
                 void handleMintPortalLink({kind:'booking_link', label:`Booking link for ${title}`, targetObjectSlug:slug, targetRecordId:recordId})}>

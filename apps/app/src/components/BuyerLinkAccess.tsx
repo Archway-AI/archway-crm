@@ -3,20 +3,16 @@ import { Button } from '@archwayai/ui/ui';
 import { formatShortDate } from '@/lib/format';
 import { Notice } from './Notice';
 
-export function buyerRoomChanges(slug: string) {
-  const deal = slug === 'company' ? 'create a deal and ' : '';
-  return `When you create a room, CRM may ${deal}add milestones. If CRM creates a quote, it replaces the deal amount with the quote total and sets the deal currency to USD.`;
-}
+export const buyerRoomChanges = 'When you create a room, CRM may add milestones. It does not create a deal or a quote, and it does not change the deal amount or currency.';
 
-export function BuyerRoomAction({ slug, placement, disabled, onClick }: {
-  slug: string;
+export function BuyerRoomAction({ placement, disabled, onClick }: {
   placement: 'menu' | 'panel';
   disabled: boolean;
   onClick: () => void;
 }) {
   const changesId = useId();
   return <>
-    <p className="crm-help" id={changesId}>{buyerRoomChanges(slug)}</p>
+    <p className="crm-help" id={changesId}>{buyerRoomChanges}</p>
     {placement === 'menu' ? (
       <button type="button" className="crm-menu-item" aria-describedby={changesId} disabled={disabled} onClick={onClick}>
         Share buyer room

@@ -44,7 +44,7 @@ test('Deal drafts explain the effect of saving and link access', () => {
   const draft = render(CpqQuoteBuilder, props);
   assert.match(draft, /Update deal amount and currency when saving draft/);
   assert.match(draft, /Saving keeps the deal amount unchanged unless checked above/);
-  assert.match(draft, /Earlier links still show their original quote/);
+  assert.match(draft, /Earlier links still show their original quote until they expire or are revoked/);
   const total = draft.split('<strong>Total</strong>')[1]?.split('</section>')[0];
   assert.match(total, /<strong aria-live="polite">Total unavailable<\/strong>/);
   assert.doesNotMatch(total, /At list price|Discount|\$12,000/);
@@ -262,25 +262,64 @@ for (const slug of ['deal', 'company']) {
   });
 }
 
+const roomChanges = 'When you create a room, CRM may add milestones. It does not create a deal or a quote, and it does not change the deal amount or currency.';
+const untrueRoomClaims = /create a deal and|If CRM creates a quote|replaces the deal amount|USD/;
+
 test('Buyer links use a visible description before either room action', () => {
   const { BuyerRoomAction } = require('../src/components/BuyerLinkAccess.tsx');
   for (const [placement, label] of [['menu', 'Share buyer room'], ['panel', 'Create buyer room']]) {
-    for (const slug of ['company', 'deal']) {
-      for (const disabled of [false, true]) {
-        const html = render(BuyerRoomAction, { slug, placement, disabled, onClick: () => assert.fail('Unexpected action') });
-        const description = html.match(/<p[^>]* id="([^"]+)"[^>]*>([^<]+)<\/p>/);
-        const button = html.match(/<button\b([^>]*)>([^<]+)<\/button>/);
-        assert.ok(description && button && description.index < button.index);
-        assert.ok(button[1].includes(`aria-describedby="${description[1]}"`));
-        assert.equal(button[2], label);
-        assert.equal(button[1].includes('disabled='), disabled);
-        assert.equal(description[2].includes('create a deal'), slug === 'company');
-        assert.match(description[2], /CRM may (?:create a deal and )?add milestones\./);
-        assert.match(description[2], /If CRM creates a quote, it replaces the deal amount with the quote total and sets the deal currency to USD\./);
-      }
+    for (const disabled of [false, true]) {
+      const html = render(BuyerRoomAction, { placement, disabled, onClick: () => assert.fail('Unexpected action') });
+      const description = html.match(/<p[^>]* id="([^"]+)"[^>]*>([^<]+)<\/p>/);
+      const button = html.match(/<button\b([^>]*)>([^<]+)<\/button>/);
+      assert.ok(description && button && description.index < button.index);
+      assert.ok(button[1].includes(`aria-describedby="${description[1]}"`));
+      assert.equal(button[2], label);
+      assert.equal(button[1].includes('disabled='), disabled);
+      assert.equal(description[2], roomChanges);
+      assert.doesNotMatch(description[2], untrueRoomClaims);
     }
   }
 });
+
+for (const [slug, row] of [
+  ['company', { id: 'c1', name: 'Sample Company' }],
+  ['deal', { id: 'd1', title: 'Sample deal', status: 'open' }],
+]) {
+  test('Bulk buyer room review for a ' + slug + ' says what creating a room changes', (t) => {
+    const { AppRouterContext } = require('next/dist/shared/lib/app-router-context.shared-runtime.js');
+    const { SearchParamsContext } = require('next/dist/shared/lib/hooks-client-context.shared-runtime.js');
+    const { DirectoryView } = require('../src/components/DirectoryView.tsx');
+    // Static HTML drops event handlers. Select the row and open the review from the real elements.
+    const runtime = require('react/jsx-runtime');
+    const jsx = runtime.jsx;
+    let selected = false;
+    let opened = false;
+    let review;
+    t.mock.method(runtime, 'jsx', (type, props, key) => {
+      if (!selected && props['aria-label'] === 'Select all ' + slug) {
+        selected = true;
+        props.onCheckedChange();
+      }
+      if (!opened && type === 'button' && props.children === 'Create buyer rooms') {
+        opened = true;
+        props.onClick();
+      }
+      if (type === 'p' && String(props.children).startsWith('Create rooms for')) review = props.children;
+      return jsx(type, props, key);
+    });
+    const view = createElement(DirectoryView, {
+      activeSlug: slug, objects: [{ slug, singular_name: slug, plural_name: slug, kind: 'standard', fields: [] }],
+      lists: [], initialRows: [row], initialQuery: '', initialChips: [], initialFilterAst: null, dataSource: 'live',
+    });
+    renderToStaticMarkup(createElement(AppRouterContext.Provider, { value: {} },
+      createElement(SearchParamsContext.Provider, { value: new URLSearchParams() }, view)));
+    assert.equal(review, 'Create rooms for up to five selected records with an existing open quote. '
+      + 'Records without a quote or already closed are skipped without changing deal values. '
+      + roomChanges + ' Anyone with a link can read the quote and may be able to view shared files, sign and pay.');
+    assert.doesNotMatch(review, untrueRoomClaims);
+  });
+}
 
 test('Buyer links use the returned expiry and describe access', () => {
   const { BuyerLinkAccess } = require('../src/components/BuyerLinkAccess.tsx');

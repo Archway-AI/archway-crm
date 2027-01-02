@@ -4732,7 +4732,7 @@ function Directory({
                 {(activeSlug === 'company' || activeSlug === 'deal') && (
                   <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy || !selectedRows.length} onClick={() => setBulkReview({
                     title: 'Create buyer room links?',
-                    description: `Create rooms for up to five selected records with an existing open quote. Records without a quote or already closed are skipped without changing deal values. ${buyerRoomChanges(activeSlug)} Anyone with a link can read the quote and may be able to view shared files, sign and pay.`,
+                    description: `Create rooms for up to five selected records with an existing open quote. Records without a quote or already closed are skipped without changing deal values. ${buyerRoomChanges} Anyone with a link can read the quote and may be able to view shared files, sign and pay.`,
                     confirm: 'Create links',
                     entries: previewSelectedRows(5),
                     submit: runBulkCreateAbmRooms,
