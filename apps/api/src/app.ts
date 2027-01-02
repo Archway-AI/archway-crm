@@ -14171,6 +14171,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     migrationsV2: new CrmMigrationV2Repository(cfg.repo.pool, cfg.repo),
     events,
     ledger: effectiveLedger,
+    isLocalLedger: Boolean(localLedger && !cfg.ledger),
   });
   registerOpsHealthRoutes(app, {
     pool: cfg.repo.pool,

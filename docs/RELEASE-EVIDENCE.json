@@ -40,9 +40,9 @@
     "mcp_rpc_2xx_operations": 0,
     "ok_only_2xx_operations": 0,
     "ok_envelope_2xx_operations": 0,
-    "hosted_raw_bytes": 435479,
+    "hosted_raw_bytes": 435617,
     "hosted_gzip_bytes": 51344,
-    "local_raw_bytes": 435407,
+    "local_raw_bytes": 435545,
     "local_gzip_bytes": 51320
   },
   "mcp": {
@@ -60,7 +60,7 @@
     "browser_e2e_lines": 3711
   },
   "module_lines": {
-    "app.ts": 14217,
+    "app.ts": 14218,
     "repository.ts": 9552,
     "route.ts": 4429,
     "phase4.ts": 126

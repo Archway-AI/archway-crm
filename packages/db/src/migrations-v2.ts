@@ -34,7 +34,6 @@ import {
   type ActorContext,
   type CrmRepository,
   type ImportManifestRecord,
-  type ImportManifestRowRecord,
 } from './repository.js';
 import {
   countActiveRecordsTx,
@@ -1927,8 +1926,16 @@ function buildReconciliationFromExecution(input: {
   };
 }
 
+function neutralizeCsvFormulaCell(raw: string): string {
+  const cleaned = raw.replace(/^[\u0000-\u0008\u000B\u000C\u000E-\u001F]+/, '');
+  if (/^[=+\-@\t\r]/.test(cleaned) || /^\s+[=+\-@]/.test(cleaned)) {
+    return `'${cleaned}`;
+  }
+  return cleaned;
+}
+
 function csvEscapeCell(val: unknown): string {
-  const s = val === null || val === undefined ? '' : String(val);
+  const s = neutralizeCsvFormulaCell(val === null || val === undefined ? '' : String(val));
   if (/[",\r\n]/.test(s)) return `"${s.replaceAll('"', '""')}"`;
   return s;
 }
@@ -3226,19 +3233,38 @@ export async function rollbackImportManifest(
       };
     }
 
-    const rowsRes = await client.query<ImportManifestRowRecord>(
-      `SELECT org_id, manifest_id, source_row_number, chunk_index, disposition, record_id,
-              unique_value, error_code, error_message, before_snapshot_json,
-              record_updated_at_after::text, reverted_at::text, created_at::text
+    interface AggregatedManifestRecord {
+      record_id: string;
+      was_created: boolean;
+      latest_updated_at_after: string | null;
+      latest_source_row_number: number;
+      source_row_numbers: number[];
+      earliest_before_snapshot_json: Record<string, unknown> | null;
+    }
+
+    const rowsRes = await client.query<AggregatedManifestRecord>(
+      `SELECT
+         record_id,
+         bool_or(disposition = 'created') AS was_created,
+         MAX(record_updated_at_after)::text AS latest_updated_at_after,
+         MAX(source_row_number)::int AS latest_source_row_number,
+         array_agg(source_row_number ORDER BY source_row_number ASC) AS source_row_numbers,
+         (
+           array_agg(
+             before_snapshot_json
+             ORDER BY COALESCE(record_updated_at_after, created_at) ASC, created_at ASC, source_row_number ASC
+           ) FILTER (WHERE disposition = 'updated' AND before_snapshot_json IS NOT NULL)
+         )[1] AS earliest_before_snapshot_json
        FROM public.crm_import_manifest_rows
        WHERE manifest_id = $1::uuid
          AND reverted_at IS NULL
          AND disposition IN ('created', 'updated')
          AND record_id IS NOT NULL
-       ORDER BY source_row_number DESC`,
+       GROUP BY record_id
+       ORDER BY MAX(source_row_number) DESC`,
       [manifestId],
     );
-    const rows = rowsRes.rows;
+    const records = rowsRes.rows;
 
     const tableName =
       manifest.object_slug === 'company'
@@ -3257,11 +3283,11 @@ export async function rollbackImportManifest(
     const rawConflicts = await detectModifiedRecordsTx(
       client,
       tableName,
-      rows.map((r) => ({
-        itemId: String(r.source_row_number),
+      records.map((r) => ({
+        itemId: String(r.latest_source_row_number),
         entityType,
-        recordId: r.record_id!,
-        expectedUpdatedAt: r.record_updated_at_after ?? null,
+        recordId: r.record_id,
+        expectedUpdatedAt: r.latest_updated_at_after ?? null,
       })),
     );
     const conflicts = rawConflicts.map((c) => ({
@@ -3284,9 +3310,9 @@ export async function rollbackImportManifest(
       );
     }
 
-    const conflictedRows = new Set(conflicts.map((c) => c.source_row_number));
+    const conflictedRecordIds = new Set(conflicts.map((c) => c.record_id));
     const actionable =
-      !force && forceSkipModified ? rows.filter((r) => !conflictedRows.has(r.source_row_number)) : rows;
+      !force && forceSkipModified ? records.filter((r) => !conflictedRecordIds.has(r.record_id)) : records;
     const skippedModified = !force && forceSkipModified ? conflicts.length : 0;
 
     if (dryRun) {
@@ -3295,20 +3321,18 @@ export async function rollbackImportManifest(
         object_slug: manifest.object_slug,
         status: manifest.status,
         dry_run: true,
-        reverted_created: actionable.filter((r) => r.disposition === 'created').length,
-        reverted_updated: actionable.filter((r) => r.disposition === 'updated').length,
+        reverted_created: actionable.filter((r) => r.was_created).length,
+        reverted_updated: actionable.filter((r) => !r.was_created && Boolean(r.earliest_before_snapshot_json)).length,
         skipped_modified: skippedModified,
         preserved_suppressions_count: preservedSuppressionsCount,
         conflicts,
       };
     }
 
-    const createdIds = [
-      ...new Set(actionable.filter((r) => r.disposition === 'created').map((r) => r.record_id!)),
-    ];
+    const createdIds = actionable.filter((r) => r.was_created).map((r) => r.record_id);
     const updatedPairs = actionable
-      .filter((r) => r.disposition === 'updated' && r.before_snapshot_json)
-      .map((r) => ({ recordId: r.record_id!, snapshot: r.before_snapshot_json! }));
+      .filter((r) => !r.was_created && Boolean(r.earliest_before_snapshot_json))
+      .map((r) => ({ recordId: r.record_id, snapshot: r.earliest_before_snapshot_json! }));
 
     let revertedCreated = 0;
     let revertedUpdated = 0;
@@ -3339,12 +3363,13 @@ export async function rollbackImportManifest(
       revertedCreated = cRes.rows.length;
     }
 
-    if (actionable.length > 0) {
+    const actionableRowNumbers = actionable.flatMap((r) => r.source_row_numbers.map((n) => Number(n)));
+    if (actionableRowNumbers.length > 0) {
       await client.query(
         `UPDATE public.crm_import_manifest_rows
          SET reverted_at = now()
          WHERE manifest_id = $1::uuid AND source_row_number = ANY($2::integer[])`,
-        [manifestId, actionable.map((r) => r.source_row_number)],
+        [manifestId, actionableRowNumbers],
       );
     }
 

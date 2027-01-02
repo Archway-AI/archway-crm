@@ -30,6 +30,7 @@ export interface MigrationV2RoutesDeps {
   migrationsV2: CrmMigrationV2Repository;
   events: EventEmitterPort;
   ledger?: ActionLedgerPort;
+  isLocalLedger?: boolean;
 }
 
 interface VerifiedWarrant {
@@ -94,11 +95,11 @@ export function registerMigrationV2Routes(
   app: Hono<{ Variables: ApiVariables }>,
   deps: MigrationV2RoutesDeps,
 ): void {
-  const { migrationsV2, events, ledger } = deps;
+  const { migrationsV2, events, ledger, isLocalLedger } = deps;
 
-  const assertWritableRole = (actor: ActorContext, actionLabel: string): void => {
-    if (actor.role === 'read_only') {
-      throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot ${actionLabel}`);
+  const assertMigrationAdminRole = (actor: ActorContext, actionLabel: string): void => {
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', `Admin role is required to ${actionLabel}`);
     }
   };
 
@@ -180,39 +181,72 @@ export function registerMigrationV2Routes(
       );
     }
 
-    const approvalUrl = proposal.status === 'pending_approval' ? proposal.approvalUrl : undefined;
+    if (proposal.status === 'pending_approval') {
+      await events.emit(actor.orgId, 'crm_approval_requested', {
+        kind: spec.action,
+        target: spec.target,
+        action_id: proposal.actionId,
+        approval_url: proposal.approvalUrl,
+        occurred_at: new Date().toISOString(),
+      });
 
-    await events.emit(actor.orgId, 'crm_approval_requested', {
-      kind: spec.action,
-      target: spec.target,
-      action_id: proposal.actionId,
-      approval_url: approvalUrl,
-      occurred_at: new Date().toISOString(),
-    });
-
-    return {
-      allowed: false,
-      response: c.json(
-        {
-          ok: false,
-          governed: 'pending_approval' as const,
-          actionId: proposal.actionId,
-          approvalUrl,
-          error: {
-            code: 'APPROVAL_REQUIRED',
-            message: spec.message,
-            details: {
-              ...spec.details,
-              action: spec.action,
-              governed: 'pending_approval',
-              actionId: proposal.actionId,
-              approvalUrl,
-              requires_warrant: true,
+      return {
+        allowed: false,
+        response: c.json(
+          {
+            ok: false,
+            governed: 'pending_approval' as const,
+            actionId: proposal.actionId,
+            approvalUrl: proposal.approvalUrl,
+            error: {
+              code: 'APPROVAL_REQUIRED',
+              message: spec.message,
+              details: {
+                ...spec.details,
+                action: spec.action,
+                governed: 'pending_approval',
+                actionId: proposal.actionId,
+                approvalUrl: proposal.approvalUrl,
+                requires_warrant: true,
+              },
             },
           },
-        },
-        403,
-      ),
+          403,
+        ),
+      };
+    }
+
+    if (!proposal.warrantToken || !proposal.actionId) {
+      throw new CrmDomainError(403, 'APPROVAL_REQUIRED', spec.message, {
+        ...spec.details,
+        action: spec.action,
+        requires_warrant: true,
+      });
+    }
+
+    if (isLocalLedger) {
+      const verified = await ledger.verifyWarrant(proposal.warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
+      });
+      if (!verified.valid || !verified.actionId) {
+        throw new CrmDomainError(
+          403,
+          'INVALID_WARRANT',
+          verified.reason ?? spec.message,
+          { ...spec.details, action: spec.action, reason: verified.reason ?? 'invalid_warrant' },
+        );
+      }
+      return {
+        allowed: true,
+        warrant: { actionId: verified.actionId, warrantToken: proposal.warrantToken },
+      };
+    }
+
+    return {
+      allowed: true,
+      warrant: { actionId: proposal.actionId, warrantToken: proposal.warrantToken },
     };
   };
 
@@ -240,7 +274,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.post('/v1/migrations/jobs', async (c) => {
     const actor = c.get('actor');
-    assertWritableRole(actor, 'create migration jobs');
+    assertMigrationAdminRole(actor, 'create migration jobs');
     const parsed = createMigrationV2JobRequestSchema.parse(await readJsonObject(c));
     const job = await migrationsV2.createMigrationJob(actor, {
       source: parsed.source,
@@ -254,6 +288,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.get('/v1/migrations/jobs', async (c) => {
     const actor = c.get('actor');
+    assertMigrationAdminRole(actor, 'list migration jobs');
     const rawStatus = c.req.query('status')?.trim();
     const rawLimit = c.req.query('limit')?.trim();
 
@@ -288,6 +323,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.get('/v1/migrations/jobs/:id', async (c) => {
     const actor = c.get('actor');
+    assertMigrationAdminRole(actor, 'view migration jobs');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     c.header('cache-control', 'no-store');
     const detail = await migrationsV2.getMigrationJob(actor, jobId);
@@ -299,7 +335,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.post('/v1/migrations/jobs/:id/chunks', async (c) => {
     const actor = c.get('actor');
-    assertWritableRole(actor, 'stage migration chunks');
+    assertMigrationAdminRole(actor, 'stage migration chunks');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     const parsed = stageMigrationV2ChunkRequestSchema.parse(await readJsonObject(c));
     const out = await migrationsV2.stageMigrationChunk(actor, jobId, {
@@ -318,7 +354,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.post('/v1/migrations/jobs/:id/plan', async (c) => {
     const actor = c.get('actor');
-    assertWritableRole(actor, 'plan migration jobs');
+    assertMigrationAdminRole(actor, 'plan migration jobs');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     const parsed = planMigrationV2JobRequestSchema.parse(await readJsonObject(c, { allowEmpty: true }));
     const plan = await migrationsV2.planMigrationJob(actor, jobId, {
@@ -341,7 +377,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.post('/v1/migrations/jobs/:id/commit', async (c) => {
     const actor = c.get('actor');
-    assertWritableRole(actor, 'commit migration jobs');
+    assertMigrationAdminRole(actor, 'commit migration jobs');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     const parsed = commitMigrationV2JobRequestSchema.parse(await readJsonObject(c, { allowEmpty: true }));
 
@@ -392,6 +428,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.get('/v1/migrations/jobs/:id/reconciliation', async (c) => {
     const actor = c.get('actor');
+    assertMigrationAdminRole(actor, 'view migration reconciliation reports');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     const formatRaw = c.req.query('format')?.trim().toLowerCase() ?? 'json';
     if (formatRaw !== 'json' && formatRaw !== 'csv') {
@@ -419,7 +456,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.post('/v1/migrations/jobs/:id/rollback', async (c) => {
     const actor = c.get('actor');
-    assertWritableRole(actor, 'rollback migration jobs');
+    assertMigrationAdminRole(actor, 'rollback migration jobs');
     const jobId = assertUuidParam(c.req.param('id'), 'migration job id');
     const parsed = rollbackMigrationV2JobRequestSchema.parse(await readJsonObject(c, { allowEmpty: true }));
 
@@ -477,7 +514,7 @@ export function registerMigrationV2Routes(
   // =========================================================================
   app.post('/v1/bulk/csv/manifests/:id/rollback', async (c) => {
     const actor = c.get('actor');
-    assertWritableRole(actor, 'rollback CSV import manifests');
+    assertMigrationAdminRole(actor, 'rollback CSV import manifests');
     const manifestId = assertUuidParam(c.req.param('id'), 'import manifest id');
     const parsed = rollbackMigrationV2JobRequestSchema.parse(await readJsonObject(c, { allowEmpty: true }));
 

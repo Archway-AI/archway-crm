@@ -7,8 +7,11 @@ import {
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
   CrmRepository,
+  formatMigrationReconciliationCsv,
   withOrgRead,
+  withOrgTx,
 } from '@archwayai/crm-db';
+import { computeCanonicalInputDigest } from '@archwayai/crm-mcp';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
 
@@ -29,14 +32,31 @@ function createMockActionLedger() {
   let seq = 0;
   const warrants = new Map();
   const completed = [];
+  const state = { autoApproveNext: false };
   return {
     warrants,
     completed,
+    state,
     async propose(input) {
       seq += 1;
       const actionId = `act_w12a_${seq}`;
       const token = `war_v1_approved_${actionId}`;
-      warrants.set(token, { actionId, action: input.action, target: input.target, subject: input.subject });
+      const inputDigest = computeCanonicalInputDigest(input.input);
+      warrants.set(token, {
+        actionId,
+        action: input.action,
+        target: input.target,
+        subject: input.subject,
+        inputDigest,
+      });
+      if (state.autoApproveNext) {
+        state.autoApproveNext = false;
+        return {
+          status: 'approved',
+          actionId,
+          warrantToken: token,
+        };
+      }
       return {
         status: 'pending_approval',
         actionId,
@@ -52,7 +72,20 @@ function createMockActionLedger() {
       if (opts.target && rec.target !== opts.target) {
         return { valid: false, reason: `Expected target ${opts.target}, got ${rec.target}` };
       }
-      return { valid: true, actionId: rec.actionId, warrantToken: token };
+      if (opts.subject && rec.subject !== opts.subject) {
+        return { valid: false, reason: `Expected subject ${opts.subject}, got ${rec.subject}` };
+      }
+      if (opts.inputDigest && rec.inputDigest !== opts.inputDigest) {
+        return { valid: false, reason: `Expected inputDigest ${opts.inputDigest}, got ${rec.inputDigest}` };
+      }
+      return {
+        valid: true,
+        actionId: rec.actionId,
+        warrantToken: token,
+        target: rec.target,
+        subject: rec.subject,
+        inputDigest: rec.inputDigest,
+      };
     },
     async complete(actionId, warrantToken, outcome, providerRef) {
       const receiptId = `rcpt_${actionId}`;
@@ -61,6 +94,115 @@ function createMockActionLedger() {
     },
   };
 }
+
+describe('Wave 12A Migration v2 reconciliation CSV formula neutralization (unit)', () => {
+  it('neutralizes spreadsheet formula injection payloads with leading apostrophe while preserving RFC-4180 quoting', () => {
+    const csv = formatMigrationReconciliationCsv({
+      job_id: '00000000-0000-0000-0000-000000000001',
+      source: 'hubspot',
+      status: 'completed',
+      file_hashes: {},
+      before_totals: {
+        companies: 0,
+        people: 0,
+        deals: 0,
+        activities: 0,
+        tasks: 0,
+        lists: 0,
+        list_entries: 0,
+        withdrawn_suppressions: 0,
+        withdrawn_people: 0,
+        deal_totals_by_status_currency: { open: {}, won: {}, lost: {} },
+      },
+      after_totals: {
+        companies: 0,
+        people: 0,
+        deals: 0,
+        activities: 0,
+        tasks: 0,
+        lists: 0,
+        list_entries: 0,
+        withdrawn_suppressions: 0,
+        withdrawn_people: 0,
+        deal_totals_by_status_currency: { open: {}, won: {}, lost: {} },
+      },
+      deltas: {
+        companies: 0,
+        people: 0,
+        deals: 0,
+        activities: 0,
+        tasks: 0,
+        lists: 0,
+        list_entries: 0,
+        withdrawn_suppressions: 0,
+        withdrawn_people: 0,
+      },
+      deal_pipeline_totals: {
+        before: { open: {}, won: {}, lost: {} },
+        after: { open: {}, won: {}, lost: {} },
+        delta: { open: {}, won: {}, lost: {} },
+      },
+      totals_by_entity: {},
+      withdrawn_addresses: {
+        before_suppressions: 0,
+        after_suppressions: 0,
+        newly_suppressed: 0,
+        suppressed_emails: [],
+      },
+      orphaned_associations: [
+        {
+          entity_type: 'activity',
+          source_row_number: 1,
+          source_external_id: '=1+1',
+          target_entity_type: 'deal',
+          target_ref: "=CMD|' /C calc'!A0",
+          reason: '+SUM(A1:A2)',
+        },
+        {
+          entity_type: 'activity',
+          source_row_number: 2,
+          source_external_id: '-2+3',
+          target_entity_type: 'deal',
+          target_ref: '@IMPORTXML()',
+          reason: ' \t=HYPERLINK()',
+        },
+        {
+          entity_type: 'activity',
+          source_row_number: 3,
+          source_external_id: '\u0000\u0007=1+1',
+          target_entity_type: 'deal',
+          target_ref: '=HYPERLINK("https://evil.example","click")',
+          reason: 'Safe reason text',
+        },
+        {
+          entity_type: 'activity',
+          source_row_number: 4,
+          source_external_id: '\t=1+1',
+          target_entity_type: 'deal',
+          target_ref: '\r=1+1',
+          reason: 'grace@existing.example',
+        },
+      ],
+      conflicts: [],
+      unmapped_owners: [],
+      stage_distribution: [],
+      custom_fields_registered: [],
+      unconfirmed_chunks: 0,
+      balanced: true,
+      warnings: [],
+    });
+
+    const lines = csv.trimEnd().split('\n');
+    assert.equal(lines[0], 'category,entity_type,source_row_number,source_external_id,target_entity_type,target_ref,reason');
+    assert.equal(lines[1], "orphaned_association,activity,1,'=1+1,deal,'=CMD|' /C calc'!A0,'+SUM(A1:A2)");
+    assert.equal(lines[2], "orphaned_association,activity,2,'-2+3,deal,'@IMPORTXML(),' \t=HYPERLINK()");
+    assert.equal(
+      lines[3],
+      `orphaned_association,activity,3,'=1+1,deal,"'=HYPERLINK(""https://evil.example"",""click"")",Safe reason text`,
+    );
+    assert.equal(lines[4], `orphaned_association,activity,4,'\t=1+1,deal,"'\r=1+1",grace@existing.example`);
+  });
+});
 
 describe(
   'Wave 12A Migration v2 (chunked multi-entity, activities, custom schema, reconciliation, consent-preserving rollback, warrant gating) live PG 18.7',
@@ -73,6 +215,7 @@ describe(
     const ORG_ID = `org_w12a_${suffix}`;
     const HUMAN_TOKEN = 'wave12a_human_operator_token_32_bytes_ok';
     const AGENT_TOKEN = 'wave12a_agent_migrator_token_32_bytes_ok';
+    const REP_AGENT_TOKEN = 'wave12a_agent_rep_token_32_bytes_ok_1234';
 
     let serverPool;
     let appPool;
@@ -87,8 +230,29 @@ describe(
       'content-type': 'application/json',
     };
 
+    const repHeaders = {
+      authorization: `Bearer ${HUMAN_TOKEN}`,
+      'x-archway-org-id': ORG_ID,
+      'x-archway-actor-id': 'sales_rep_1',
+      'x-archway-role': 'rep',
+      'content-type': 'application/json',
+    };
+
+    const readOnlyHeaders = {
+      authorization: `Bearer ${HUMAN_TOKEN}`,
+      'x-archway-org-id': ORG_ID,
+      'x-archway-actor-id': 'readonly_auditor',
+      'x-archway-role': 'read_only',
+      'content-type': 'application/json',
+    };
+
     const agentHeaders = {
       authorization: `Bearer ${AGENT_TOKEN}`,
+      'content-type': 'application/json',
+    };
+
+    const repAgentHeaders = {
+      authorization: `Bearer ${REP_AGENT_TOKEN}`,
       'content-type': 'application/json',
     };
 
@@ -151,6 +315,16 @@ describe(
                 actorKind: 'agent',
                 sourceKind: 'api',
                 role: 'admin',
+                teamIds: [],
+              };
+            }
+            if (token === REP_AGENT_TOKEN) {
+              return {
+                orgId: ORG_ID,
+                actorId: 'agent_rep_only',
+                actorKind: 'agent',
+                sourceKind: 'api',
+                role: 'rep',
                 teamIds: [],
               };
             }
@@ -697,15 +871,42 @@ describe(
       assert.equal(mRbConflict.json.error.code, 'ROLLBACK_CONFLICT');
       assert.ok(mRbConflict.json.error.details.modified_record_ids.includes(manifestCompanyId));
 
-      // Agent manifest rollback WITH pre-verified war_v1 warrant + force=true succeeds!
-      const manifestToken = `war_v1_approved_${agentManifestBlocked.json.actionId}`;
+      // Digest binding check: warrant proposed for force=false MUST be rejected (403 INVALID_WARRANT) when replayed with force=true
+      const staleManifestToken = `war_v1_approved_${agentManifestBlocked.json.actionId}`;
+      const mRbDigestMismatch = await apiJson(`/v1/bulk/csv/manifests/${manifestId}/rollback`, {
+        method: 'POST',
+        headers: agentHeaders,
+        body: JSON.stringify({
+          warrant_token: staleManifestToken,
+          force: true,
+          reason: 'Undo chunked CSV upload with warrant + force',
+        }),
+      });
+      assert.equal(mRbDigestMismatch.status, 403, JSON.stringify(mRbDigestMismatch.json));
+      assert.equal(mRbDigestMismatch.json.error.code, 'INVALID_WARRANT');
+
+      // Propose with exact matching body (force=true + reason) so warrant inputDigest binds cleanly
+      const agentForceBody = {
+        force: true,
+        reason: 'Undo chunked CSV upload with warrant + force',
+      };
+      const agentManifestForceProposal = await apiJson(`/v1/bulk/csv/manifests/${manifestId}/rollback`, {
+        method: 'POST',
+        headers: agentHeaders,
+        body: JSON.stringify(agentForceBody),
+      });
+      assert.equal(agentManifestForceProposal.status, 403, JSON.stringify(agentManifestForceProposal.json));
+      assert.equal(agentManifestForceProposal.json.error.code, 'APPROVAL_REQUIRED');
+      assert.ok(agentManifestForceProposal.json.actionId);
+
+      // Agent manifest rollback WITH pre-verified war_v1 warrant matching exact inputDigest succeeds!
+      const manifestToken = `war_v1_approved_${agentManifestForceProposal.json.actionId}`;
       const mRbRes = await apiJson(`/v1/bulk/csv/manifests/${manifestId}/rollback`, {
         method: 'POST',
         headers: agentHeaders,
         body: JSON.stringify({
           warrant_token: manifestToken,
-          force: true,
-          reason: 'Undo chunked CSV upload with warrant + force',
+          ...agentForceBody,
         }),
       });
       assert.equal(mRbRes.status, 200, JSON.stringify(mRbRes.json));
@@ -717,6 +918,278 @@ describe(
           await client.query(`SELECT count(*)::int AS c FROM public.crm_companies WHERE domain_norm = 'manifest-rb.example'`)
         ).rows[0].c;
         assert.equal(gone, 0);
+      });
+    });
+
+    it('3. neutralizes CSV formula injection in live GET /v1/migrations/jobs/:id/reconciliation?format=csv and honors immediately approved Action Ledger warrants', async () => {
+      const jobRes = await apiJson('/v1/migrations/jobs', {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({ source: 'hubspot' }),
+      });
+      assert.equal(jobRes.status, 201, JSON.stringify(jobRes.json));
+      const jobId = jobRes.json.job.id;
+
+      // Stage orphaned activities containing formula-injection payloads in source_external_id & target_ref
+      // (Note: associated_deal_ids splits multi-ID lists on '|', so put =CMD|' /C calc'!A0 in hs_object_id.)
+      const formulaActivitiesCsv = [
+        'hs_object_id,hs_engagement_type,hs_timestamp,hs_email_subject,hs_note_body,associated_deal_ids',
+        `"=CMD|' /C calc'!A0",NOTE,2026-03-01T10:00:00Z,Formula 1,Body,"=1+1"`,
+        `"+SUM(A1:A2)",NOTE,2026-03-01T10:01:00Z,Formula 2,Body,"-2+3"`,
+        `"@IMPORTXML()",NOTE,2026-03-01T10:02:00Z,Formula 3,Body," \t=HYPERLINK()"`,
+      ].join('\n');
+
+      const stageRes = await apiJson(`/v1/migrations/jobs/${jobId}/chunks`, {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({
+          entity_type: 'activity',
+          chunk_index: 0,
+          file_sha256: sha256Hex(formulaActivitiesCsv),
+          row_start: 0,
+          row_count: 3,
+          payload_csv: formulaActivitiesCsv,
+        }),
+      });
+      assert.equal(stageRes.status, 201, JSON.stringify(stageRes.json));
+
+      // Verify Polish 1: when external Action Ledger returns status='approved' with warrantToken,
+      // agent commit proceeds immediately instead of returning 403 pending_approval.
+      mockLedger.state.autoApproveNext = true;
+      const autoApprovedCommit = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: agentHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(autoApprovedCommit.status, 200, JSON.stringify(autoApprovedCommit.json));
+      assert.equal(autoApprovedCommit.json.job.status, 'completed');
+      assert.ok(
+        mockLedger.completed.some((c) => c.providerRef === jobId && c.outcome === 'succeeded'),
+        'Immediately approved Action Ledger warrant must still record completion',
+      );
+
+      // Also persist an untrimmed leading-whitespace formula orphan row into reconciliation_json to prove
+      // HTTP CSV neutralization catches raw ' \t=HYPERLINK()' even when upstream CSV trimming did not strip it.
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        await client.query(
+          `UPDATE public.crm_migration_jobs
+           SET reconciliation_json = jsonb_set(
+             reconciliation_json,
+             '{orphaned_associations}',
+             COALESCE(reconciliation_json->'orphaned_associations', '[]'::jsonb) || $2::jsonb
+           )
+           WHERE id = $1::uuid`,
+          [
+            jobId,
+            JSON.stringify([
+              {
+                entity_type: 'activity',
+                source_row_number: 4,
+                source_external_id: ' \t=HYPERLINK()',
+                target_entity_type: 'deal',
+                target_ref: ' \t=HYPERLINK()',
+                reason: '=1+1',
+              },
+            ]),
+          ],
+        );
+      });
+
+      const recCsvRes = await apiJson(`/v1/migrations/jobs/${jobId}/reconciliation?format=csv`, {
+        headers: humanHeaders,
+      });
+      assert.equal(recCsvRes.status, 200);
+      assert.match(recCsvRes.headers.get('content-type') ?? '', /text\/csv/);
+
+      const lines = recCsvRes.text.trimEnd().split('\n');
+      assert.equal(lines.length, 5, recCsvRes.text);
+      assert.ok(lines[1].includes(",'=CMD|' /C calc'!A0,deal,'=1+1,"), lines[1]);
+      assert.ok(lines[2].includes(",'+SUM(A1:A2),deal,'-2+3,"), lines[2]);
+      assert.ok(lines[3].includes(",'@IMPORTXML(),deal,'=HYPERLINK(),"), lines[3]);
+      assert.equal(lines[4], "orphaned_association,activity,4,' \t=HYPERLINK(),deal,' \t=HYPERLINK(),'=1+1");
+    });
+
+    it('4. enforces admin-only 403 FORBIDDEN for rep and read_only actors across all 9 org-wide migration v2 & manifest rollback routes', async () => {
+      // Create a real migration job + bulk manifest as admin so every route ID is valid
+      const jobRes = await apiJson('/v1/migrations/jobs', {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({ source: 'hubspot' }),
+      });
+      assert.equal(jobRes.status, 201, JSON.stringify(jobRes.json));
+      const jobId = jobRes.json.job.id;
+
+      const manifestCsv = 'name,domain_norm\nAdmin Gate Co,admin-gate.example\n';
+      const manifestRes = await apiJson('/v1/bulk/csv/chunked', {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({
+          object_slug: 'company',
+          unique_field: 'domain_norm',
+          csv_text: manifestCsv,
+          chunk_size: 250,
+          file_sha256: sha256Hex(manifestCsv),
+        }),
+      });
+      assert.equal(manifestRes.status, 201, JSON.stringify(manifestRes.json));
+      const manifestId = manifestRes.json.manifestId;
+      assert.ok(manifestId);
+
+      const sampleChunkCsv = 'Record ID,Name,Domain\nhs_gate_1,Gate Co,gate-co.example\n';
+      const routesToCheck = [
+        { method: 'POST', path: '/v1/migrations/jobs', body: { source: 'hubspot' } },
+        { method: 'GET', path: '/v1/migrations/jobs' },
+        { method: 'GET', path: `/v1/migrations/jobs/${jobId}` },
+        {
+          method: 'POST',
+          path: `/v1/migrations/jobs/${jobId}/chunks`,
+          body: {
+            entity_type: 'company',
+            chunk_index: 0,
+            file_sha256: sha256Hex(sampleChunkCsv),
+            row_start: 0,
+            row_count: 1,
+            payload_csv: sampleChunkCsv,
+          },
+        },
+        { method: 'POST', path: `/v1/migrations/jobs/${jobId}/plan`, body: {} },
+        { method: 'POST', path: `/v1/migrations/jobs/${jobId}/commit`, body: {} },
+        { method: 'GET', path: `/v1/migrations/jobs/${jobId}/reconciliation` },
+        { method: 'GET', path: `/v1/migrations/jobs/${jobId}/reconciliation?format=csv` },
+        { method: 'POST', path: `/v1/migrations/jobs/${jobId}/rollback`, body: {} },
+        { method: 'POST', path: `/v1/bulk/csv/manifests/${manifestId}/rollback`, body: {} },
+      ];
+
+      for (const [roleLabel, headers] of [
+        ['rep', repHeaders],
+        ['read_only', readOnlyHeaders],
+        ['agent_rep', repAgentHeaders],
+      ]) {
+        for (const rt of routesToCheck) {
+          const res = await apiJson(rt.path, {
+            method: rt.method,
+            headers,
+            body: rt.body ? JSON.stringify(rt.body) : undefined,
+          });
+          assert.equal(
+            res.status,
+            403,
+            `Expected 403 FORBIDDEN for ${roleLabel} on ${rt.method} ${rt.path}, got ${res.status}: ${res.text}`,
+          );
+          assert.equal(
+            res.json?.error?.code,
+            'FORBIDDEN',
+            `Expected error.code=FORBIDDEN for ${roleLabel} on ${rt.method} ${rt.path}, got ${JSON.stringify(res.json)}`,
+          );
+        }
+      }
+    });
+
+    it('5. deduplicates multi-chunk updates to the same record_id in rollbackImportManifest using MAX(record_updated_at_after) and earliest before_snapshot_json', async () => {
+      // Pre-seed an existing company before the chunked manifest runs
+      const preRes = await apiJson('/v1/objects/company/records', {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({
+          name: 'Pre-Manifest Original Co',
+          domain_norm: 'multichunk-dedup.example',
+          industry: 'Original Sector',
+          arr_cents: 50000,
+          currency: 'USD',
+        }),
+      });
+      assert.equal(preRes.status, 201, JSON.stringify(preRes.json));
+      const existingCompanyId = preRes.json.record.id;
+
+      // Upload a 4-row CSV with chunk_size=1 so:
+      // - chunk 0 updates multichunk-dedup.example (capturing original pre-manifest snapshot)
+      // - chunk 1 updates multichunk-dedup.example AGAIN (different tx -> later record_updated_at_after)
+      // - chunk 2 creates transient-dedup.example
+      // - chunk 3 updates transient-dedup.example in a later chunk
+      const multiChunkCsv = [
+        'name,domain_norm,industry',
+        'Mid-Chunk Co,multichunk-dedup.example,Mid Sector',
+        'Final-Chunk Co,multichunk-dedup.example,Final Sector',
+        'Transient Initial Co,transient-dedup.example,Temp Sector 1',
+        'Transient Updated Co,transient-dedup.example,Temp Sector 2',
+      ].join('\n');
+
+      const bulkRes = await apiJson('/v1/bulk/csv/chunked', {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({
+          object_slug: 'company',
+          unique_field: 'domain_norm',
+          csv_text: multiChunkCsv,
+          chunk_size: 1,
+          file_sha256: sha256Hex(multiChunkCsv),
+        }),
+      });
+      assert.equal(bulkRes.status, 201, JSON.stringify(bulkRes.json));
+      const manifestId = bulkRes.json.manifestId;
+      assert.ok(manifestId);
+      assert.equal(bulkRes.json.totalChunks, 4);
+
+      // Verify manifest recorded 2 updated rows for existingCompanyId and 1 created + 1 updated for transient company
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const coRow = (
+          await client.query(`SELECT name, industry FROM public.crm_companies WHERE id = $1`, [existingCompanyId])
+        ).rows[0];
+        assert.equal(coRow.name, 'Final-Chunk Co');
+        assert.equal(coRow.industry, 'Final Sector');
+
+        const manifestRows = (
+          await client.query(
+            `SELECT source_row_number, disposition, record_id
+             FROM public.crm_import_manifest_rows
+             WHERE manifest_id = $1::uuid
+             ORDER BY source_row_number ASC`,
+            [manifestId],
+          )
+        ).rows;
+        assert.equal(manifestRows.length, 4);
+        assert.equal(manifestRows[0].record_id, existingCompanyId);
+        assert.equal(manifestRows[1].record_id, existingCompanyId);
+        assert.equal(manifestRows[0].disposition, 'updated');
+        assert.equal(manifestRows[1].disposition, 'updated');
+        assert.equal(manifestRows[2].disposition, 'created');
+        assert.equal(manifestRows[3].disposition, 'updated');
+        assert.equal(manifestRows[2].record_id, manifestRows[3].record_id);
+      });
+
+      // Rollback WITHOUT force MUST succeed (no false 409 ROLLBACK_CONFLICT, no duplicate unnest rows)
+      const rbRes = await apiJson(`/v1/bulk/csv/manifests/${manifestId}/rollback`, {
+        method: 'POST',
+        headers: humanHeaders,
+        body: JSON.stringify({ reason: 'Verify multi-chunk deduplication rollback' }),
+      });
+      assert.equal(rbRes.status, 200, JSON.stringify(rbRes.json));
+      assert.equal(rbRes.json.rollback.status, 'rolled_back');
+      assert.equal(rbRes.json.rollback.reverted_created, 1);
+      assert.equal(rbRes.json.rollback.reverted_updated, 1);
+      assert.deepEqual(rbRes.json.rollback.conflicts, []);
+
+      // Verify exact DB restoration: earliest pre-manifest snapshot restored, created+updated transient deleted, all 4 rows marked reverted
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const restored = (
+          await client.query(`SELECT name, industry, arr_cents::text FROM public.crm_companies WHERE id = $1`, [existingCompanyId])
+        ).rows[0];
+        assert.equal(restored.name, 'Pre-Manifest Original Co');
+        assert.equal(restored.industry, 'Original Sector');
+        assert.equal(Number(restored.arr_cents), 50000);
+
+        const transientGone = (
+          await client.query(`SELECT count(*)::int AS c FROM public.crm_companies WHERE domain_norm = 'transient-dedup.example'`)
+        ).rows[0].c;
+        assert.equal(transientGone, 0);
+
+        const unreverted = (
+          await client.query(
+            `SELECT count(*)::int AS c FROM public.crm_import_manifest_rows WHERE manifest_id = $1::uuid AND reverted_at IS NULL`,
+            [manifestId],
+          )
+        ).rows[0].c;
+        assert.equal(unreverted, 0);
       });
     });
   },

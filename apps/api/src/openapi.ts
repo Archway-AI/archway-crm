@@ -3603,13 +3603,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 }),
     ],
     response: 'MigrationV2JobsListResponse',
-    errors: ['400', '422'],
+    errors: ['400', '403', '422'],
   });
   route('get', '/v1/migrations/jobs/{id}', {
     tags: ['Migration'],
     summary: 'Inspect a Migration v2 job, staged chunks, and item disposition summary',
     response: 'MigrationV2JobDetailResponse',
-    errors: ['404', '422'],
+    errors: ['403', '404', '422'],
   });
   route('post', '/v1/migrations/jobs/{id}/chunks', {
     tags: ['Migration'],
@@ -3648,7 +3648,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
         },
       },
     },
-    errors: ['400', '404', '422'],
+    errors: ['400', '403', '404', '422'],
   });
   route('post', '/v1/migrations/jobs/{id}/rollback', {
     tags: ['Migration'],
