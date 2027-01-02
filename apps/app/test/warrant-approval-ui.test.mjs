@@ -319,6 +319,7 @@ describe('WarrantApprovalPanel and GovernanceView deep-link rendering', () => {
       }),
     );
     assert.match(unauthHtml, /Administrator sign-in required/);
+    assert.match(unauthHtml, /data-hydrated="false"/);
     assert.doesNotMatch(unauthHtml, />Approve<\/button>/);
   });
 
