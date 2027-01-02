@@ -13,11 +13,17 @@ import type { CrmWorkerDeps } from './index.js';
 import { prepareMailboxMessage } from './reply-intent.js';
 import { recomputeRelationshipScoresForRecords } from './relationship-intelligence.js';
 
+export const DEFAULT_BACKFILL_MAX_TICK_DURATION_MS = 2_000;
+
 export interface RunOrgMailboxBackfillTickOptions {
   maxPagesPerTick?: number;
   maxMessagesPerTick?: number;
+  /** Strict per-tick wall-clock time budget in milliseconds (default: 2000). */
+  maxTickDurationMs?: number;
   mailboxId?: string;
   now?: () => Date;
+  /** Injectable monotonic clock in ms for deterministic time-budget tests. */
+  monotonicNowMs?: () => number;
   gmailBaseUrl?: string;
   m365BaseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -32,6 +38,8 @@ export interface MailboxBackfillTickResult {
   contactsMatched: number;
   rateLimited: boolean;
   retryAfterAt: string | null;
+  timeBudgetExceeded: boolean;
+  elapsedMs: number;
   relationshipsRecomputed: number;
   job: MailboxBackfillJobRow | null;
   errors: string[];
@@ -79,7 +87,14 @@ export async function runOrgMailboxBackfillTick(
 ): Promise<MailboxBackfillTickResult> {
   const maxPagesPerTick = Math.max(1, Math.min(50, Math.trunc(opts.maxPagesPerTick ?? 5)));
   const maxMessagesPerTick = Math.max(1, Math.min(5000, Math.trunc(opts.maxMessagesPerTick ?? 250)));
+  const maxTickDurationMs = Math.max(
+    1,
+    Math.min(60_000, Math.trunc(opts.maxTickDurationMs ?? DEFAULT_BACKFILL_MAX_TICK_DURATION_MS)),
+  );
   const nowFn = opts.now ?? (() => new Date());
+  const monotonicNowMs = opts.monotonicNowMs ?? (() => performance.now());
+  const tickStartMs = monotonicNowMs();
+  const elapsedMs = () => Math.max(0, Math.round(monotonicNowMs() - tickStartMs));
   const fetchImpl = opts.fetchImpl ?? deps.backfillFetch;
   const gmailBaseUrl = opts.gmailBaseUrl ?? deps.gmailBackfillBaseUrl;
   const m365BaseUrl = opts.m365BaseUrl ?? deps.m365BackfillBaseUrl;
@@ -109,6 +124,8 @@ export async function runOrgMailboxBackfillTick(
       contactsMatched: 0,
       rateLimited: false,
       retryAfterAt: null,
+      timeBudgetExceeded: false,
+      elapsedMs: elapsedMs(),
       relationshipsRecomputed: 0,
       job: null,
       errors: [],
@@ -142,6 +159,8 @@ export async function runOrgMailboxBackfillTick(
       contactsMatched: 0,
       rateLimited: false,
       retryAfterAt: null,
+      timeBudgetExceeded: false,
+      elapsedMs: elapsedMs(),
       relationshipsRecomputed: 0,
       job: failed ?? currentJob,
       errors: [msg],
@@ -168,6 +187,8 @@ export async function runOrgMailboxBackfillTick(
       contactsMatched: 0,
       rateLimited: false,
       retryAfterAt: null,
+      timeBudgetExceeded: false,
+      elapsedMs: elapsedMs(),
       relationshipsRecomputed: 0,
       job: failed ?? currentJob,
       errors: [`Mailbox '${currentJob.mailbox_id}' is not active`],
@@ -205,6 +226,8 @@ export async function runOrgMailboxBackfillTick(
         contactsMatched: 0,
         rateLimited: false,
         retryAfterAt: null,
+        timeBudgetExceeded: false,
+        elapsedMs: elapsedMs(),
         relationshipsRecomputed: 0,
         job: failed ?? currentJob,
         errors: [msg],
@@ -231,6 +254,8 @@ export async function runOrgMailboxBackfillTick(
         contactsMatched: 0,
         rateLimited: false,
         retryAfterAt: null,
+        timeBudgetExceeded: false,
+        elapsedMs: elapsedMs(),
         relationshipsRecomputed: 0,
         job: failed ?? currentJob,
         errors: ['Mailbox OAuth credentials unavailable or disconnected'],
@@ -245,6 +270,7 @@ export async function runOrgMailboxBackfillTick(
   let contactsMatched = 0;
   let rateLimited = false;
   let retryAfterAt: string | null = null;
+  let timeBudgetExceeded = false;
   const touchedPersonIds = new Set<string>();
   let finishedOrStopped = false;
 
@@ -254,6 +280,11 @@ export async function runOrgMailboxBackfillTick(
     currentJob.messages_imported < currentJob.max_messages &&
     !finishedOrStopped
   ) {
+    if (pagesProcessed > 0 && monotonicNowMs() - tickStartMs >= maxTickDurationMs) {
+      timeBudgetExceeded = true;
+      finishedOrStopped = true;
+      break;
+    }
     const remainingTickBudget = Math.max(1, maxMessagesPerTick - messagesScanned);
     const remainingJobBudget = Math.max(1, currentJob.max_messages - currentJob.messages_imported);
     const pageBudget = Math.min(remainingTickBudget, remainingJobBudget);
@@ -325,8 +356,12 @@ export async function runOrgMailboxBackfillTick(
         contactsMatched += matchedCount;
 
         const reachedCap = currentJob.messages_imported + syncedCount >= currentJob.max_messages;
+        const budgetHit = monotonicNowMs() - tickStartMs >= maxTickDurationMs;
+        if (budgetHit && !page.exhausted && !reachedCap) {
+          timeBudgetExceeded = true;
+        }
         const reachedTickLimit =
-          pagesProcessed >= maxPagesPerTick || messagesScanned >= maxMessagesPerTick;
+          pagesProcessed >= maxPagesPerTick || messagesScanned >= maxMessagesPerTick || budgetHit;
         const isDone = page.exhausted || reachedCap;
         const nextStatus: 'queued' | 'running' | 'completed' = isDone
           ? 'completed'
@@ -453,8 +488,12 @@ export async function runOrgMailboxBackfillTick(
         contactsMatched += matchedCount;
 
         const reachedCap = currentJob.messages_imported + syncedCount >= currentJob.max_messages;
+        const budgetHit = monotonicNowMs() - tickStartMs >= maxTickDurationMs;
+        if (budgetHit && !(nextInboxDone && nextSentDone) && !reachedCap) {
+          timeBudgetExceeded = true;
+        }
         const reachedTickLimit =
-          pagesProcessed >= maxPagesPerTick || messagesScanned >= maxMessagesPerTick;
+          pagesProcessed >= maxPagesPerTick || messagesScanned >= maxMessagesPerTick || budgetHit;
         const isDone = (nextInboxDone && nextSentDone) || reachedCap;
         const nextStatus: 'queued' | 'running' | 'completed' = isDone
           ? 'completed'
@@ -563,6 +602,8 @@ export async function runOrgMailboxBackfillTick(
     contactsMatched,
     rateLimited,
     retryAfterAt,
+    timeBudgetExceeded,
+    elapsedMs: elapsedMs(),
     relationshipsRecomputed,
     job: currentJob,
     errors,

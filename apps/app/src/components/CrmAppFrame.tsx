@@ -99,6 +99,7 @@ function pageMeta(pathname: string): { title: string; currentId: string } {
   if (pathname === '/pipeline/stages') return { title: 'Edit stages', currentId: 'pipeline' };
   if (pathname.startsWith('/pipeline')) return { title: 'Pipeline', currentId: 'pipeline' };
   if (pathname.startsWith('/inbox')) return { title: 'Inbox', currentId: 'inbox' };
+  if (pathname.startsWith('/subscriptions')) return { title: 'Subscriptions', currentId: 'subscriptions' };
   if (pathname.startsWith('/reports')) return { title: 'Reports', currentId: 'reports' };
   if (pathname.startsWith('/directory/company') || pathname.startsWith('/directory/companies')) {
     return { title: 'Companies', currentId: 'companies' };
@@ -450,6 +451,12 @@ function WorkspaceFrame({
               id: 'deals',
               label: 'Deals',
               href: '/directory/deal',
+            },
+            {
+              id: 'subscriptions',
+              label: 'Subscriptions',
+              href: '/subscriptions',
+              icon: 'chart',
             },
             {
               id: 'lists',

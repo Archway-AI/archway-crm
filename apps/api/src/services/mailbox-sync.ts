@@ -18,6 +18,7 @@ import {
   dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   GmailWorkspaceAdapter,
+  isM365ExpiredDeltaError,
   type MailboxDeliveryStatus,
   type MailboxPrivacyTier,
   MailPolicyError,
@@ -146,15 +147,34 @@ export async function runMailboxSyncForActor(
     const missingScopes = Array.isArray(rawMissingScopes)
       ? rawMissingScopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : [];
+    const resetM365Delta = provider === 'm365' && isM365ExpiredDeltaError(0, errorMessage);
+    const nowIso = new Date().toISOString();
+    const baseCursor: Record<string, unknown> = { ...prevCursor };
+    if (resetM365Delta) {
+      delete baseCursor.deltaLink;
+      delete baseCursor.inboxDeltaLink;
+      delete baseCursor.inboxNextLink;
+      delete baseCursor.sentDeltaLink;
+      delete baseCursor.sentNextLink;
+      delete baseCursor.m365NextLink;
+    }
     const degradedCursor: Record<string, unknown> = {
-      ...prevCursor,
+      ...baseCursor,
       syncHealth: 'degraded',
       lastSyncError: errorMessage.slice(0, 1000),
-      lastSyncAttemptAt: new Date().toISOString(),
+      lastSyncAttemptAt: nowIso,
       ...(isInsufficientScope
         ? {
             reconsentRequired: true,
             ...(missingScopes.length > 0 ? { missingScopes } : {}),
+          }
+        : {}),
+      ...(resetM365Delta
+        ? {
+            deltaReset: true,
+            reconciling: true,
+            m365ReconcilePending: true,
+            lastDeltaResetAt: nowIso,
           }
         : {}),
     };

@@ -175,25 +175,25 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
     daily_send_cap: 200,
   });
 
-  // Lookup custom subscription object + 4 indexed field IDs so crm_field_index has exact count (4 * subscriptions)
+  // Lookup custom workspace_deployment object + 4 indexed field IDs so crm_field_index has exact count (4 * subscriptions)
   const subMetaRes = await adminPool.query(
     `SELECT o.id AS object_id,
             jsonb_object_agg(f.slug, f.id) AS field_ids
      FROM public.crm_object_definitions o
      JOIN public.crm_field_definitions f ON f.org_id = o.org_id AND f.object_id = o.id
-     WHERE o.org_id = $1 AND o.slug = 'subscription'
+     WHERE o.org_id = $1 AND o.slug = 'workspace_deployment'
      GROUP BY o.id`,
     [orgId],
   );
   if (subMetaRes.rows.length !== 1) {
-    throw new Error('Expected subscription custom object definition after applyConfigPack');
+    throw new Error('Expected workspace_deployment custom object definition after applyConfigPack');
   }
   const subObjectId = String(subMetaRes.rows[0].object_id);
   const subFieldIds = subMetaRes.rows[0].field_ids;
-  const subCodeFieldId = String(subFieldIds.subscription_code);
-  const planTierFieldId = String(subFieldIds.plan_tier);
-  const mrrFieldId = String(subFieldIds.mrr_cents);
-  const seatsFieldId = String(subFieldIds.seats);
+  const subCodeFieldId = String(subFieldIds.deployment_code);
+  const planTierFieldId = String(subFieldIds.environment_tier);
+  const mrrFieldId = String(subFieldIds.region);
+  const seatsFieldId = String(subFieldIds.seat_capacity);
 
   const client = await adminPool.connect();
   try {
@@ -400,7 +400,7 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
       [orgId, profile.dealLineItems],
     );
 
-    // 6. Custom subscription records (2,000 full / 200 smoke) + 8,000 crm_field_index rows (4 per record)
+    // 6. Custom workspace_deployment records (2,000 full / 200 smoke) + 8,000 crm_field_index rows (4 per record)
     await client.query(
       `INSERT INTO public.crm_custom_records (
          id, org_id, object_id, display_name, owner_id, visibility_scope,
@@ -410,18 +410,18 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
          ('01950000-0007-7000-8000-' || lpad(to_hex(g), 12, '0'))::uuid,
          $1,
          $2::uuid,
-         'Subscription ' || g,
+         'Workspace Deployment ' || g,
          (ARRAY['alice', 'marcus', 'priya', 'jordan'])[(g % 4) + 1],
          'org',
          jsonb_build_object(
-           'subscription_code',
+           'deployment_code',
              CASE
-               WHEN g % 50 = 0 THEN 'SUB-ENT-QUANTUM-' || lpad(g::text, 5, '0')
-               ELSE 'SUB-STD-CORE-' || lpad(g::text, 5, '0')
+               WHEN g % 50 = 0 THEN 'DEP-ENT-QUANTUM-' || lpad(g::text, 5, '0')
+               ELSE 'DEP-STD-CORE-' || lpad(g::text, 5, '0')
              END,
-           'plan_tier', (ARRAY['starter', 'growth', 'enterprise'])[(g % 3) + 1],
-           'mrr_cents', ((10 + (g % 200)) * 5000),
-           'seats', (5 + (g % 95))
+           'environment_tier', (ARRAY['starter', 'growth', 'enterprise'])[(g % 3) + 1],
+           'region', (ARRAY['us_east', 'us_west', 'eu_central', 'ap_northeast'])[(g % 4) + 1],
+           'seat_capacity', (5 + (g % 95))
          ),
          now() - ((g * 71) || ' seconds')::interval,
          now() - ((g * 53) || ' seconds')::interval
@@ -429,14 +429,14 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
       [orgId, subObjectId, profile.subscriptions],
     );
 
-    // Insert exact 4 indexed fields per subscription -> 8,000 full / 800 smoke crm_field_index rows
+    // Insert exact 4 indexed fields per workspace_deployment -> 8,000 full / 800 smoke crm_field_index rows
     await client.query(
       `INSERT INTO public.crm_field_index (org_id, object_id, field_id, record_id, val_text, val_num)
        SELECT $1, $2::uuid, $3::uuid,
               ('01950000-0007-7000-8000-' || lpad(to_hex(g), 12, '0'))::uuid,
               CASE
-                WHEN g % 50 = 0 THEN 'SUB-ENT-QUANTUM-' || lpad(g::text, 5, '0')
-                ELSE 'SUB-STD-CORE-' || lpad(g::text, 5, '0')
+                WHEN g % 50 = 0 THEN 'DEP-ENT-QUANTUM-' || lpad(g::text, 5, '0')
+                ELSE 'DEP-STD-CORE-' || lpad(g::text, 5, '0')
               END,
               NULL::numeric
        FROM generate_series(1, $7::int) AS g
@@ -449,8 +449,8 @@ async function seedScaleDataset(adminPool, repo, phase2, phase4, pack, orgId, pr
        UNION ALL
        SELECT $1, $2::uuid, $5::uuid,
               ('01950000-0007-7000-8000-' || lpad(to_hex(g), 12, '0'))::uuid,
-              NULL::text,
-              ((10 + (g % 200)) * 5000)::numeric
+              (ARRAY['us_east', 'us_west', 'eu_central', 'ap_northeast'])[(g % 4) + 1],
+              NULL::numeric
        FROM generate_series(1, $7::int) AS g
        UNION ALL
        SELECT $1, $2::uuid, $6::uuid,
@@ -1125,14 +1125,14 @@ function buildWorkloadSpecs(profile, runs) {
       },
     },
     {
-      name: 'POST /v1/objects/subscription/query (ILIKE contains)',
+      name: 'POST /v1/objects/workspace_deployment/query (ILIKE contains)',
       runs,
       makeFn: (env) => async () => {
-        const r = await fetch(`${env.baseUrl}/v1/objects/subscription/query`, {
+        const r = await fetch(`${env.baseUrl}/v1/objects/workspace_deployment/query`, {
           method: 'POST',
           headers: env.headers,
           body: JSON.stringify({
-            filter: { op: 'contains', field: 'subscription_code', value: 'QUANTUM' },
+            filter: { op: 'contains', field: 'deployment_code', value: 'QUANTUM' },
             limit: 50,
           }),
         });
@@ -1140,7 +1140,7 @@ function buildWorkloadSpecs(profile, runs) {
         const body = await r.json();
         if (!body.ok || body.rows?.length !== quantumSubsExpected) {
           throw new Error(
-            `unexpected subscription ILIKE query: expected ${quantumSubsExpected} rows, got ${body.rows?.length}`,
+            `unexpected workspace_deployment ILIKE query: expected ${quantumSubsExpected} rows, got ${body.rows?.length}`,
           );
         }
       },
@@ -1331,18 +1331,18 @@ async function runExplainPass(env, profile) {
   );
 
   await captureAndExplain(
-    'subscription_query_ilike_field_index',
+    'workspace_deployment_query_ilike_field_index',
     ['crm_custom_records', 'crm_field_index'],
     async () => {
-      const r = await fetch(`${env.baseUrl}/v1/objects/subscription/query`, {
+      const r = await fetch(`${env.baseUrl}/v1/objects/workspace_deployment/query`, {
         method: 'POST',
         headers: env.headers,
         body: JSON.stringify({
-          filter: { op: 'contains', field: 'subscription_code', value: 'QUANTUM' },
+          filter: { op: 'contains', field: 'deployment_code', value: 'QUANTUM' },
           limit: 50,
         }),
       });
-      if (r.status !== 200) throw new Error(`capture subscription query -> ${r.status}`);
+      if (r.status !== 200) throw new Error(`capture workspace_deployment query -> ${r.status}`);
       await r.json();
     },
     (q) => q.text.includes('crm_field_index') && q.text.includes('ILIKE'),

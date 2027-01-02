@@ -1947,22 +1947,21 @@ async function main() {
     // -------------------------------------------------------------------------
     await runJourney(11, 'Custom-object 205-record pagination (Astra 3.1)', async () => {
       const TOTAL = 205;
-      const mrrBuckets = [0, 1999.5, 50_000, 100_000, 250_000, 500_000];
+      const seatBuckets = [0, 15.5, 25, 50, 100, 250];
       const tierBuckets = ['starter', 'growth', 'enterprise'];
       const records = Array.from({ length: TOTAL }, (_, i) => ({
-        subscription_code: `SUB-${String(i + 1).padStart(4, '0')}`,
-        display_name: i % 15 === 0 ? `Shared Tier ${i % 3}` : `Subscription ${i + 1}`,
-        mrr_cents: i < 150 ? mrrBuckets[i % mrrBuckets.length] : null,
-        seats: i < 170 ? (i % 10) * 5 : null,
-        plan_tier: i < 175 ? tierBuckets[i % tierBuckets.length] : null,
-        is_active: i % 2 === 0,
+        deployment_code: `DEP-${String(i + 1).padStart(4, '0')}`,
+        display_name: i % 15 === 0 ? `Shared Tier ${i % 3}` : `Deployment ${i + 1}`,
+        seat_capacity: i < 150 ? seatBuckets[i % seatBuckets.length] : null,
+        environment_tier: i < 175 ? tierBuckets[i % tierBuckets.length] : null,
+        active: i % 2 === 0,
       }));
 
       const insertedIds = [];
       for (let offset = 0; offset < records.length; offset += 100) {
         const chunk = records.slice(offset, offset + 100);
-        const upsertRes = await httpCall('POST', '/v1/objects/subscription/batch/upsert', {
-          body: { uniqueField: 'subscription_code', records: chunk },
+        const upsertRes = await httpCall('POST', '/v1/objects/workspace_deployment/batch/upsert', {
+          body: { uniqueField: 'deployment_code', records: chunk },
         });
         assert.equal(upsertRes.status, 200, JSON.stringify(upsertRes.json));
         assert.equal(upsertRes.json.results.length, chunk.length);
@@ -1992,7 +1991,7 @@ async function main() {
         const pageSizes = [];
         let cursor = null;
         for (let guard = 0; guard < 20; guard += 1) {
-          const res = await httpCall('POST', '/v1/objects/subscription/query', {
+          const res = await httpCall('POST', '/v1/objects/workspace_deployment/query', {
             body: { ...(sort ? { sort } : {}), ...(cursor ? { cursor } : {}), limit: 50 },
           });
           assert.equal(res.status, 200, JSON.stringify(res.json));
@@ -2012,21 +2011,21 @@ async function main() {
       assert.equal(defaultWalk.rows.length, TOTAL);
       assert.equal(new Set(defaultWalk.rows.map((r) => r.id)).size, TOTAL);
 
-      const mrrDescWalk = await drain({ field: 'mrr_cents', dir: 'desc' });
-      assert.deepEqual(mrrDescWalk.pageSizes, [50, 50, 50, 50, 5]);
-      assert.equal(mrrDescWalk.rows.length, TOTAL);
-      assert.equal(new Set(mrrDescWalk.rows.map((r) => r.id)).size, TOTAL);
-      const nonNullMrrRows = mrrDescWalk.rows.slice(0, 150);
-      for (let i = 0; i < nonNullMrrRows.length; i += 1) {
-        const val = nonNullMrrRows[i].values_json?.mrr_cents;
-        assert.equal(typeof val, 'number', `Expected non-null numeric mrr_cents at index ${i}, got ${String(val)}`);
+      const seatDescWalk = await drain({ field: 'seat_capacity', dir: 'desc' });
+      assert.deepEqual(seatDescWalk.pageSizes, [50, 50, 50, 50, 5]);
+      assert.equal(seatDescWalk.rows.length, TOTAL);
+      assert.equal(new Set(seatDescWalk.rows.map((r) => r.id)).size, TOTAL);
+      const nonNullSeatRows = seatDescWalk.rows.slice(0, 150);
+      for (let i = 0; i < nonNullSeatRows.length; i += 1) {
+        const val = nonNullSeatRows[i].values_json?.seat_capacity;
+        assert.equal(typeof val, 'number', `Expected non-null numeric seat_capacity at index ${i}, got ${String(val)}`);
         if (i > 0) {
-          const prev = nonNullMrrRows[i - 1].values_json.mrr_cents;
-          assert.ok(val <= prev, `Expected non-increasing mrr_cents at index ${i}: ${val} > ${prev}`);
+          const prev = nonNullSeatRows[i - 1].values_json.seat_capacity;
+          assert.ok(val <= prev, `Expected non-increasing seat_capacity at index ${i}: ${val} > ${prev}`);
         }
       }
-      for (const tailRow of mrrDescWalk.rows.slice(150)) {
-        assert.equal(tailRow.values_json?.mrr_cents ?? null, null, 'NULLs must sort last');
+      for (const tailRow of seatDescWalk.rows.slice(150)) {
+        assert.equal(tailRow.values_json?.seat_capacity ?? null, null, 'NULLs must sort last');
       }
 
       return '205 unique records across [50,50,50,50,5] pages (non-increasing 0..149 & NULLS LAST 150..204)';

@@ -33,6 +33,7 @@ import {
 import {
   applyPrivacyTier,
   assessMailboxSyncHealth,
+  isM365ExpiredDeltaError,
   DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
@@ -307,6 +308,7 @@ export async function runOrgMailboxSyncSweep(
     error: string;
     attemptedAt: string;
     reconsentRequired?: boolean;
+    resetM365Delta?: boolean;
   }> = [];
   const replyDeps: CrmWorkerDeps = deps.repo ? deps : { ...deps, repo: new CrmRepository(deps.pool) };
 
@@ -372,6 +374,7 @@ export async function runOrgMailboxSyncSweep(
     const reconsentRequired =
       (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
       err.code === 'MAILBOX_INSUFFICIENT_SCOPE';
+    const resetM365Delta = provider === 'm365' && isM365ExpiredDeltaError(0, message);
     failedMailboxIdSet.add(mailboxId);
     errors.push({ mailboxId, provider, error: message });
     degradedMailboxes.push({
@@ -379,6 +382,7 @@ export async function runOrgMailboxSyncSweep(
       error: message,
       attemptedAt: new Date().toISOString(),
       reconsentRequired,
+      resetM365Delta,
     });
   };
 
@@ -566,21 +570,35 @@ export async function runOrgMailboxSyncSweep(
       deps.pool,
       orgId,
       `UPDATE public.crm_mailboxes m
-       SET cursor_json = COALESCE(m.cursor_json, '{}'::jsonb)
+       SET cursor_json = (
+             CASE
+               WHEN u.reset_m365_delta THEN
+                 COALESCE(m.cursor_json, '{}'::jsonb)
+                   - 'deltaLink'
+                   - 'inboxDeltaLink'
+                   - 'inboxNextLink'
+                   - 'sentDeltaLink'
+                   - 'sentNextLink'
+                   - 'm365NextLink'
+               ELSE COALESCE(m.cursor_json, '{}'::jsonb)
+             END
+           )
              || jsonb_build_object(
                   'syncHealth', 'degraded',
                   'lastSyncError', u.error_msg,
                   'lastSyncAttemptAt', u.attempted_at
                 )
-             || CASE WHEN u.reconsent_required THEN jsonb_build_object('reconsentRequired', true) ELSE '{}'::jsonb END,
+             || CASE WHEN u.reconsent_required THEN jsonb_build_object('reconsentRequired', true) ELSE '{}'::jsonb END
+             || CASE WHEN u.reset_m365_delta THEN jsonb_build_object('deltaReset', true, 'reconciling', true, 'm365ReconcilePending', true, 'lastDeltaResetAt', u.attempted_at) ELSE '{}'::jsonb END,
            updated_at = now()
-       FROM unnest($1::uuid[], $2::text[], $3::text[], $4::boolean[]) AS u(id, error_msg, attempted_at, reconsent_required)
+       FROM unnest($1::uuid[], $2::text[], $3::text[], $4::boolean[], $5::boolean[]) AS u(id, error_msg, attempted_at, reconsent_required, reset_m365_delta)
        WHERE m.id = u.id`,
       [
         degradedMailboxes.map((d) => d.mailboxId),
         degradedMailboxes.map((d) => d.error.slice(0, 1000)),
         degradedMailboxes.map((d) => d.attemptedAt),
         degradedMailboxes.map((d) => d.reconsentRequired === true),
+        degradedMailboxes.map((d) => d.resetM365Delta === true),
       ],
     ).catch(() => null);
   }

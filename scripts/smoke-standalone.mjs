@@ -66,23 +66,40 @@ assert.ok(
   'Missing seeded company acmecloud.io',
 );
 
-const subscriptions = await fetch(`${apiBaseUrl}/v1/objects/subscription/query`, {
+const deployments = await fetch(`${apiBaseUrl}/v1/objects/workspace_deployment/query`, {
   method: 'POST',
   redirect: 'error',
   headers: authHeaders,
   body: JSON.stringify({ limit: 10 }),
   signal: AbortSignal.timeout(30000),
 });
+assert.equal(deployments.status, 200);
+const deploymentResult = await deployments.json();
+assert.equal(deploymentResult.ok, true);
+assert.ok(
+  deploymentResult.rows.some((row) => row.values_json?.deployment_code === 'DEP-2027-001'),
+  'Missing seeded workspace_deployment DEP-2027-001',
+);
+assert.ok(
+  deploymentResult.rows.some((row) => row.values_json?.deployment_code === 'DEP-2027-002'),
+  'Missing seeded workspace_deployment DEP-2027-002',
+);
+
+const subscriptions = await fetch(`${apiBaseUrl}/v1/subscriptions?limit=10`, {
+  redirect: 'error',
+  headers: { authorization: 'Bearer ' + token },
+  signal: AbortSignal.timeout(30000),
+});
 assert.equal(subscriptions.status, 200);
 const subscriptionResult = await subscriptions.json();
 assert.equal(subscriptionResult.ok, true);
 assert.ok(
-  subscriptionResult.rows.some((row) => row.values_json?.subscription_code === 'SUB-2027-001'),
-  'Missing seeded subscription SUB-2027-001',
+  subscriptionResult.subscriptions.some((sub) => sub.external_contract_key === 'SUB-2027-001'),
+  'Missing seeded canonical subscription SUB-2027-001',
 );
 assert.ok(
-  subscriptionResult.rows.some((row) => row.values_json?.subscription_code === 'SUB-2027-002'),
-  'Missing seeded subscription SUB-2027-002',
+  subscriptionResult.subscriptions.some((sub) => sub.external_contract_key === 'SUB-2027-002'),
+  'Missing seeded canonical subscription SUB-2027-002',
 );
 
 const board = await fetch(`${apiBaseUrl}/v1/pipelines/board`, {

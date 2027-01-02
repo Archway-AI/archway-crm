@@ -117,6 +117,7 @@ export function crmSearch(
       { id: 'nav-companies', label: 'Companies', detail: 'Accounts directory', hint: 'G C', href: '/directory/company', keywords: 'companies accounts directory' },
       { id: 'nav-people', label: 'People', detail: 'Contacts & warm intros', hint: 'G O', href: '/directory/person', keywords: 'people contacts directory warm intros' },
       { id: 'nav-deals', label: 'Deals', detail: 'Deals directory', hint: 'G D', href: '/directory/deal', keywords: 'deals opportunities directory' },
+      { id: 'nav-subscriptions', label: 'Subscriptions', detail: 'Canonical subscriptions, ARR & cohort NDR', hint: 'ARR', href: '/subscriptions', keywords: 'subscriptions arr mrr ndr grr renewals saas' },
       { id: 'nav-lists', label: 'Lists', detail: 'Curated lists & segments', hint: 'G L', href: '/directory/lists', keywords: 'lists segments directory' },
       { id: 'nav-reports', label: 'Reports', detail: 'Revenue, funnel & attribution', hint: 'G R', href: '/reports', keywords: 'reports analytics dashboard' },
       { id: 'nav-knowledge', label: 'Playbooks', detail: 'Playbooks, SOPs & agent skills', hint: 'G K', href: '/catalog?tab=knowledge', keywords: 'knowledge skills playbooks' },
@@ -167,7 +168,7 @@ export function crmSearch(
       link('Do','Import / Migrate CRM data','/directory/company?task=import','Multi-entity HubSpot, Salesforce, Folk, Attio & CSV migration','import migrate csv hubspot salesforce attio folk apollo migration');
       link('Do','Review & merge duplicates','/directory/company?task=duplicates','Side-by-side duplicate merge with 1-click undo','duplicates merge dedupe undo history');
       link('Do','Test mailbox reply routing','/governance?section=mailboxes&action=test_reply_routing','Verify outbound & inbound reply routing probes','mailbox reply probe routing email sync backfill');
-      link('Do','Manage subscriptions & ARR','/reports?tab=subscriptions','Canonical subscriptions, NDR/GRR & renewals','subscriptions arr mrr ndr grr renewals saas metrics');
+      link('Do','Manage subscriptions & ARR','/subscriptions','Canonical subscriptions, NDR/GRR & renewals','subscriptions arr mrr ndr grr renewals saas metrics');
       link('Do','Add list column','/directory/lists?action=add_column','Define per-list typed custom attributes','list column custom attribute schema attio folk');
     }
     if (!trimmed) {

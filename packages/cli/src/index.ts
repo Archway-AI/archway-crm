@@ -8,8 +8,10 @@ import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
   applyCrmMigrations,
   createCrmPool,
+  createSubscription,
   CrmPhase2Repository,
   CrmRepository,
+  withOrgReadQuery,
   withOrgTx,
 } from '@archwayai/crm-db';
 import { formatCliOutput, type CliOutputFormat } from './v23-formatters.js';
@@ -293,12 +295,28 @@ export async function runCli(argv: string[]): Promise<number> {
       personRef: string;
       rottingAgeDays?: number;
     }
+    interface SeedCanonicalSubscriptionSpec {
+      externalContractKey: string;
+      companyRef: string;
+      personRef: string;
+      planName: string;
+      currency: string;
+      billingInterval: 'monthly' | 'quarterly' | 'annual' | 'multi_year';
+      arrCents: number;
+      mrrCents: number;
+      seatCount: number;
+      startedOn: string;
+      termStart: string;
+      termEnd: string;
+      ownerId: string;
+    }
     interface SeedProfile {
       pipelineSlug: string;
       formSlug: string;
       companies: Array<{ refId: string; data: Record<string, unknown> }>;
       people: Array<{ refId: string; data: Record<string, unknown> }>;
       customRecords: SeedCustomRecord[];
+      canonicalSubscriptions: SeedCanonicalSubscriptionSpec[];
       deals: [SeedDealSpec, SeedDealSpec, ...SeedDealSpec[]];
       primaryCompanyRef: string;
       primaryPersonRef: string;
@@ -379,6 +397,7 @@ export async function runCli(argv: string[]): Promise<number> {
             },
           ],
           customRecords: [],
+          canonicalSubscriptions: [],
           deals: [
             {
               refId: 'deal_primary',
@@ -503,6 +522,7 @@ export async function runCli(argv: string[]): Promise<number> {
               },
             },
           ],
+          canonicalSubscriptions: [],
           deals: [
             {
               refId: 'deal_primary',
@@ -568,9 +588,9 @@ export async function runCli(argv: string[]): Promise<number> {
         openStages.find((s) => s.slug === preferred)?.slug ??
         openStages[Math.min(fallbackIndex, Math.max(0, openStages.length - 1))]?.slug ??
         preferred;
-      const hasSubscriptionObject =
+      const hasWorkspaceDeploymentObject =
         Array.isArray(pack?.resources?.objects) &&
-        pack.resources.objects.some((o: { slug?: string }) => o.slug === 'subscription');
+        pack.resources.objects.some((o: { slug?: string }) => o.slug === 'workspace_deployment');
 
       return {
         pipelineSlug,
@@ -646,42 +666,74 @@ export async function runCli(argv: string[]): Promise<number> {
             },
           },
         ],
-        customRecords: hasSubscriptionObject
+        customRecords: hasWorkspaceDeploymentObject
           ? [
               {
-                refId: 'sub_meridian',
-                object: 'subscription',
-                uniqueField: 'subscription_code',
-                uniqueValue: 'SUB-2027-001',
+                refId: 'dep_meridian',
+                object: 'workspace_deployment',
+                uniqueField: 'deployment_code',
+                uniqueValue: 'DEP-2027-001',
                 data: {
-                  display_name: 'SUB-2027-001 · Meridian Data Labs Enterprise',
-                  subscription_code: 'SUB-2027-001',
-                  plan_tier: 'enterprise',
-                  mrr_cents: 1_000_000,
-                  seats: 120,
-                  renewal_date: '2027-01-15T00:00:00.000Z',
-                  is_active: true,
+                  display_name: 'DEP-2027-001 · Meridian Data Labs Production',
+                  deployment_code: 'DEP-2027-001',
+                  region: 'us_east',
+                  environment_tier: 'enterprise',
+                  seat_capacity: 120,
+                  go_live_date: '2026-06-01T00:00:00.000Z',
+                  active: true,
                   owner_id: 'alice',
                 },
               },
               {
-                refId: 'sub_acme',
-                object: 'subscription',
-                uniqueField: 'subscription_code',
-                uniqueValue: 'SUB-2027-002',
+                refId: 'dep_acme',
+                object: 'workspace_deployment',
+                uniqueField: 'deployment_code',
+                uniqueValue: 'DEP-2027-002',
                 data: {
-                  display_name: 'SUB-2027-002 · Acme Cloud Systems Growth Pilot',
-                  subscription_code: 'SUB-2027-002',
-                  plan_tier: 'growth',
-                  mrr_cents: 400_000,
-                  seats: 40,
-                  renewal_date: '2027-03-01T00:00:00.000Z',
-                  is_active: true,
+                  display_name: 'DEP-2027-002 · Acme Cloud Systems Growth Cluster',
+                  deployment_code: 'DEP-2027-002',
+                  region: 'eu_central',
+                  environment_tier: 'growth',
+                  seat_capacity: 40,
+                  go_live_date: '2026-09-01T00:00:00.000Z',
+                  active: true,
                   owner_id: 'alice',
                 },
               },
             ]
           : [],
+        canonicalSubscriptions: [
+          {
+            externalContractKey: 'SUB-2027-001',
+            companyRef: 'meridian',
+            personRef: 'devon',
+            planName: 'Meridian Data Labs Enterprise Plan',
+            currency: 'USD',
+            billingInterval: 'annual',
+            arrCents: 12_000_000,
+            mrrCents: 1_000_000,
+            seatCount: 120,
+            startedOn: '2026-01-15',
+            termStart: '2026-01-15',
+            termEnd: '2027-01-15',
+            ownerId: 'alice',
+          },
+          {
+            externalContractKey: 'SUB-2027-002',
+            companyRef: 'acme',
+            personRef: 'maya',
+            planName: 'Acme Cloud Systems Growth Pilot',
+            currency: 'USD',
+            billingInterval: 'annual',
+            arrCents: 4_800_000,
+            mrrCents: 400_000,
+            seatCount: 40,
+            startedOn: '2026-03-01',
+            termStart: '2026-03-01',
+            termEnd: '2027-03-01',
+            ownerId: 'alice',
+          },
+        ],
         deals: [
           {
             refId: 'deal_primary',
@@ -1057,9 +1109,49 @@ export async function runCli(argv: string[]): Promise<number> {
         bookPath = `/book/${bTok.rawToken}`;
       }
 
-      const subscriptionsCount = profile.customRecords.filter((r) => r.object === 'subscription').length;
-      const subscriptionsCreated = profile.customRecords.filter(
-        (r) => r.object === 'subscription' && !existingCustomCodes.has(r.uniqueValue.trim().toLowerCase()),
+      const existingSubKeys =
+        profile.canonicalSubscriptions.length > 0
+          ? await withOrgReadQuery<{ external_contract_key: string }>(
+              pool,
+              orgId,
+              `SELECT external_contract_key
+               FROM public.crm_subscriptions
+               WHERE external_contract_key = ANY($1::text[])`,
+              [profile.canonicalSubscriptions.map((s) => s.externalContractKey)],
+            ).then((res) => new Set(res.rows.map((r) => r.external_contract_key)))
+          : new Set<string>();
+
+      let subscriptionsCreated = 0;
+      for (const spec of profile.canonicalSubscriptions) {
+        if (existingSubKeys.has(spec.externalContractKey)) continue;
+        await createSubscription(pool, ctx, {
+          company_id: String(baseComp.results[spec.companyRef]!.id),
+          primary_person_id: String(baseComp.results[spec.personRef]!.id),
+          external_contract_key: spec.externalContractKey,
+          plan_name: spec.planName,
+          currency: spec.currency,
+          billing_interval: spec.billingInterval,
+          status: 'active',
+          current_arr_cents: spec.arrCents,
+          current_mrr_cents: spec.mrrCents,
+          seat_count: spec.seatCount,
+          started_on: spec.startedOn,
+          current_term_start: spec.termStart,
+          current_term_end: spec.termEnd,
+          auto_renew: true,
+          owner_id: spec.ownerId,
+          custom_fields: {},
+          line_items_snapshot: [],
+        });
+        subscriptionsCreated += 1;
+      }
+
+      const subscriptionsCount = profile.canonicalSubscriptions.length;
+      const workspaceDeploymentsCount = profile.customRecords.filter(
+        (r) => r.object === 'workspace_deployment',
+      ).length;
+      const workspaceDeploymentsCreated = profile.customRecords.filter(
+        (r) => r.object === 'workspace_deployment' && !existingCustomCodes.has(r.uniqueValue.trim().toLowerCase()),
       ).length;
 
       console.log(
@@ -1069,15 +1161,20 @@ export async function runCli(argv: string[]): Promise<number> {
             orgId,
             pack: packSlug,
             idempotent_reused: Boolean(
-              dealsCreated === 0 && quotesCreated === 0 && customRecordsCreated === 0,
+              dealsCreated === 0 &&
+                quotesCreated === 0 &&
+                customRecordsCreated === 0 &&
+                subscriptionsCreated === 0,
             ),
             seeded: {
               companies: profile.companies.length,
               people: profile.people.length,
               deals: profile.deals.length,
+              workspace_deployments: workspaceDeploymentsCount,
               subscriptions: subscriptionsCount,
               quotes: 1,
               deals_created: dealsCreated,
+              workspace_deployments_created: workspaceDeploymentsCreated,
               subscriptions_created: subscriptionsCreated,
               quotes_created: quotesCreated,
             },

@@ -324,6 +324,127 @@ describe('filterAndMaskPipelineBoard', () => {
     assert.equal(stageDeals[0].id, 'd1');
     assert.ok(!('amount_cents' in stageDeals[0]) && !('weighted_cents' in stageDeals[0]));
   });
+
+  it('conceals derived PipelineBoard next-step fields when quote, task, or activity objects or fields are restricted', () => {
+    const derivedDeal = deal('d_next', ME, 4_500_000, {
+      pending_quote: true,
+      pending_quote_title: 'Confidential Enterprise Order Form v3',
+      pending_quote_status: 'pending_approval',
+      next_task_title: 'Call CFO regarding redlines',
+      next_task_due_at: '2027-02-18T17:00:00.000Z',
+      next_activity_summary: 'Secret pricing walkthrough with procurement',
+      custom_fields: {
+        margin_note: 'thin-margin',
+        pending_quote_title: 'Nested Confidential Order Form',
+        next_activity_summary: 'Nested Secret Walkthrough',
+      },
+    });
+    const derivedBoard = {
+      ...BOARD,
+      sqlScopedAggregates: true,
+      columns: [column('proposal', [derivedDeal])],
+    };
+    const legacyDerivedBoard = {
+      ...BOARD,
+      columns: [column('proposal', [derivedDeal])],
+    };
+
+    const checkBothSurfaces = (policy, verify) => {
+      const sqlOut = pure(derivedBoard, (b) => filterAndMaskPipelineBoard(b, policy, ME));
+      const legacyOut = pure(legacyDerivedBoard, (b) => filterAndMaskPipelineBoard(b, policy, ME));
+      const stageOut = pure([derivedDeal], (ds) => filterAndMaskPipelineStageDeals(ds, policy, ME));
+      verify(sqlOut.columns[0].deals[0], 'board(sqlScoped)');
+      verify(legacyOut.columns[0].deals[0], 'board(legacy)');
+      verify(stageOut[0], 'stageDeals');
+    };
+
+    // Unrestricted policy preserves all derived fields
+    checkBothSurfaces(OPEN, (d, label) => {
+      assert.equal(d.pending_quote, true, label);
+      assert.equal(d.pending_quote_title, 'Confidential Enterprise Order Form v3', label);
+      assert.equal(d.pending_quote_status, 'pending_approval', label);
+      assert.equal(d.next_task_title, 'Call CFO regarding redlines', label);
+      assert.equal(d.next_task_due_at, '2027-02-18T17:00:00.000Z', label);
+      assert.equal(d.next_activity_summary, 'Secret pricing walkthrough with procurement', label);
+    });
+
+    // Unreadable quote conceals pending_quote, pending_quote_title, and pending_quote_status
+    checkBothSurfaces(noRead('quote'), (d, label) => {
+      assert.equal('pending_quote' in d, false, label);
+      assert.equal('pending_quote_title' in d, false, label);
+      assert.equal('pending_quote_status' in d, false, label);
+      assert.equal('pending_quote_title' in d.custom_fields, false, label);
+      assertNoLeak(d, 'Confidential Enterprise Order Form v3', 'Nested Confidential Order Form', 'pending_approval');
+      assert.equal(d.next_task_title, 'Call CFO regarding redlines', label);
+      assert.equal(d.next_activity_summary, 'Secret pricing walkthrough with procurement', label);
+    });
+
+    // Concealing quote.title hides pending_quote_title (and string pending_quote) while keeping boolean pending_quote and status
+    checkBothSurfaces(hide('quote', 'title'), (d, label) => {
+      assert.equal(d.pending_quote, true, label);
+      assert.equal('pending_quote_title' in d, false, label);
+      assert.equal('pending_quote_title' in d.custom_fields, false, label);
+      assert.equal(d.pending_quote_status, 'pending_approval', label);
+      assertNoLeak(d, 'Confidential Enterprise Order Form v3', 'Nested Confidential Order Form');
+    });
+    const stringQuoteDeal = deal('d_str_q', ME, 1_000_000, { pending_quote: 'Secret Quote Title String' });
+    const maskedStrQuote = filterAndMaskPipelineStageDeals([stringQuoteDeal], hide('quote', 'title'), ME)[0];
+    assert.equal('pending_quote' in maskedStrQuote, false);
+    assertNoLeak(maskedStrQuote, 'Secret Quote Title String');
+
+    // Concealing quote.status hides pending_quote_status while keeping pending_quote and pending_quote_title
+    checkBothSurfaces(hide('quote', 'status'), (d, label) => {
+      assert.equal(d.pending_quote, true, label);
+      assert.equal(d.pending_quote_title, 'Confidential Enterprise Order Form v3', label);
+      assert.equal('pending_quote_status' in d, false, label);
+      assertNoLeak(d, 'pending_approval');
+    });
+
+    // Unreadable task conceals next_task_title and next_task_due_at
+    checkBothSurfaces(noRead('task'), (d, label) => {
+      assert.equal('next_task_title' in d, false, label);
+      assert.equal('next_task_due_at' in d, false, label);
+      assertNoLeak(d, 'Call CFO regarding redlines', '2027-02-18T17:00:00.000Z');
+      assert.equal(d.next_activity_summary, 'Secret pricing walkthrough with procurement', label);
+      assert.equal(d.pending_quote_title, 'Confidential Enterprise Order Form v3', label);
+    });
+
+    // Concealing task.title or task.due_at masks only the corresponding field
+    checkBothSurfaces(hide('task', 'title'), (d, label) => {
+      assert.equal('next_task_title' in d, false, label);
+      assert.equal(d.next_task_due_at, '2027-02-18T17:00:00.000Z', label);
+      assertNoLeak(d, 'Call CFO regarding redlines');
+    });
+    checkBothSurfaces(hide('task', 'due_at'), (d, label) => {
+      assert.equal(d.next_task_title, 'Call CFO regarding redlines', label);
+      assert.equal('next_task_due_at' in d, false, label);
+      assertNoLeak(d, '2027-02-18T17:00:00.000Z');
+    });
+
+    // Unreadable activity conceals next_task_title, next_task_due_at, AND next_activity_summary
+    checkBothSurfaces(noRead('activity'), (d, label) => {
+      assert.equal('next_task_title' in d, false, label);
+      assert.equal('next_task_due_at' in d, false, label);
+      assert.equal('next_activity_summary' in d, false, label);
+      assert.equal('next_activity_summary' in d.custom_fields, false, label);
+      assertNoLeak(
+        d,
+        'Call CFO regarding redlines',
+        '2027-02-18T17:00:00.000Z',
+        'Secret pricing walkthrough with procurement',
+        'Nested Secret Walkthrough',
+      );
+      assert.equal(d.pending_quote_title, 'Confidential Enterprise Order Form v3', label);
+    });
+
+    // Any hidden field on activity conceals next_activity_summary
+    checkBothSurfaces(hide('activity', 'body_text'), (d, label) => {
+      assert.equal('next_activity_summary' in d, false, label);
+      assert.equal('next_activity_summary' in d.custom_fields, false, label);
+      assertNoLeak(d, 'Secret pricing walkthrough with procurement', 'Nested Secret Walkthrough');
+      assert.equal(d.next_task_title, 'Call CFO regarding redlines', label);
+    });
+  });
 });
 
 // =========================================================================

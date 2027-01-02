@@ -199,6 +199,7 @@ describe(
            (SELECT COUNT(*)::int FROM public.crm_sequence_templates) AS sequence_templates,
            (SELECT COUNT(*)::int FROM public.crm_custom_records) AS custom_records,
            (SELECT COUNT(*)::int FROM public.crm_config_revisions) AS config_revisions,
+           (SELECT COUNT(*)::int FROM public.crm_object_definitions WHERE slug = 'workspace_deployment') AS deployment_defs,
            (SELECT COUNT(*)::int FROM public.crm_object_definitions WHERE slug = 'subscription') AS subscription_defs,
            (SELECT COUNT(*)::int FROM public.crm_views) AS views`,
       );
@@ -213,7 +214,8 @@ describe(
       assert.equal(row.sequence_templates, 0);
       assert.equal(row.custom_records, 0);
       assert.equal(row.config_revisions, 1);
-      assert.equal(row.subscription_defs, 1);
+      assert.equal(row.deployment_defs, 1);
+      assert.equal(row.subscription_defs, 0);
       assert.ok(row.views >= 2);
 
       // Importing a deal into the fresh workspace immediately surfaces it on the sales board

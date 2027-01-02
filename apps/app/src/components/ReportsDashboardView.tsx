@@ -646,6 +646,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const maySwitchTab = useDraftTabGuard();
   const tabs = new Map([
     ['sales', 'Sales'], ['attribution', 'Where leads come from'], ['renewals', 'Renewals'],
+    ['subscriptions', 'Renewals'],
     ['groups', 'Buying groups'], ['lost', 'Lost deals'], ['charts', 'Your charts'],
   ]);
   const view = tabs.get(useSearchParams()?.get('tab') ?? '') ?? 'Sales';
