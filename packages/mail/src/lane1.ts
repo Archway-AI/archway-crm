@@ -5,6 +5,16 @@ import { assertGrantedMailboxScopes, validateGrantedMailboxScopes } from './oaut
 export type RepMailboxProvider = 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
 export type MailboxPrivacyTier = 'metadata_only' | 'subject_and_metadata' | 'full_content';
 export type MailboxDeliveryStatus = 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
+export type MailContentStatus =
+  | 'complete'
+  | 'snippet_only'
+  | 'external_part_pending'
+  | 'privacy_redacted'
+  | 'unsupported'
+  | 'retrieval_failed';
+
+export const MAX_GMAIL_BODY_ATTACHMENT_BYTES = 512 * 1024;
+export const DEFAULT_GMAIL_ATTACHMENT_TIMEOUT_MS = 15_000;
 
 export function isFullBodyPrivacyTier(tier: string | null | undefined): boolean {
   return tier === 'full_content' || tier === 'full_body';
@@ -31,6 +41,7 @@ export interface SyncedEmailMessage {
   bodyText?: string | null;
   bodyAvailable?: boolean;
   bodyOmittedByPrivacyTier?: boolean;
+  contentStatus?: MailContentStatus;
   occurredAt: string;
 }
 
@@ -48,6 +59,7 @@ export interface RedactedEmailMessage {
   bodyText: string | null;
   bodyAvailable?: boolean;
   bodyOmittedByPrivacyTier?: boolean;
+  contentStatus?: MailContentStatus;
   hasSubjectOrBody?: boolean;
   visibilityLevel: MailboxPrivacyTier;
   occurredAt: string;
@@ -253,28 +265,92 @@ function stripHtmlToPlainText(html: string): string {
     .trim();
 }
 
-interface GmailMimePart {
+export interface GmailMimePart {
   mimeType?: string;
-  body?: { data?: string };
+  filename?: string;
+  headers?: Array<{ name?: string; value?: string }>;
+  body?: { data?: string; attachmentId?: string; size?: number };
   parts?: GmailMimePart[];
 }
 
-function decodeGmailBase64Url(data: string): string {
+export type GmailAttachmentFetchOutcome =
+  | { kind: 'ok'; data: string }
+  | { kind: 'failed'; error: string }
+  | { kind: 'rate_limited'; retryAfterHeader: string | null }
+  | { kind: 'budget_exceeded' };
+
+export type GmailAttachmentFetcher = (
+  attachmentId: string,
+  declaredSize?: number,
+) => Promise<GmailAttachmentFetchOutcome>;
+
+export type ResolvedGmailBodyOutcome =
+  | {
+      kind: 'resolved';
+      bodyText: string | null;
+      bodyAvailable: boolean;
+      bodyOmittedByPrivacyTier: boolean;
+      contentStatus: MailContentStatus;
+    }
+  | { kind: 'rate_limited'; retryAfterHeader: string | null }
+  | { kind: 'budget_exceeded' };
+
+export function decodeGmailBase64Url(data: string): string {
   const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
   return Buffer.from(normalized, 'base64').toString('utf8');
 }
 
-function extractGmailBodyText(payload?: GmailMimePart): string | null {
-  if (!payload) return null;
-  let plain: string | null = null;
-  let html: string | null = null;
+function isGmailAttachmentDisposition(part: GmailMimePart): boolean {
+  if (typeof part.filename === 'string' && part.filename.trim().length > 0) {
+    return true;
+  }
+  if (Array.isArray(part.headers)) {
+    const cd = part.headers.find((h) => h.name?.toLowerCase() === 'content-disposition')?.value ?? '';
+    if (/^\s*attachment\b/i.test(cd)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface GmailBodyCandidates {
+  inlinePlain: string | null;
+  inlineHtml: string | null;
+  plainAttachment: { attachmentId: string; size?: number } | null;
+  htmlAttachment: { attachmentId: string; size?: number } | null;
+  hasSupportedTextPart: boolean;
+}
+
+function collectGmailBodyCandidates(payload?: GmailMimePart): GmailBodyCandidates {
+  const out: GmailBodyCandidates = {
+    inlinePlain: null,
+    inlineHtml: null,
+    plainAttachment: null,
+    htmlAttachment: null,
+    hasSupportedTextPart: false,
+  };
+  if (!payload) return out;
   const walk = (part: GmailMimePart) => {
     const mime = (part.mimeType ?? '').toLowerCase();
-    if (part.body?.data) {
-      if (mime === 'text/plain' && plain === null) {
-        plain = decodeGmailBase64Url(part.body.data).trim();
-      } else if (mime === 'text/html' && html === null) {
-        html = decodeGmailBase64Url(part.body.data);
+    const isTextPart = mime === 'text/plain' || mime === 'text/html';
+    if (isTextPart && !isGmailAttachmentDisposition(part)) {
+      out.hasSupportedTextPart = true;
+      if (typeof part.body?.data === 'string' && part.body.data.length > 0) {
+        if (mime === 'text/plain' && out.inlinePlain === null) {
+          const decoded = decodeGmailBase64Url(part.body.data).trim();
+          if (decoded) out.inlinePlain = decoded;
+        } else if (mime === 'text/html' && out.inlineHtml === null) {
+          const decoded = decodeGmailBase64Url(part.body.data);
+          if (decoded.trim()) out.inlineHtml = decoded;
+        }
+      } else if (typeof part.body?.attachmentId === 'string' && part.body.attachmentId.trim().length > 0) {
+        const attachmentId = part.body.attachmentId.trim();
+        const size = typeof part.body.size === 'number' && Number.isFinite(part.body.size) ? part.body.size : undefined;
+        if (mime === 'text/plain' && out.plainAttachment === null) {
+          out.plainAttachment = { attachmentId, size };
+        } else if (mime === 'text/html' && out.htmlAttachment === null) {
+          out.htmlAttachment = { attachmentId, size };
+        }
       }
     }
     if (Array.isArray(part.parts)) {
@@ -284,12 +360,149 @@ function extractGmailBodyText(payload?: GmailMimePart): string | null {
     }
   };
   walk(payload);
-  if (plain) return plain;
-  if (html) {
-    const stripped = stripHtmlToPlainText(html);
-    if (stripped) return stripped;
+  return out;
+}
+
+export async function resolveGmailMessageBody(opts: {
+  payload?: GmailMimePart;
+  snippet?: string | null;
+  fetchFull: boolean;
+  fetchAttachment?: GmailAttachmentFetcher;
+  maxAttachmentBytes?: number;
+}): Promise<ResolvedGmailBodyOutcome> {
+  const snippetNormalized =
+    typeof opts.snippet === 'string' && opts.snippet.trim().length > 0
+      ? normalizeInboundText(opts.snippet)
+      : null;
+
+  if (!opts.fetchFull) {
+    return {
+      kind: 'resolved',
+      bodyText: snippetNormalized,
+      bodyAvailable: false,
+      bodyOmittedByPrivacyTier: true,
+      contentStatus: 'privacy_redacted',
+    };
   }
-  return null;
+
+  const maxBytes = Math.max(
+    1024,
+    Math.trunc(opts.maxAttachmentBytes ?? MAX_GMAIL_BODY_ATTACHMENT_BYTES),
+  );
+  const candidates = collectGmailBodyCandidates(opts.payload);
+
+  if (candidates.inlinePlain) {
+    return {
+      kind: 'resolved',
+      bodyText: normalizeInboundText(candidates.inlinePlain),
+      bodyAvailable: true,
+      bodyOmittedByPrivacyTier: false,
+      contentStatus: 'complete',
+    };
+  }
+
+  let attachmentFetchFailed = false;
+  let externalPartSkipped = false;
+
+  const tryFetchBodyAttachment = async (
+    att: { attachmentId: string; size?: number },
+    isHtml: boolean,
+  ): Promise<
+    | { kind: 'text'; text: string }
+    | { kind: 'none' }
+    | { kind: 'rate_limited'; retryAfterHeader: string | null }
+    | { kind: 'budget_exceeded' }
+  > => {
+    if (!opts.fetchAttachment) {
+      externalPartSkipped = true;
+      return { kind: 'none' };
+    }
+    if (typeof att.size === 'number' && att.size > maxBytes) {
+      attachmentFetchFailed = true;
+      return { kind: 'none' };
+    }
+    const fetched = await opts.fetchAttachment(att.attachmentId, att.size);
+    if (fetched.kind === 'rate_limited') return fetched;
+    if (fetched.kind === 'budget_exceeded') return fetched;
+    if (fetched.kind === 'failed') {
+      attachmentFetchFailed = true;
+      return { kind: 'none' };
+    }
+    const decodedBytes = Buffer.from(fetched.data.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    if (decodedBytes.byteLength > maxBytes) {
+      attachmentFetchFailed = true;
+      return { kind: 'none' };
+    }
+    const rawText = decodedBytes.toString('utf8');
+    const extracted = isHtml ? stripHtmlToPlainText(rawText) : rawText.trim();
+    if (!extracted) {
+      return { kind: 'none' };
+    }
+    return { kind: 'text', text: normalizeInboundText(extracted) };
+  };
+
+  if (candidates.plainAttachment) {
+    const plainRes = await tryFetchBodyAttachment(candidates.plainAttachment, false);
+    if (plainRes.kind === 'rate_limited' || plainRes.kind === 'budget_exceeded') return plainRes;
+    if (plainRes.kind === 'text') {
+      return {
+        kind: 'resolved',
+        bodyText: plainRes.text,
+        bodyAvailable: true,
+        bodyOmittedByPrivacyTier: false,
+        contentStatus: 'complete',
+      };
+    }
+  }
+
+  if (candidates.inlineHtml) {
+    const stripped = stripHtmlToPlainText(candidates.inlineHtml);
+    if (stripped) {
+      return {
+        kind: 'resolved',
+        bodyText: normalizeInboundText(stripped),
+        bodyAvailable: true,
+        bodyOmittedByPrivacyTier: false,
+        contentStatus: 'complete',
+      };
+    }
+  }
+
+  if (candidates.htmlAttachment) {
+    const htmlRes = await tryFetchBodyAttachment(candidates.htmlAttachment, true);
+    if (htmlRes.kind === 'rate_limited' || htmlRes.kind === 'budget_exceeded') return htmlRes;
+    if (htmlRes.kind === 'text') {
+      return {
+        kind: 'resolved',
+        bodyText: htmlRes.text,
+        bodyAvailable: true,
+        bodyOmittedByPrivacyTier: false,
+        contentStatus: 'complete',
+      };
+    }
+  }
+
+  // Never promote message.snippet to bodyAvailable: true when no decoded MIME body was retrieved.
+  let contentStatus: MailContentStatus;
+  if (attachmentFetchFailed) {
+    contentStatus = 'retrieval_failed';
+  } else if (externalPartSkipped) {
+    contentStatus = 'external_part_pending';
+  } else if (snippetNormalized) {
+    contentStatus = 'snippet_only';
+  } else if (opts.payload && !candidates.hasSupportedTextPart) {
+    contentStatus = 'unsupported';
+  } else {
+    contentStatus = 'snippet_only';
+  }
+
+  return {
+    kind: 'resolved',
+    bodyText: snippetNormalized,
+    bodyAvailable: false,
+    bodyOmittedByPrivacyTier: false,
+    contentStatus,
+  };
 }
 
 function normalizeAddr(raw: string): string {
@@ -367,6 +580,13 @@ export function applyPrivacyTier(
       : isFullTier
         ? false
         : !hasReadableBody;
+  const contentStatus: MailContentStatus =
+    msg.contentStatus ??
+    (hasReadableBody
+      ? 'complete'
+      : bodyOmittedByPrivacyTier || !isFullTier
+        ? 'privacy_redacted'
+        : 'snippet_only');
 
   if (tier === 'metadata_only') {
     return {
@@ -383,6 +603,7 @@ export function applyPrivacyTier(
       bodyText: null,
       bodyAvailable: hasReadableBody,
       bodyOmittedByPrivacyTier,
+      contentStatus,
       hasSubjectOrBody,
       visibilityLevel: 'metadata_only',
       occurredAt: msg.occurredAt,
@@ -408,6 +629,7 @@ export function applyPrivacyTier(
       bodyText: null,
       bodyAvailable: hasReadableBody,
       bodyOmittedByPrivacyTier,
+      contentStatus,
       hasSubjectOrBody,
       visibilityLevel: 'subject_and_metadata',
       occurredAt: msg.occurredAt,
@@ -428,6 +650,7 @@ export function applyPrivacyTier(
     bodyText: content.bodyText || null,
     bodyAvailable: hasReadableBody,
     bodyOmittedByPrivacyTier: false,
+    contentStatus,
     hasSubjectOrBody,
     visibilityLevel: 'full_content',
     occurredAt: msg.occurredAt,
@@ -609,6 +832,10 @@ export interface GmailWorkspaceAdapterOptions {
   reconcileDefaultLookbackSec?: number;
   /** Hard maximum lookback window in seconds for 404 reconciliation (default: 2592000). */
   reconcileMaxLookbackSec?: number;
+  /** Per-request timeout (ms) when retrieving external MIME body attachments (default: 15000). */
+  attachmentTimeoutMs?: number;
+  /** Maximum decoded size in bytes for Gmail body attachments (default: 524288). */
+  maxAttachmentBytes?: number;
 }
 
 const TRANSIENT_GMAIL_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
@@ -963,6 +1190,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   private readonly reconcileOverlapSec: number;
   private readonly reconcileDefaultLookbackSec: number;
   private readonly reconcileMaxLookbackSec: number;
+  private readonly attachmentTimeoutMs: number;
+  private readonly maxAttachmentBytes: number;
 
   constructor(opts: GmailWorkspaceAdapterOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? 'https://gmail.googleapis.com/gmail/v1').replace(/\/+$/, '');
@@ -987,6 +1216,14 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     this.reconcileMaxLookbackSec = Math.max(
       this.reconcileDefaultLookbackSec,
       Math.trunc(opts.reconcileMaxLookbackSec ?? DEFAULT_GMAIL_RECONCILE_MAX_LOOKBACK_SEC),
+    );
+    this.attachmentTimeoutMs = Math.max(
+      100,
+      Math.min(60_000, Math.trunc(opts.attachmentTimeoutMs ?? DEFAULT_GMAIL_ATTACHMENT_TIMEOUT_MS)),
+    );
+    this.maxAttachmentBytes = Math.max(
+      1024,
+      Math.trunc(opts.maxAttachmentBytes ?? MAX_GMAIL_BODY_ATTACHMENT_BYTES),
     );
   }
 
@@ -1129,21 +1366,55 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       .map((s) => normalizeAddr(s))
       .filter((s) => s.includes('@'));
     const isSent = hasGmailLabel(detail.labelIds, 'SENT');
-    const rawBodyText = opts.fetchFull
-      ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
-      : detail.snippet ?? null;
-    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-    // In format=metadata (`!opts.fetchFull`), Gmail only returns a truncated ~100-200 char snippet,
-    // never the full message body. Keep snippet in `bodyText` for immediate in-memory opt-out checks,
-    // while always flagging full body as omitted by privacy tier so truncated opt-outs trigger review.
-    const bodyAvailable = opts.fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
-    const bodyOmittedByPrivacyTier = !opts.fetchFull;
+    const resolvedMessageId = detail.id || messageId;
+    const resolvedBody = await resolveGmailMessageBody({
+      payload: detail.payload,
+      snippet: detail.snippet ?? null,
+      fetchFull: opts.fetchFull,
+      maxAttachmentBytes: this.maxAttachmentBytes,
+      fetchAttachment: async (attachmentId) => {
+        const attUrl = `${this.baseUrl}/users/me/messages/${encodeURIComponent(resolvedMessageId)}/attachments/${encodeURIComponent(attachmentId)}`;
+        const attFetched = await this.fetchWithTransientRetry(attUrl, {
+          headers: opts.authHeaders,
+          signal: AbortSignal.timeout(this.attachmentTimeoutMs),
+        });
+        if (!attFetched.ok) {
+          return { kind: 'failed', error: attFetched.error };
+        }
+        const attRes = attFetched.response;
+        if (!attRes.ok) {
+          const errText = await attRes.text().catch(() => '');
+          return {
+            kind: 'failed',
+            error: `HTTP ${attRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`,
+          };
+        }
+        try {
+          const attBody = (await attRes.json()) as { data?: string; size?: number } | null;
+          if (!attBody || typeof attBody.data !== 'string' || attBody.data.length === 0) {
+            return { kind: 'failed', error: 'Gmail attachment response missing base64url data' };
+          }
+          return { kind: 'ok', data: attBody.data };
+        } catch (err) {
+          return { kind: 'failed', error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    });
+    const bodyOutcome =
+      resolvedBody.kind === 'resolved'
+        ? resolvedBody
+        : {
+            bodyText: detail.snippet ? normalizeInboundText(detail.snippet) : null,
+            bodyAvailable: false,
+            bodyOmittedByPrivacyTier: !opts.fetchFull,
+            contentStatus: 'retrieval_failed' as MailContentStatus,
+          };
     const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
 
     return {
       kind: 'ok',
       message: {
-        externalMessageId: detail.id || messageId,
+        externalMessageId: resolvedMessageId,
         threadId: detail.threadId ?? opts.fallbackThreadId ?? null,
         rfcMessageId,
         inReplyTo,
@@ -1153,9 +1424,10 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
         toEmails,
         subject: subjectVal || '(no subject)',
-        bodyText,
-        bodyAvailable,
-        bodyOmittedByPrivacyTier,
+        bodyText: bodyOutcome.bodyText,
+        bodyAvailable: bodyOutcome.bodyAvailable,
+        bodyOmittedByPrivacyTier: bodyOutcome.bodyOmittedByPrivacyTier,
+        contentStatus: bodyOutcome.contentStatus,
         occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : this.now().toISOString(),
       },
     };
@@ -1473,10 +1745,16 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
         if (m.from) {
           const parsedTs = m.internalDate ? Number(m.internalDate) : Number.NaN;
-          const inlineRawBody = m.bodyText ?? m.snippet ?? null;
+          const hasRealBody = typeof m.bodyText === 'string' && m.bodyText.trim().length > 0;
+          const inlineRawBody = hasRealBody ? m.bodyText! : (m.snippet ?? null);
           const inlineBodyText = inlineRawBody !== null ? normalizeInboundText(inlineRawBody) : null;
-          const inlineBodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
+          const inlineBodyAvailable = fetchFull && hasRealBody;
           const inlineBodyOmittedByPrivacyTier = !fetchFull;
+          const inlineContentStatus: MailContentStatus = !fetchFull
+            ? 'privacy_redacted'
+            : hasRealBody
+              ? 'complete'
+              : 'snippet_only';
           messages.push({
             externalMessageId: id,
             threadId: m.threadId ?? null,
@@ -1489,6 +1767,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
             bodyText: inlineBodyText,
             bodyAvailable: inlineBodyAvailable,
             bodyOmittedByPrivacyTier: inlineBodyOmittedByPrivacyTier,
+            contentStatus: inlineContentStatus,
             occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : nowIso,
           });
           hasMadeProgress = true;

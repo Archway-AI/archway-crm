@@ -20,6 +20,13 @@ export interface IngestedInbound {
   withdrawal?: Awaited<ReturnType<typeof withdrawConsent>>;
   bodyAvailable?: boolean;
   bodyOmittedByPrivacyTier?: boolean;
+  contentStatus?:
+    | 'complete'
+    | 'snippet_only'
+    | 'external_part_pending'
+    | 'privacy_redacted'
+    | 'unsupported'
+    | 'retrieval_failed';
   metadataReviewRequired?: boolean;
   metadataReviewProposalId?: string | null;
   pausedCadenceIds?: string[];
@@ -69,6 +76,13 @@ export interface RedactedSyncMessageInput {
   bodyText: string | null;
   bodyAvailable?: boolean;
   bodyOmittedByPrivacyTier?: boolean;
+  contentStatus?:
+    | 'complete'
+    | 'snippet_only'
+    | 'external_part_pending'
+    | 'privacy_redacted'
+    | 'unsupported'
+    | 'retrieval_failed';
   hasSubjectOrBody?: boolean;
   visibilityLevel: 'metadata_only' | 'subject_and_metadata' | 'full_content';
   occurredAt: string;
@@ -580,9 +594,11 @@ export async function ingestMailboxMessages(
         }
       }
 
-      // Fail-safe privacy alignment: when an inbound reply arrives on a privacy tier that omitted
-      // the full readable body (`bodyAvailable === false`) and was not already detected as an explicit
-      // opt-out, queue an opt_out_compliance human-review card immediately in the sync transaction.
+      // Fail-safe review alignment: whenever an inbound reply lacks a full readable body
+      // (`bodyAvailable === false` — whether omitted by privacy tier OR because only a snippet
+      // was returned / external MIME part retrieval failed on `full_content`) and was not already
+      // detected as an explicit opt-out, queue an opt_out_compliance human-review card immediately
+      // in the sync transaction so opt-outs beyond a snippet are never silently missed.
       // Do NOT mutate crm_cadence_runs directly here: advanceRepCadenceStep is the canonical
       // stop-on-reply gate and halts active cadences with outcome/status = 'stopped_reply' (0 sends)
       // whenever an inbound sync event OR unresolved metadata_only_reply_requires_review proposal exists.
@@ -590,10 +606,7 @@ export async function ingestMailboxMessages(
         (item) =>
           item.msg.direction === 'inbound' &&
           !item.msg.explicitOptOut &&
-          item.msg.bodyAvailable === false &&
-          (item.msg.bodyOmittedByPrivacyTier === true ||
-            item.msg.visibilityLevel === 'subject_and_metadata' ||
-            item.msg.visibilityLevel === 'metadata_only'),
+          item.msg.bodyAvailable === false,
       );
       // Historical empty-content placeholders (no subject and no body, e.g. metadata_only backfill
       // predating any active cadence) only trigger metadata review when an active cadence already
@@ -676,26 +689,46 @@ export async function ingestMailboxMessages(
               reviewTargets.map((t) => t.targetSlug),
               reviewTargets.map((t) => t.targetRecordId),
               reviewTargets.map((t) => t.targetPersonId),
-              reviewTargets.map(
-                (t) =>
-                  `Review inbound reply from ${t.item.msg.counterparty} (body hidden by ${t.item.msg.visibilityLevel})`,
-              ),
-              reviewTargets.map(
-                (t) =>
-                  `Inbound reply from ${t.item.msg.counterparty} arrived while mailbox privacy mode (${t.item.msg.visibilityLevel}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`,
-              ),
-              reviewTargets.map((t) =>
-                JSON.stringify({
+              reviewTargets.map((t) => {
+                const omittedByPrivacy =
+                  t.item.msg.bodyOmittedByPrivacyTier === true ||
+                  t.item.msg.visibilityLevel === 'metadata_only' ||
+                  t.item.msg.visibilityLevel === 'subject_and_metadata';
+                if (omittedByPrivacy) {
+                  return `Review inbound reply from ${t.item.msg.counterparty} (body hidden by ${t.item.msg.visibilityLevel})`;
+                }
+                const statusLabel = t.item.msg.contentStatus ?? 'snippet_only';
+                return `Review inbound reply from ${t.item.msg.counterparty} (full body unavailable: ${statusLabel})`;
+              }),
+              reviewTargets.map((t) => {
+                const omittedByPrivacy =
+                  t.item.msg.bodyOmittedByPrivacyTier === true ||
+                  t.item.msg.visibilityLevel === 'metadata_only' ||
+                  t.item.msg.visibilityLevel === 'subject_and_metadata';
+                if (omittedByPrivacy) {
+                  return `Inbound reply from ${t.item.msg.counterparty} arrived while mailbox privacy mode (${t.item.msg.visibilityLevel}) omitted the full reply body. Automated cadence sends are halted fail-safe on stop-on-reply; review the reply before resuming outreach.`;
+                }
+                const statusLabel = t.item.msg.contentStatus ?? 'snippet_only';
+                return `Inbound reply from ${t.item.msg.counterparty} arrived without a full decoded body (content_status: ${statusLabel}). Automated cadence sends are halted fail-safe so opt-out requests beyond a snippet cannot be missed; review the reply before resuming outreach.`;
+              }),
+              reviewTargets.map((t) => {
+                const omittedByPrivacy =
+                  t.item.msg.bodyOmittedByPrivacyTier === true ||
+                  t.item.msg.visibilityLevel === 'metadata_only' ||
+                  t.item.msg.visibilityLevel === 'subject_and_metadata';
+                return JSON.stringify({
                   reason: 'metadata_only_reply_requires_review',
                   from_email: t.item.msg.counterparty,
                   subject: t.item.msg.subjectMetadata ?? null,
                   external_message_id: t.item.msg.externalMessageId,
                   privacy_tier: t.item.msg.visibilityLevel,
+                  content_status:
+                    t.item.msg.contentStatus ?? (omittedByPrivacy ? 'privacy_redacted' : 'snippet_only'),
                   body_available: false,
-                  body_omitted_by_privacy_tier: true,
+                  body_omitted_by_privacy_tier: omittedByPrivacy,
                   paused_cadence_ids: [],
-                }),
-              ),
+                });
+              }),
             ],
           );
           for (const row of reviewPropRes.rows) {
@@ -724,6 +757,7 @@ export async function ingestMailboxMessages(
           ...(msg.bodyOmittedByPrivacyTier !== undefined
             ? { bodyOmittedByPrivacyTier: msg.bodyOmittedByPrivacyTier }
             : {}),
+          ...(msg.contentStatus !== undefined ? { contentStatus: msg.contentStatus } : {}),
           ...(isMetadataReview
             ? {
                 metadataReviewRequired: true,

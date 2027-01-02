@@ -2,7 +2,10 @@ import { mintSignedPortalToken, verifySignedPortalToken } from '@archwayai/crm-c
 import { CrmDomainError, type ActorContext, type CrmRepository } from '@archwayai/crm-db';
 import {
   buildQuoteProposalEmail,
+  classifyMailSendError,
+  computeMailAttemptRequestDigest,
   resolveOutboundRecordReplyTo,
+  transportSupportsProviderIdempotency,
   type QuoteEmailLineItem,
 } from '@archwayai/crm-mail';
 import { buildQuoteIssueWarrantBinding } from './ledger.js';
@@ -197,11 +200,29 @@ export async function deliverQuoteProposalEmail(
       },
     );
   }
+  const mailPayload = {
+    to: [recipientEmail],
+    from: runtime.mailFrom,
+    replyTo,
+    subject: rendered.subject,
+    text: rendered.text,
+    ...(rendered.html ? { html: rendered.html } : {}),
+    category: 'quote_proposal' as const,
+    idempotencyKey: opts.idempotencyKey,
+    orgId: ctx.orgId,
+    tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: quoteId },
+  };
+  const requestDigest = computeMailAttemptRequestDigest(mailPayload);
+  const supportsIdem = transportSupportsProviderIdempotency(runtime.mail);
   if (typeof runtime.repo.reserveQuoteIssueDispatch === 'function') {
     await runtime.repo.reserveQuoteIssueDispatch(ctx, quoteId, {
       ledgerActionId: opts.ledgerActionId,
       restIdempotencyKey: opts.restIdempotencyKey ?? null,
       provider: runtime.mail.provider ?? 'unknown',
+      fromAddress: runtime.mailFrom,
+      operationKey: opts.idempotencyKey,
+      requestDigest,
+      supportsProviderIdempotency: supportsIdem,
       recipientEmail,
       buyerRoomUrl: links.buyerRoomUrl,
       pdfUrl: links.pdfUrl,
@@ -210,22 +231,9 @@ export async function deliverQuoteProposalEmail(
   }
   let sent;
   try {
-    sent = await runtime.mail.send({
-      to: [recipientEmail],
-      from: runtime.mailFrom,
-      replyTo,
-      subject: rendered.subject,
-      text: rendered.text,
-      ...(rendered.html ? { html: rendered.html } : {}),
-      category: 'quote_proposal',
-      idempotencyKey: opts.idempotencyKey,
-      orgId: ctx.orgId,
-      tags: { org_id: ctx.orgId, deal_id: String(quote.deal_id), quote_id: quoteId },
-    });
+    sent = await runtime.mail.send(mailPayload);
   } catch (err) {
     if (typeof runtime.repo.recordQuoteDeliveryAttempt === 'function') {
-      const { classifyMailSendError, transportSupportsProviderIdempotency } = await import('@archwayai/crm-mail');
-      const supportsIdem = transportSupportsProviderIdempotency(runtime.mail);
       const classified = classifyMailSendError(err);
       const nextDeliveryStatus =
         !supportsIdem && !classified.definitePreSendFailure ? 'delivery_uncertain' : 'failed';
@@ -241,6 +249,13 @@ export async function deliverQuoteProposalEmail(
           error: err instanceof Error ? err.message : String(err),
           ledger_action_id: opts.ledgerActionId,
           ledger_receipt_id: null,
+          from_address: runtime.mailFrom,
+          operation_key: opts.idempotencyKey,
+          request_digest: requestDigest,
+          supports_provider_idempotency: supportsIdem,
+          attempt_state: classified.definitePreSendFailure
+            ? 'cleared_definite_pre_send_failure'
+            : 'dispatched_unresolved',
         })
         .catch(() => {});
     }

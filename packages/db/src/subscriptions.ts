@@ -1161,6 +1161,232 @@ async function syncCompanyArrEffectiveTx(
   await syncCompaniesArrEffectiveTx(client, [companyId], opts);
 }
 
+export interface SyncCompaniesArrFromSubscriptionsTxOptions {
+  asOfDate?: string;
+  includeArchived?: boolean;
+  preserveManualWhenNoSubscriptions?: boolean;
+  forceZeroCompanyIds?: readonly string[];
+}
+
+export interface SyncCompaniesArrFromSubscriptionsTxRow {
+  company_id: string;
+  currency: string;
+  arr_cents: number;
+  updated: boolean;
+}
+
+/**
+ * Recomputes canonical effective-dated subscription-derived `crm_companies.arr_cents` for a set
+ * of companies inside an existing transaction (zero DB loops). Handles exact single-currency sums
+ * and deterministic FX conversion into each company's currency via `crm_fx_rates` when active
+ * subscriptions span multiple currencies; fails closed (leaves `arr_cents` unchanged) if a
+ * cross-currency FX pair is missing.
+ */
+export async function syncCompaniesArrFromSubscriptionsTx(
+  client: PoolClient,
+  companyIds: readonly string[],
+  opts: SyncCompaniesArrFromSubscriptionsTxOptions = {},
+): Promise<SyncCompaniesArrFromSubscriptionsTxRow[]> {
+  const uniqueCompanyIds = [...new Set(companyIds.filter((id) => UUID_RE.test(id)))];
+  if (uniqueCompanyIds.length === 0) return [];
+
+  const effectiveAsOf = resolveAsOfDate(opts.asOfDate);
+  const includeArchived = opts.includeArchived === true;
+  const preserveManualWhenNoSubs = opts.preserveManualWhenNoSubscriptions === true;
+  const forceZeroSet = new Set(opts.forceZeroCompanyIds ?? []);
+
+  const compRes = await client.query<{
+    id: string;
+    currency: string;
+    arr_cents: string | null;
+    archived_at: Date | string | null;
+  }>(
+    `SELECT id::text AS id,
+            UPPER(COALESCE(NULLIF(BTRIM(currency), ''), 'USD')) AS currency,
+            arr_cents::text AS arr_cents,
+            archived_at
+     FROM public.crm_companies
+     WHERE id = ANY($1::uuid[])`,
+    [uniqueCompanyIds],
+  );
+  if (compRes.rows.length === 0) return [];
+
+  const subsRes = await client.query<{
+    company_id: string;
+    currency: string;
+    effective_status: string;
+    effective_arr_cents: string;
+  }>(
+    `SELECT
+       s.company_id::text AS company_id,
+       UPPER(s.currency) AS currency,
+       CASE
+         WHEN s.status = 'paused' THEN
+           CASE WHEN eff.event_type = 'churn' THEN 'churned' ELSE 'paused' END
+         WHEN s.status = 'pending' AND s.current_arr_cents > 0 THEN
+           CASE WHEN eff.event_type = 'churn' THEN 'churned' ELSE 'pending' END
+         WHEN eff.id IS NULL THEN
+           CASE WHEN fut.id IS NOT NULL THEN 'pending' ELSE s.status END
+         WHEN eff.event_type = 'churn' THEN 'churned'
+         ELSE 'active'
+       END AS effective_status,
+       CASE
+         WHEN eff.id IS NOT NULL THEN
+           CASE WHEN eff.event_type = 'churn' THEN 0::bigint ELSE eff.new_arr_cents::bigint END
+         WHEN fut.id IS NOT NULL AND NOT (s.status = 'paused' OR (s.status = 'pending' AND s.current_arr_cents > 0)) THEN
+           0::bigint
+         ELSE s.current_arr_cents::bigint
+       END::text AS effective_arr_cents
+     FROM public.crm_subscriptions s
+     LEFT JOIN LATERAL (
+       SELECT r.id, r.event_type, r.new_arr_cents
+       FROM public.crm_subscription_revisions r
+       WHERE r.subscription_id = s.id
+         AND r.effective_from <= $2::date
+       ORDER BY (r.effective_to IS NULL OR r.effective_to >= $2::date) DESC,
+                r.effective_from DESC,
+                r.revision_num DESC
+       LIMIT 1
+     ) eff ON true
+     LEFT JOIN LATERAL (
+       SELECT r.id
+       FROM public.crm_subscription_revisions r
+       WHERE r.subscription_id = s.id
+         AND r.effective_from > $2::date
+       ORDER BY r.effective_from ASC, r.revision_num ASC
+       LIMIT 1
+     ) fut ON true
+     WHERE s.company_id = ANY($1::uuid[])`,
+    [uniqueCompanyIds, effectiveAsOf],
+  );
+
+  const subsByCompany = new Map<
+    string,
+    Array<{ currency: string; effective_status: string; effective_arr_cents: number }>
+  >();
+  for (const row of subsRes.rows) {
+    const list = subsByCompany.get(row.company_id) ?? [];
+    list.push({
+      currency: row.currency.toUpperCase(),
+      effective_status: row.effective_status,
+      effective_arr_cents: toSafeInt(row.effective_arr_cents),
+    });
+    subsByCompany.set(row.company_id, list);
+  }
+
+  let needsFx = false;
+  for (const comp of compRes.rows) {
+    if (!includeArchived && comp.archived_at !== null) continue;
+    const subs = subsByCompany.get(comp.id) ?? [];
+    for (const s of subs) {
+      if (s.effective_status === 'active' && s.effective_arr_cents > 0 && s.currency !== comp.currency) {
+        needsFx = true;
+        break;
+      }
+    }
+    if (needsFx) break;
+  }
+
+  const fxMap = new Map<string, number>();
+  if (needsFx) {
+    const fxRes = await client.query<{
+      from_currency: string;
+      to_currency: string;
+      rate_micros: string | number;
+    }>(`SELECT from_currency, to_currency, rate_micros FROM public.crm_fx_rates`);
+    for (const r of fxRes.rows) {
+      fxMap.set(`${r.from_currency.toUpperCase()}->${r.to_currency.toUpperCase()}`, Number(r.rate_micros));
+    }
+  }
+
+  const updateIds: string[] = [];
+  const updateArrs: number[] = [];
+  const results: SyncCompaniesArrFromSubscriptionsTxRow[] = [];
+
+  for (const comp of compRes.rows) {
+    const currentArr = comp.arr_cents === null ? null : toSafeInt(comp.arr_cents);
+    if (!includeArchived && comp.archived_at !== null) {
+      results.push({
+        company_id: comp.id,
+        currency: comp.currency,
+        arr_cents: currentArr ?? 0,
+        updated: false,
+      });
+      continue;
+    }
+
+    const allSubs = subsByCompany.get(comp.id) ?? [];
+    const activeSubs = allSubs.filter((s) => s.effective_status === 'active' && s.effective_arr_cents > 0);
+
+    let nextArr: number | null = null;
+    if (allSubs.length === 0) {
+      if (forceZeroSet.has(comp.id)) {
+        nextArr = 0;
+      } else if (!preserveManualWhenNoSubs) {
+        nextArr = 0;
+      }
+    } else if (activeSubs.length === 0) {
+      nextArr = 0;
+    } else {
+      const targetCcy = comp.currency;
+      const allSameAsTarget = activeSubs.every((s) => s.currency === targetCcy);
+      if (allSameAsTarget) {
+        nextArr = activeSubs.reduce((sum, s) => sum + s.effective_arr_cents, 0);
+      } else {
+        const sourceCurrencies = activeSubs.map((s) => s.currency);
+        const { spec, missingPairs } = buildFxSqlArrays(sourceCurrencies, targetCcy, fxMap);
+        if (missingPairs.length === 0) {
+          const ratioByCcy = new Map<string, { num: bigint; den: bigint }>();
+          for (let i = 0; i < spec.currencies.length; i += 1) {
+            ratioByCcy.set(spec.currencies[i]!, {
+              num: BigInt(spec.multNums[i]!),
+              den: BigInt(spec.multDens[i]!),
+            });
+          }
+          let totalBig = 0n;
+          for (const s of activeSubs) {
+            const ratio = ratioByCcy.get(s.currency)!;
+            totalBig += (BigInt(s.effective_arr_cents) * ratio.num + ratio.den / 2n) / ratio.den;
+          }
+          nextArr = Number(totalBig);
+        }
+      }
+    }
+
+    if (nextArr !== null && nextArr !== currentArr) {
+      updateIds.push(comp.id);
+      updateArrs.push(nextArr);
+      results.push({
+        company_id: comp.id,
+        currency: comp.currency,
+        arr_cents: nextArr,
+        updated: true,
+      });
+    } else {
+      results.push({
+        company_id: comp.id,
+        currency: comp.currency,
+        arr_cents: nextArr ?? currentArr ?? 0,
+        updated: false,
+      });
+    }
+  }
+
+  if (updateIds.length > 0) {
+    await client.query(
+      `UPDATE public.crm_companies c
+       SET arr_cents = u.arr_cents,
+           updated_at = now()
+       FROM unnest($1::uuid[], $2::bigint[]) AS u(id, arr_cents)
+       WHERE c.id = u.id
+         AND c.arr_cents IS DISTINCT FROM u.arr_cents`,
+      [updateIds, updateArrs],
+    );
+  }
+
+  return results;
+}
+
 /**
  * Bulk-SQL, idempotent effective-date materialization sweep for an org under PostgreSQL 18 FORCE RLS.
  * Finds every subscription whose projected state as of `asOfDate` (including due revisions and due

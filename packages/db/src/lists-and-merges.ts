@@ -17,6 +17,7 @@ import {
   type ActorContext,
 } from './repository.js';
 import { loadObjectMeta } from './schema-meta.js';
+import { syncCompaniesArrFromSubscriptionsTx } from './subscriptions.js';
 import {
   extractPersonEmailIdentities,
   findSuppressedEmailsTx,
@@ -100,6 +101,8 @@ export interface MergeRecordsReversibleResult {
     deals: number;
     subscriptions: number;
     email_identities: number;
+    cadence_runs_repointed?: number;
+    cadence_runs_paused_duplicates?: number;
   };
 }
 
@@ -130,6 +133,7 @@ export interface UndoRecordMergeResult {
     deals: number;
     subscriptions: number;
     email_identities: number;
+    cadence_runs?: number;
   };
   compliance_preserved: boolean;
   already_undone: boolean;
@@ -206,6 +210,21 @@ interface ArchivedFieldUnique {
   record_id: string;
 }
 
+interface RepointedCadenceRun {
+  id: string;
+  person_id: string;
+  cadence_slug: string;
+  previous_status: string;
+}
+
+interface PausedDuplicateCadenceRun {
+  id: string;
+  person_id: string;
+  cadence_slug: string;
+  previous_status: string;
+  previous_stopped_reason: string | null;
+}
+
 interface RepointedManifest {
   activity_ids: string[];
   task_ids: string[];
@@ -223,6 +242,9 @@ interface RepointedManifest {
   deleted_duplicate_email_identities: ArchivedEmailIdentity[];
   added_winner_email_identities: string[];
   deleted_field_unique_rows: ArchivedFieldUnique[];
+  repointed_cadence_runs?: RepointedCadenceRun[];
+  paused_duplicate_cadence_runs?: PausedDuplicateCadenceRun[];
+  repointed_cadence_proposal_ids?: string[];
   _undo_warrant_action_id?: string | null;
   _undo_warrant_input_digest?: string | null;
   _undo_reason?: string | null;
@@ -1384,6 +1406,9 @@ export async function mergeRecordsReversible(
       deleted_duplicate_email_identities: [],
       added_winner_email_identities: [],
       deleted_field_unique_rows: [],
+      repointed_cadence_runs: [],
+      paused_duplicate_cadence_runs: [],
+      repointed_cadence_proposal_ids: [],
     };
 
     // 1. Repoint crm_record_links (archive colliding/self-loop duplicates so undo can re-insert them)
@@ -1691,9 +1716,140 @@ export async function mergeRecordsReversible(
            SET status = 'stopped_consent',
                stopped_reason = 'record_merge_consent_withdrawn',
                updated_at = now()
-           WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+           WHERE person_id = ANY($1::uuid[]) AND status IN ('active', 'paused')`,
           [[winnerId, loserId]],
         );
+      } else {
+        // Handle all non-terminal cadence runs on the archived loser so zero active/paused runs
+        // stay stranded on an archived person AND zero duplicate open enrollments occur on winner.
+        const openRunsRes = await client.query<{
+          id: string;
+          person_id: string;
+          cadence_slug: string;
+          status: string;
+          stopped_reason: string | null;
+        }>(
+          `SELECT id::text AS id, person_id::text AS person_id, cadence_slug, status, stopped_reason
+           FROM public.crm_cadence_runs
+           WHERE person_id = ANY($1::uuid[])
+             AND status IN ('active', 'paused')
+           ORDER BY (status = 'active') DESC, id ASC
+           FOR UPDATE`,
+          [orderedIds],
+        );
+
+        const claimedSlugs = new Set(
+          openRunsRes.rows
+            .filter((r) => r.person_id === winnerId)
+            .map((r) => r.cadence_slug),
+        );
+        const loserOpenRuns = openRunsRes.rows.filter((r) => r.person_id === loserId);
+        const runsToRepoint: RepointedCadenceRun[] = [];
+        const runsToPause: PausedDuplicateCadenceRun[] = [];
+
+        for (const run of loserOpenRuns) {
+          if (!claimedSlugs.has(run.cadence_slug)) {
+            claimedSlugs.add(run.cadence_slug);
+            runsToRepoint.push({
+              id: run.id,
+              person_id: run.person_id,
+              cadence_slug: run.cadence_slug,
+              previous_status: run.status,
+            });
+          } else {
+            runsToPause.push({
+              id: run.id,
+              person_id: run.person_id,
+              cadence_slug: run.cadence_slug,
+              previous_status: run.status,
+              previous_stopped_reason: run.stopped_reason,
+            });
+          }
+        }
+
+        if (runsToRepoint.length > 0) {
+          const repointIds = runsToRepoint.map((r) => r.id);
+          await client.query(
+            `UPDATE public.crm_cadence_runs
+             SET person_id = $2, updated_at = now()
+             WHERE person_id = $1 AND id = ANY($3::uuid[])`,
+            [loserId, winnerId, repointIds],
+          );
+          repointed.repointed_cadence_runs = runsToRepoint;
+
+          // Update linked pending cadence_send proposals cleanly: repoint when winner's effective
+          // primary email matches the proposal recipient, else expire so worker regenerates safely.
+          const pendingPropsRes = await client.query<{
+            id: string;
+            recipient_email: string | null;
+          }>(
+            `SELECT id::text AS id, lower(btrim(payload_json ->> 'recipient_email')) AS recipient_email
+             FROM public.crm_agent_proposals
+             WHERE org_id = $1
+               AND status = 'pending'
+               AND kind = 'cadence_send'
+               AND person_id = $2
+               AND (payload_json ->> 'cadence_run_id') = ANY($3::text[])
+             FOR UPDATE`,
+            [ctx.orgId, loserId, repointIds],
+          );
+          const matchingProposalIds: string[] = [];
+          const mismatchedProposalIds: string[] = [];
+          for (const prop of pendingPropsRes.rows) {
+            if (effectivePrimary && prop.recipient_email === effectivePrimary) {
+              matchingProposalIds.push(prop.id);
+            } else {
+              mismatchedProposalIds.push(prop.id);
+            }
+          }
+          if (matchingProposalIds.length > 0) {
+            await client.query(
+              `UPDATE public.crm_agent_proposals
+               SET person_id = $2,
+                   record_id = CASE WHEN object_slug = 'person' AND record_id = $3 THEN $2 ELSE record_id END,
+                   payload_json = COALESCE(payload_json, '{}'::jsonb) || jsonb_build_object('person_id', $2::text),
+                   updated_at = now()
+               WHERE org_id = $1 AND id = ANY($4::uuid[])`,
+              [ctx.orgId, winnerId, loserId, matchingProposalIds],
+            );
+            repointed.repointed_cadence_proposal_ids = matchingProposalIds;
+          }
+          if (mismatchedProposalIds.length > 0) {
+            await client.query(
+              `UPDATE public.crm_agent_proposals
+               SET status = 'expired',
+                   decline_reason = 'record_merge_recipient_changed',
+                   updated_at = now()
+               WHERE org_id = $1 AND id = ANY($2::uuid[])`,
+              [ctx.orgId, mismatchedProposalIds],
+            );
+          }
+        }
+
+        if (runsToPause.length > 0) {
+          const pauseIds = runsToPause.map((r) => r.id);
+          await client.query(
+            `UPDATE public.crm_cadence_runs
+             SET status = 'paused',
+                 stopped_reason = 'record_merge_duplicate_cadence',
+                 updated_at = now()
+             WHERE person_id = $1 AND id = ANY($2::uuid[])`,
+            [loserId, pauseIds],
+          );
+          await client.query(
+            `UPDATE public.crm_agent_proposals
+             SET status = 'expired',
+                 decline_reason = 'record_merge_duplicate_cadence',
+                 updated_at = now()
+             WHERE org_id = $1
+               AND status = 'pending'
+               AND kind = 'cadence_send'
+               AND person_id = $2
+               AND (payload_json ->> 'cadence_run_id') = ANY($3::text[])`,
+            [ctx.orgId, loserId, pauseIds],
+          );
+          repointed.paused_duplicate_cadence_runs = runsToPause;
+        }
       }
     }
 
@@ -1790,6 +1946,23 @@ export async function mergeRecordsReversible(
         vals,
       );
       winnerUpdatedAtAfterRaw = updWinnerRes.rows[0]!.updated_at_raw;
+
+      if (objectSlug === 'company') {
+        const arrSynced = await syncCompaniesArrFromSubscriptionsTx(client, [winnerId, loserId], {
+          includeArchived: true,
+          preserveManualWhenNoSubscriptions: true,
+          forceZeroCompanyIds: repointed.subscription_company_ids.length > 0 ? [loserId] : [],
+        });
+        if (arrSynced.some((row) => row.company_id === winnerId && row.updated)) {
+          const tsRes = await client.query<{ updated_at_raw: string }>(
+            `SELECT updated_at::text AS updated_at_raw FROM public.crm_companies WHERE id = $1`,
+            [winnerId],
+          );
+          if (tsRes.rows[0]) {
+            winnerUpdatedAtAfterRaw = tsRes.rows[0].updated_at_raw;
+          }
+        }
+      }
 
       if (objectSlug === 'person' && winningFields?.primary_email_norm !== undefined) {
         const nextPrimary = normalizeEmail(updWinnerRes.rows[0]!.primary_email_norm);
@@ -1941,6 +2114,12 @@ export async function mergeRecordsReversible(
         email_identities:
           repointed.moved_email_identities.length +
           repointed.deleted_duplicate_email_identities.length,
+        ...(objectSlug === 'person'
+          ? {
+              cadence_runs_repointed: repointed.repointed_cadence_runs?.length ?? 0,
+              cadence_runs_paused_duplicates: repointed.paused_duplicate_cadence_runs?.length ?? 0,
+            }
+          : {}),
       },
     };
   });
@@ -2602,6 +2781,7 @@ export async function undoRecordMerge(
     let restoredDeals = 0;
     let restoredSubscriptions = 0;
     let restoredEmailIdentities = 0;
+    let restoredCadenceRuns = 0;
 
     if (objectSlug === 'company') {
       const pplIds = Array.isArray(repointed.people_company_ids) ? repointed.people_company_ids : [];
@@ -2630,6 +2810,13 @@ export async function undoRecordMerge(
         );
         restoredSubscriptions = res.rowCount ?? 0;
       }
+
+      await syncCompaniesArrFromSubscriptionsTx(client, [winnerId, loserId], {
+        includeArchived: false,
+        preserveManualWhenNoSubscriptions: true,
+        forceZeroCompanyIds:
+          subIds.length > 0 && Number(winnerBefore.arr_cents ?? 0) === 0 ? [winnerId] : [],
+      });
     } else if (objectSlug === 'person') {
       const dealIds = Array.isArray(repointed.deal_primary_person_ids) ? repointed.deal_primary_person_ids : [];
       if (dealIds.length > 0) {
@@ -2719,6 +2906,69 @@ export async function undoRecordMerge(
           [winnerId, winnerOrigPrimary],
         );
       }
+
+      const loserConsentCheckRes = await client.query<{ consent_state: string }>(
+        `SELECT consent_state FROM public.crm_people WHERE id = $1`,
+        [loserId],
+      );
+      const loserIsWithdrawn = String(loserConsentCheckRes.rows[0]?.consent_state ?? '') === 'withdrawn';
+
+      const repointedRuns = Array.isArray(repointed.repointed_cadence_runs)
+        ? repointed.repointed_cadence_runs
+        : [];
+      if (repointedRuns.length > 0) {
+        const repointRunIds = repointedRuns.map((r) => r.id);
+        const res = await client.query(
+          `UPDATE public.crm_cadence_runs
+           SET person_id = $1,
+               status = CASE WHEN $4::boolean AND status IN ('active', 'paused') THEN 'stopped_consent' ELSE status END,
+               stopped_reason = CASE WHEN $4::boolean AND status IN ('active', 'paused') THEN 'record_merge_consent_withdrawn' ELSE stopped_reason END,
+               updated_at = now()
+           WHERE person_id = $2 AND id = ANY($3::uuid[])`,
+          [loserId, winnerId, repointRunIds, loserIsWithdrawn],
+        );
+        restoredCadenceRuns += res.rowCount ?? 0;
+      }
+
+      const pausedRuns = Array.isArray(repointed.paused_duplicate_cadence_runs)
+        ? repointed.paused_duplicate_cadence_runs
+        : [];
+      if (pausedRuns.length > 0 && !loserIsWithdrawn) {
+        const res = await client.query(
+          `UPDATE public.crm_cadence_runs r
+           SET person_id = u.person_id,
+               status = u.previous_status,
+               stopped_reason = u.previous_stopped_reason,
+               updated_at = now()
+           FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[])
+             AS u(id, person_id, previous_status, previous_stopped_reason)
+           WHERE r.id = u.id
+             AND r.status = 'paused'
+             AND r.stopped_reason = 'record_merge_duplicate_cadence'`,
+          [
+            pausedRuns.map((r) => r.id),
+            pausedRuns.map((r) => r.person_id),
+            pausedRuns.map((r) => r.previous_status),
+            pausedRuns.map((r) => r.previous_stopped_reason),
+          ],
+        );
+        restoredCadenceRuns += res.rowCount ?? 0;
+      }
+
+      const repointedPropIds = Array.isArray(repointed.repointed_cadence_proposal_ids)
+        ? repointed.repointed_cadence_proposal_ids
+        : [];
+      if (repointedPropIds.length > 0 && !loserIsWithdrawn) {
+        await client.query(
+          `UPDATE public.crm_agent_proposals
+           SET person_id = $2,
+               record_id = CASE WHEN object_slug = 'person' AND record_id = $3 THEN $2 ELSE record_id END,
+               payload_json = COALESCE(payload_json, '{}'::jsonb) || jsonb_build_object('person_id', $2::text),
+               updated_at = now()
+           WHERE org_id = $1 AND status = 'pending' AND id = ANY($4::uuid[])`,
+          [ctx.orgId, loserId, winnerId, repointedPropIds],
+        );
+      }
     } else {
       const deletedUnique = Array.isArray(repointed.deleted_field_unique_rows)
         ? repointed.deleted_field_unique_rows
@@ -2767,6 +3017,7 @@ export async function undoRecordMerge(
         deals: restoredDeals,
         subscriptions: restoredSubscriptions,
         email_identities: restoredEmailIdentities,
+        ...(objectSlug === 'person' ? { cadence_runs: restoredCadenceRuns } : {}),
       },
       compliance_preserved: true,
       already_undone: false,

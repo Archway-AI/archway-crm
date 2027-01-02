@@ -492,6 +492,11 @@ export function getDemoTodayBriefing() {
       mailboxCount: 0,
       agentCount: 0,
       evalRunCount: 0,
+      companyCount: 0,
+      personCount: 0,
+      dealCount: 0,
+      taskCount: 0,
+      proposalCount: 0,
     },
     pendingCaptureCount: 2,
     pendingCaptures: [

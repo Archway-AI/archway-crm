@@ -1,8 +1,12 @@
 import { MailPolicyError } from './index.js';
 import {
   buildM365DeltaSelect,
+  MAX_GMAIL_BODY_ATTACHMENT_BYTES,
   normalizeInboundText,
+  resolveGmailMessageBody,
+  type GmailMimePart,
   type MailboxPrivacyTier,
+  type MailContentStatus,
   type SyncedEmailMessage,
 } from './lane1.js';
 
@@ -72,45 +76,6 @@ function stripHtmlBody(html: string): string {
     .trim();
 }
 
-interface GmailMimePart {
-  mimeType?: string;
-  body?: { data?: string };
-  parts?: GmailMimePart[];
-}
-
-function decodeGmailPartData(data: string): string {
-  const normalized = data.replace(/-/g, '+').replace(/_/g, '/');
-  return Buffer.from(normalized, 'base64').toString('utf8');
-}
-
-function extractGmailPayloadText(payload?: GmailMimePart): string | null {
-  if (!payload) return null;
-  let plain: string | null = null;
-  let html: string | null = null;
-  const walk = (part: GmailMimePart) => {
-    const mime = (part.mimeType ?? '').toLowerCase();
-    if (part.body?.data) {
-      if (mime === 'text/plain' && plain === null) {
-        plain = decodeGmailPartData(part.body.data).trim();
-      } else if (mime === 'text/html' && html === null) {
-        html = decodeGmailPartData(part.body.data);
-      }
-    }
-    if (Array.isArray(part.parts)) {
-      for (const child of part.parts) {
-        walk(child);
-      }
-    }
-  };
-  walk(payload);
-  if (plain) return plain;
-  if (html) {
-    const stripped = stripHtmlBody(html);
-    if (stripped) return stripped;
-  }
-  return null;
-}
-
 function hasGmailLabel(labelIds: readonly string[] | undefined, target: string): boolean {
   if (!Array.isArray(labelIds)) return false;
   const upper = target.toUpperCase();
@@ -167,6 +132,8 @@ export interface GmailBackfillPageInput {
   pendingMessageIds?: string[] | null;
   /** The provider nextPageToken to advance to once `pendingMessageIds` are drained. */
   pendingNextPageToken?: string | null;
+  /** Maximum decoded size in bytes for Gmail body attachments (default: 524288). */
+  maxAttachmentBytes?: number;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date;
@@ -381,9 +348,15 @@ export async function fetchGmailBackfillPage(
 
       if (stub.from) {
         const parsedTs = stub.internalDate ? Number(stub.internalDate) : Number.NaN;
-        const inlineRaw = stub.bodyText ?? stub.snippet ?? null;
+        const hasRealBody = typeof stub.bodyText === 'string' && stub.bodyText.trim().length > 0;
+        const inlineRaw = hasRealBody ? stub.bodyText! : (stub.snippet ?? null);
         const inlineBodyText = inlineRaw !== null ? normalizeInboundText(inlineRaw) : null;
-        const bodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
+        const bodyAvailable = fetchFull && hasRealBody;
+        const contentStatus: MailContentStatus = !fetchFull
+          ? 'privacy_redacted'
+          : hasRealBody
+            ? 'complete'
+            : 'snippet_only';
         outcomes[i] = {
           scanned: true,
           message: {
@@ -398,6 +371,7 @@ export async function fetchGmailBackfillPage(
             bodyText: inlineBodyText,
             bodyAvailable,
             bodyOmittedByPrivacyTier: !fetchFull,
+            contentStatus,
             occurredAt: Number.isFinite(parsedTs)
               ? new Date(parsedTs).toISOString()
               : nowFn().toISOString(),
@@ -495,17 +469,75 @@ export async function fetchGmailBackfillPage(
       .map(normalizeAddressToken)
       .filter((s) => s.includes('@'));
     const isSent = hasGmailLabel(detail.labelIds, 'SENT');
-    const rawBodyText = fetchFull
-      ? extractGmailPayloadText(detail.payload) ?? detail.snippet ?? null
-      : detail.snippet ?? null;
-    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
-    const bodyAvailable = fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
+    const resolvedMessageId = detail.id || id;
+    const maxAttachmentBytes = Math.max(
+      1024,
+      Math.trunc(input.maxAttachmentBytes ?? MAX_GMAIL_BODY_ATTACHMENT_BYTES),
+    );
+    const resolvedBody = await resolveGmailMessageBody({
+      payload: detail.payload,
+      snippet: detail.snippet ?? null,
+      fetchFull,
+      maxAttachmentBytes,
+      fetchAttachment: async (attachmentId) => {
+        const remMs = remainingBudgetMs();
+        if (remMs <= 0) {
+          return { kind: 'budget_exceeded' };
+        }
+        const attTimeoutMs =
+          deadlineMs !== null ? Math.min(requestTimeoutMs, Math.max(1, Math.floor(remMs))) : requestTimeoutMs;
+        const attUrl = `${baseUrl}/users/me/messages/${encodeURIComponent(resolvedMessageId)}/attachments/${encodeURIComponent(attachmentId)}`;
+        let attRes: Response;
+        try {
+          attRes = await fetchImpl(attUrl, {
+            headers: authHeaders,
+            signal: AbortSignal.timeout(attTimeoutMs),
+          });
+        } catch (err) {
+          if (deadlineMs !== null && (remainingBudgetMs() <= 0 || isAbortOrTimeoutError(err))) {
+            return { kind: 'budget_exceeded' };
+          }
+          return { kind: 'failed', error: err instanceof Error ? err.message : String(err) };
+        }
+        if (attRes.status === 429) {
+          return { kind: 'rate_limited', retryAfterHeader: attRes.headers?.get?.('retry-after') ?? null };
+        }
+        if (!attRes.ok) {
+          const errText = await attRes.text().catch(() => '');
+          return {
+            kind: 'failed',
+            error: `HTTP ${attRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`,
+          };
+        }
+        try {
+          const attBody = (await attRes.json()) as { data?: string; size?: number } | null;
+          if (!attBody || typeof attBody.data !== 'string' || attBody.data.length === 0) {
+            return { kind: 'failed', error: 'Gmail attachment response missing base64url data' };
+          }
+          return { kind: 'ok', data: attBody.data };
+        } catch (err) {
+          return { kind: 'failed', error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    });
+    if (resolvedBody.kind === 'rate_limited') {
+      outcomes[slotIdx] = { scanned: true };
+      const until = parseRetryAfterHeader(resolvedBody.retryAfterHeader, nowFn().getTime());
+      if (!rateLimitedUntil || Date.parse(until) > Date.parse(rateLimitedUntil)) {
+        rateLimitedUntil = until;
+      }
+      return;
+    }
+    if (resolvedBody.kind === 'budget_exceeded') {
+      budgetExceeded = true;
+      return;
+    }
     const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
 
     outcomes[slotIdx] = {
       scanned: true,
       message: {
-        externalMessageId: detail.id || id,
+        externalMessageId: resolvedMessageId,
         threadId: detail.threadId ?? readNonEmptyString(stub.threadId),
         rfcMessageId,
         inReplyTo,
@@ -515,9 +547,10 @@ export async function fetchGmailBackfillPage(
         fromEmail: fromVal ? normalizeAddressToken(fromVal) : 'unknown@example.com',
         toEmails,
         subject: subjectVal || '(no subject)',
-        bodyText,
-        bodyAvailable,
-        bodyOmittedByPrivacyTier: !fetchFull,
+        bodyText: resolvedBody.bodyText,
+        bodyAvailable: resolvedBody.bodyAvailable,
+        bodyOmittedByPrivacyTier: resolvedBody.bodyOmittedByPrivacyTier,
+        contentStatus: resolvedBody.contentStatus,
         occurredAt: Number.isFinite(parsedTs)
           ? new Date(parsedTs).toISOString()
           : nowFn().toISOString(),

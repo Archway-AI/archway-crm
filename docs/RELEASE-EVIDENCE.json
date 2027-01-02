@@ -35,7 +35,7 @@
     "paths": 339,
     "operations": 406,
     "v1_operations": 400,
-    "schemas": 702,
+    "schemas": 705,
     "v1_json_2xx_operations": 384,
     "strict_multi_key_2xx_operations": 384,
     "mcp_rpc_2xx_operations": 0,
@@ -48,10 +48,10 @@
     "openapi_all_unconstrained_response_operations": 0,
     "openapi_request_body_typed_operations": 200,
     "openapi_runtime_conformance_operations_verified": 85,
-    "hosted_raw_bytes": 552159,
-    "hosted_gzip_bytes": 62449,
-    "local_raw_bytes": 552087,
-    "local_gzip_bytes": 62423
+    "hosted_raw_bytes": 554923,
+    "hosted_gzip_bytes": 62801,
+    "local_raw_bytes": 554851,
+    "local_gzip_bytes": 62774
   },
   "mcp": {
     "total_tools": 104,
@@ -69,7 +69,7 @@
   },
   "module_lines": {
     "app.ts": 564,
-    "repository.ts": 9677,
+    "repository.ts": 9847,
     "route.ts": 298,
     "phase4.ts": 126
   },

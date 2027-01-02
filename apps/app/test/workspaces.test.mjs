@@ -385,7 +385,71 @@ test('setup shows the connected organization and leaves unconnected services act
   const {TodayOnboardingChecklist} = require('../src/components/TodayOnboardingChecklist.tsx');
   const html = render(TodayOnboardingChecklist,{organizationConnected:true,organizationName:'North',
     mailboxCount:0,agentReady:false,onDismiss:()=>{}});
-  assert.match(html,/1 of 5 done.*North, from Archway Console.*Done.*Connect email/s);
+  assert.match(html,/1 of 5 done \(20%\).*North, from Archway Console.*Done.*Connect email/s);
   assert.match(html,/button[^>]+aria-label="More setup tools"/);
   assert.doesNotMatch(html,/href="\/catalog">Done/);
+});
+test('setup checklist progresses from 0% to partial to 100% on persisted workspace counts without requiring team invites', () => {
+  const {TodayOnboardingChecklist} = require('../src/components/TodayOnboardingChecklist.tsx');
+  const zeroHtml = render(TodayOnboardingChecklist, {
+    organizationConnected: false,
+    companyCount: 0,
+    personCount: 0,
+    mailboxCount: 0,
+    dealCount: 0,
+    taskCount: 0,
+    proposalCount: 0,
+    agentReady: false,
+    onDismiss: () => {},
+  });
+  assert.match(zeroHtml, /0 of 5 done \(0%\)/);
+  assert.match(zeroHtml, /Skip for now/);
+  assert.match(zeroHtml, /Invite teammates \(optional\)/);
+
+  const partialHtml = render(TodayOnboardingChecklist, {
+    organizationConnected: true,
+    organizationName: 'Solo Studio',
+    companyCount: 3,
+    personCount: 0,
+    mailboxCount: 0,
+    dealCount: 1,
+    taskCount: 0,
+    proposalCount: 0,
+    agentReady: false,
+    onDismiss: () => {},
+  });
+  assert.match(partialHtml, /3 of 5 done \(60%\)/);
+  assert.match(partialHtml, /3 customer records persisted/);
+
+  const completeWithMailboxHtml = render(TodayOnboardingChecklist, {
+    organizationConnected: true,
+    organizationName: 'Solo Studio',
+    companyCount: 2,
+    personCount: 1,
+    mailboxCount: 1,
+    dealCount: 1,
+    taskCount: 2,
+    proposalCount: 1,
+    agentReady: true,
+    onDismiss: () => {},
+  });
+  assert.match(completeWithMailboxHtml, /5 of 5 done \(100%\)/);
+  assert.match(completeWithMailboxHtml, /Setup complete/);
+  assert.match(completeWithMailboxHtml, /Finish setup/);
+
+  const completeSoloSkipMailboxHtml = render(TodayOnboardingChecklist, {
+    organizationConnected: true,
+    organizationName: 'Solo Studio',
+    companyCount: 0,
+    personCount: 1,
+    mailboxCount: 0,
+    mailboxSkipped: true,
+    dealCount: 0,
+    taskCount: 1,
+    proposalCount: 1,
+    agentReady: false,
+    onDismiss: () => {},
+  });
+  assert.match(completeSoloSkipMailboxHtml, /5 of 5 done \(100%\)/);
+  assert.match(completeSoloSkipMailboxHtml, /Email setup skipped for now/);
 });
