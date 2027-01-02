@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import { loadRootEnvIfPresent } from '@archwayai/crm-config';
 import {
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
@@ -30,6 +31,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 async function main() {
+  loadRootEnvIfPresent();
   const databaseUrl = nonEmpty(process.env.DATABASE_URL);
   if (!databaseUrl) throw new Error('DATABASE_URL is required (must connect as least-privilege crm_app)');
   const secrets = resolveApiSecretsFromEnv(process.env);

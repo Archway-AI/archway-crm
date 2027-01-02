@@ -1006,12 +1006,15 @@ export function buildDomainComponentSchemas(): Record<string, OpenApiSchema> {
     ThreadingGapsReport: obj(
       {
         generated_at: str(),
+        currency: nstr(),
         min_amount_cents: moneyMinor(),
         open_deals_evaluated: int(),
         avg_stakeholders_per_deal: num(),
         single_threaded_count: int(),
         missing_champion_count: int(),
         at_risk_pipeline_cents: moneyMinor(),
+        totals_by_currency: bag(),
+        missing_fx_pairs: strArr(),
         gaps: { type: 'array', items: bag() },
       },
       { required: ['generated_at', 'min_amount_cents', 'open_deals_evaluated', 'single_threaded_count', 'gaps'] },

@@ -69,6 +69,7 @@ export function registerGtmRoutes(app: ApiApp, appCtx: CrmAppContext): void {
     phase2,
     pipelinesRepo,
     resolveActorPolicy,
+    revenue,
     v17,
     v20,
     v23,
@@ -1227,8 +1228,16 @@ export function registerGtmRoutes(app: ApiApp, appCtx: CrmAppContext): void {
     }
     const minParam = Number(c.req.query('min_amount_cents'));
     const minAmountCents = Number.isFinite(minParam) && minParam >= 0 ? minParam : 2_500_000;
-    const rows = await phase2.getDealThreadingSourceData(actor);
-    const threadingGaps = computeBuyingCommitteeThreadingGaps(rows, { minAmountCents });
+    const targetCurrency = c.req.query('currency') || undefined;
+    const [rows, fxRates] = await Promise.all([
+      phase2.getDealThreadingSourceData(actor),
+      revenue.listFxRates(actor).catch(() => []),
+    ]);
+    const threadingGaps = computeBuyingCommitteeThreadingGaps(rows, {
+      minAmountCents,
+      targetCurrency,
+      fxRates: fxRates as Array<{ from_currency: string; to_currency: string; rate_micros: number }>,
+    });
     return c.json({ ok: true, threading_gaps: threadingGaps });
   });
 
@@ -1259,11 +1268,15 @@ export function registerGtmRoutes(app: ApiApp, appCtx: CrmAppContext): void {
       ? new Set(body.deal_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
       : null;
 
-    const [rows, existingPending] = await Promise.all([
+    const [rows, existingPending, fxRates] = await Promise.all([
       phase2.getDealThreadingSourceData(actor),
       wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
+      revenue.listFxRates(actor).catch(() => []),
     ]);
-    const report = computeBuyingCommitteeThreadingGaps(rows, { minAmountCents });
+    const report = computeBuyingCommitteeThreadingGaps(rows, {
+      minAmountCents,
+      fxRates: fxRates as Array<{ from_currency: string; to_currency: string; rate_micros: number }>,
+    });
     const queuedKeys = new Set(
       existingPending
         .filter((p) => String(p.intent) === 'buying_committee_multithread')
@@ -1333,15 +1346,18 @@ export function registerGtmRoutes(app: ApiApp, appCtx: CrmAppContext): void {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot apply GTM Knowledge Dreaming updates');
     }
 
-    const [originSource, threadingRows, existingFile] = await Promise.all([
+    const [originSource, threadingRows, existingFile, fxRates] = await Promise.all([
       phase2.getGtmOriginBucketSourceData(actor),
       phase2.getDealThreadingSourceData(actor),
       v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
+      revenue.listFxRates(actor).catch(() => []),
     ]);
 
     const originBuckets = computeOriginBucketAnalytics(originSource);
     const revivalRadar = computeClosedLostRevivalRadar(originSource);
-    const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows);
+    const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows, {
+      fxRates: fxRates as Array<{ from_currency: string; to_currency: string; rate_micros: number }>,
+    });
 
     const proposal = synthesizeGtmDreamingProposal({
       originBuckets,
@@ -1670,7 +1686,7 @@ export function registerGtmRoutes(app: ApiApp, appCtx: CrmAppContext): void {
     }
     const maxPerCat = Math.max(1, Math.min(8, Number(body.max_per_category ?? 3) || 3));
 
-    const [originSource, threadingRows, renewals, existingDreamFile, cadenceRuns, existingPending] =
+    const [originSource, threadingRows, renewals, existingDreamFile, cadenceRuns, existingPending, fxRates] =
       await Promise.all([
         phase2.getGtmOriginBucketSourceData(actor),
         phase2.getDealThreadingSourceData(actor).catch(() => []),
@@ -1680,11 +1696,14 @@ export function registerGtmRoutes(app: ApiApp, appCtx: CrmAppContext): void {
         dryRun
           ? Promise.resolve([])
           : wave6.listAgentProposals(actor, { status: 'pending', limit: 120 }).catch(() => []),
+        revenue.listFxRates(actor).catch(() => []),
       ]);
 
     const originBuckets = computeOriginBucketAnalytics(originSource);
     const revivalRadar = computeClosedLostRevivalRadar(originSource);
-    const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows);
+    const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows, {
+      fxRates: fxRates as Array<{ from_currency: string; to_currency: string; rate_micros: number }>,
+    });
     const dreamingProposal = synthesizeGtmDreamingProposal({
       originBuckets,
       revivalRadar,

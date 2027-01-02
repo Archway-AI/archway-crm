@@ -210,6 +210,7 @@ export async function runMailboxSyncForActor(
           ...(m.bodyOmittedByPrivacyTier !== undefined
             ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
             : {}),
+          ...(m.contentStatus !== undefined ? { contentStatus: m.contentStatus } : {}),
           occurredAt: m.occurredAt,
         }));
         nextCursor = adapterRes.nextCursor;
@@ -248,6 +249,7 @@ export async function runMailboxSyncForActor(
           ...(m.bodyOmittedByPrivacyTier !== undefined
             ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
             : {}),
+          ...(m.contentStatus !== undefined ? { contentStatus: m.contentStatus } : {}),
           occurredAt: m.occurredAt,
         }));
         nextCursor = adapterRes.nextCursor;

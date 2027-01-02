@@ -6,6 +6,7 @@ import {
   buildLegacyCustomFieldsEmailExtractSql,
   buildLegacyCustomFieldsEmailMatchSql,
   CADENCE_DISPATCH_RELEASED_PREFIX,
+  checkRecipientComplianceHoldTx,
   CrmDomainError,
   CrmMailboxBackfillRepository,
   CrmOAuthVaultRepository,
@@ -758,6 +759,21 @@ export async function enrollRepCadence(
           );
         }
       }
+      if (isLivePostgresPool(deps.pool)) {
+        const complianceHold = await checkRecipientComplianceHoldTx(client, ctx.orgId, {
+          personId: input.person_id,
+          email: personRow.primary_email_norm,
+        });
+        if (complianceHold.held) {
+          const leadHold = complianceHold.holds[0]!;
+          throw new CrmDomainError(
+            409,
+            'COMPLIANCE_REVIEW_HOLD',
+            `Cannot enroll contact while an unresolved compliance review hold (${leadHold.intent}) is pending. Resolve proposal ${leadHold.proposalId} before enrolling.`,
+            { proposal_id: leadHold.proposalId, intent: leadHold.intent },
+          );
+        }
+      }
     }
 
     const open = await openSequenceRuns(client, ctx.orgId, [input.person_id], input.cadence_slug, 'enroll');
@@ -978,23 +994,18 @@ export async function advanceRepCadenceStep(
       [run.person_id, run.started_at],
     );
 
-    // Stop Condition 1b: Pending metadata-only inbound reply compliance review for this person/email
-    let hasPendingMetadataReview = false;
+    // Stop Condition 1b: Authoritative compliance-review hold check across ALL unresolved
+    // compliance review proposals (opt_out_review, metadata_only_reply_requires_review,
+    // unsubscribe_optout_ambiguous) regardless of when this cadence was enrolled or started.
+    let complianceHoldReason: string | null = null;
     if (isLivePostgresPool(deps.pool)) {
-      const reviewRes = await client.query<{ id: string }>(
-        `SELECT p.id
-         FROM public.crm_agent_proposals p
-         WHERE p.kind = 'opt_out_compliance'
-           AND p.intent = 'metadata_only_reply_requires_review'
-           AND p.status = 'pending'
-           AND (
-             p.person_id = $1
-             OR ($2::text IS NOT NULL AND lower(btrim(COALESCE(p.payload_json->>'from_email', ''))) = $2)
-           )
-         LIMIT 1`,
-        [run.person_id, person.primary_email_norm ? person.primary_email_norm.trim().toLowerCase() : null],
-      );
-      hasPendingMetadataReview = Boolean(reviewRes.rows[0]);
+      const complianceHold = await checkRecipientComplianceHoldTx(client, ctx.orgId, {
+        personId: String(run.person_id),
+        email: person.primary_email_norm,
+      });
+      if (complianceHold.held) {
+        complianceHoldReason = complianceHold.holds[0]!.intent;
+      }
     }
 
     // Stop Condition 2: Linked deal closed (won or lost)
@@ -1011,14 +1022,14 @@ export async function advanceRepCadenceStep(
       run,
       person,
       hasInboundReply: Boolean(replyRes.rows[0]),
-      hasPendingMetadataReview,
+      complianceHoldReason,
       dealClosed,
       hold,
     };
   });
 
   if (!snapshot) return { cadenceRunId, outcome: 'noop' };
-  const { run, person, hasInboundReply, hasPendingMetadataReview, dealClosed, hold } = snapshot;
+  const { run, person, hasInboundReply, complianceHoldReason, dealClosed, hold } = snapshot;
   if (run.status !== 'active' || (opts.scheduled && !run.is_due)) {
     return { cadenceRunId, outcome: 'noop' };
   }
@@ -1092,8 +1103,8 @@ export async function advanceRepCadenceStep(
   if (person.consent_state === 'withdrawn' || person.is_email_suppressed === true) {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
-  if (hasPendingMetadataReview) {
-    return markStopped('stopped_reply', 'metadata_only_reply_requires_review');
+  if (complianceHoldReason) {
+    return markStopped('stopped_reply', complianceHoldReason);
   }
   if (hasInboundReply) {
     return markStopped('stopped_reply', 'Inbound reply detected on mailbox timeline');
@@ -1419,6 +1430,7 @@ export async function advanceRepCadenceStep(
     | 'paused_outbound_interlock'
     | 'paused_existing_customer'
     | 'paused_support_escalation';
+  let claimStopReason: string | null = null;
   const requiredStepIdx = opts.expectedStepIndex ?? stepIdx;
   const requiredPersonId = opts.expectedPersonId ?? String(run.person_id);
   const requiredMailboxId = opts.expectedMailboxId ?? mailboxId;
@@ -1510,6 +1522,16 @@ export async function advanceRepCadenceStep(
         return 'noop';
       }
       if (current.consent_state === 'withdrawn' || current.is_email_suppressed === true) return 'stopped_consent';
+      if (isLivePostgresPool(deps.pool)) {
+        const latestComplianceHold = await checkRecipientComplianceHoldTx(client, ctx.orgId, {
+          personId: requiredPersonId,
+          email: requiredRecipientEmail,
+        });
+        if (latestComplianceHold.held) {
+          claimStopReason = latestComplianceHold.holds[0]!.intent;
+          return 'stopped_reply';
+        }
+      }
       if (current.has_inbound_reply) return 'stopped_reply';
       if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
         return 'deferred_mailbox_unhealthy';
@@ -1583,7 +1605,9 @@ export async function advanceRepCadenceStep(
     throw err;
   }
   if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
-  if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');
+  if (decision === 'stopped_reply') {
+    return markStopped(decision, claimStopReason ?? 'Inbound reply detected on mailbox timeline');
+  }
   if (decision === 'deferred_mailbox_unhealthy') {
     return { cadenceRunId, outcome: 'deferred_mailbox_unhealthy', reason: 'mailbox_sync_unhealthy' };
   }

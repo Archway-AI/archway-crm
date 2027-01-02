@@ -410,7 +410,7 @@ export function registerRevenueAndAnalyticsRoutes(app: ApiApp, appCtx: CrmAppCon
         ? body.currency.trim().toUpperCase()
         : undefined;
 
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, existingDreamFile] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, existingDreamFile, fxRates] = await Promise.all([
       phase2.getRevenueAnalytics(actor, { quarter }).catch(() => null),
       cfg.repo
         .getPipelineBoard(actor, undefined, {
@@ -426,6 +426,7 @@ export function registerRevenueAndAnalyticsRoutes(app: ApiApp, appCtx: CrmAppCon
       phase2.getGtmOriginBucketSourceData(actor).catch(() => null),
       phase2.getDealThreadingSourceData(actor).catch(() => null),
       v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
+      revenue.listFxRates(actor).catch(() => []),
     ]);
 
     const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
@@ -443,7 +444,12 @@ export function registerRevenueAndAnalyticsRoutes(app: ApiApp, appCtx: CrmAppCon
       : null;
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
-    const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
+    const threadingGaps = threadingRows
+      ? computeBuyingCommitteeThreadingGaps(threadingRows, {
+          targetCurrency: currency,
+          fxRates: fxRates as Array<{ from_currency: string; to_currency: string; rate_micros: number }>,
+        })
+      : null;
     const dreamingProposal = originBuckets
       ? synthesizeGtmDreamingProposal({
           originBuckets,
@@ -531,7 +537,7 @@ export function registerRevenueAndAnalyticsRoutes(app: ApiApp, appCtx: CrmAppCon
     const policy = await resolveActorPolicy(actor);
     const dealRule = getObjectRule(policy, 'deal');
     const canViewOrgAnalytics = dealRule.object_access.read && dealRule.row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, widgets, metadata, fxRates] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor, quarter ? { quarter } : undefined).catch(() => null) : Promise.resolve(null),
       dealRule.object_access.read
         ? cfg.repo
@@ -550,10 +556,16 @@ export function registerRevenueAndAnalyticsRoutes(app: ApiApp, appCtx: CrmAppCon
       canViewOrgAnalytics ? phase2.getDealThreadingSourceData(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
+      canViewOrgAnalytics ? revenue.listFxRates(actor).catch(() => []) : Promise.resolve([]),
     ]);
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
-    const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
+    const threadingGaps = threadingRows
+      ? computeBuyingCommitteeThreadingGaps(threadingRows, {
+          targetCurrency: currency,
+          fxRates: fxRates as Array<{ from_currency: string; to_currency: string; rate_micros: number }>,
+        })
+      : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
     if (widgets.length > 0) {
       await Promise.all(

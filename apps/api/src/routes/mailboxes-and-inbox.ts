@@ -19,6 +19,7 @@ import {
   type ActorContext,
   CrmDomainError,
   CrmV20Repository,
+  findComplianceReviewHoldsByPersonIds,
   findSuppressedPersonIds,
   isLivePostgresPool,
   type SequenceStep,
@@ -148,6 +149,9 @@ export function registerMailboxesAndInboxRoutes(app: ApiApp, appCtx: CrmAppConte
         const existingRuns = await openRuns(recordIds);
         const eligibilityFlags = await phase2.getCommercialEligibilityFlags(actor, recordIds);
         const suppressedPersonIds = await findSuppressedPersonIds(cfg.repo.pool, actor.orgId, recordIds);
+        const complianceHoldMap = isLivePostgresPool(cfg.repo.pool)
+          ? await findComplianceReviewHoldsByPersonIds(cfg.repo.pool, actor.orgId, recordIds)
+          : new Map();
 
         const people = personRecords
           .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
@@ -163,6 +167,7 @@ export function registerMailboxesAndInboxRoutes(app: ApiApp, appCtx: CrmAppConte
                 : typeof r.consent_state === 'string'
                   ? r.consent_state
                   : 'unknown',
+              has_compliance_review_hold: complianceHoldMap.has(pid),
               is_existing_customer: flags?.is_existing_customer ?? false,
               has_open_critical_support: flags?.has_open_critical_support ?? false,
             };

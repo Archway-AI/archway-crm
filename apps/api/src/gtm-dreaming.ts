@@ -1,3 +1,5 @@
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
+import { convertCurrencyCents } from '@archwayai/crm-db';
 import { percent, roundedPercent } from './report-rates.js';
 /**
  * Nightly GTM Knowledge Dreaming Loop & Buying Committee Multi-Threading Gaps (Wave T).
@@ -26,6 +28,12 @@ export interface DealThreadingSourceRow {
   }>;
 }
 
+export interface FxRateInput {
+  from_currency: string;
+  to_currency: string;
+  rate_micros: number;
+}
+
 export interface ThreadingGapItem {
   deal_id: string;
   deal_title: string;
@@ -35,7 +43,7 @@ export interface ThreadingGapItem {
   owner_id: string | null;
   primary_person_id: string | null;
   amount_cents: number;
-  currency?: string | null;
+  currency: string;
   close_date: string | null;
   stakeholder_count: number;
   roles_present: string[];
@@ -47,33 +55,123 @@ export interface ThreadingGapItem {
 
 export interface ThreadingGapsReport {
   generated_at: string;
+  currency: string | null;
   min_amount_cents: number;
   open_deals_evaluated: number;
   avg_stakeholders_per_deal: number;
   single_threaded_count: number;
   missing_champion_count: number;
-  at_risk_pipeline_cents: number;
+  at_risk_pipeline_cents: number | null;
+  totals_by_currency: Record<string, number>;
+  missing_fx_pairs: string[];
   gaps: ThreadingGapItem[];
 }
 
 const LATE_STAGE_RE = /proposal|negotiat|security|legal|quote|sow|contract|procurement|commit/i;
 const CHAMPION_RE = /champion|sponsor|lead/i;
 const EXEC_BUYER_RE = /economic|decision|exec|signer|cfo|cto|ceo|vp|buyer/i;
+const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
+
+function normalizeCurrencyCode(raw: string | null | undefined, fallback = 'USD'): string {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toUpperCase();
+    if (ISO_CURRENCY_RE.test(clean)) return clean;
+  }
+  return fallback;
+}
+
+function buildFxRateMap(fxRates?: readonly FxRateInput[] | null): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const row of fxRates ?? []) {
+    const from = typeof row.from_currency === 'string' ? row.from_currency.trim().toUpperCase() : '';
+    const to = typeof row.to_currency === 'string' ? row.to_currency.trim().toUpperCase() : '';
+    const micros = Number(row.rate_micros);
+    if (ISO_CURRENCY_RE.test(from) && ISO_CURRENCY_RE.test(to) && Number.isFinite(micros) && micros > 0) {
+      map.set(`${from}->${to}`, micros);
+    }
+  }
+  return map;
+}
+
+function formatMoney(amountMinor: number, currency: string): string {
+  return formatCanonicalMoney(amountMinor, normalizeCurrencyCode(currency), {
+    trimTrailingZeroDecimals: true,
+  });
+}
+
+export function formatMultiCurrencyTotals(
+  totalsByCurrency: Readonly<Record<string, number>> | null | undefined,
+  opts: {
+    consolidatedCents?: number | null;
+    currency?: string | null;
+    missingFxPairs?: readonly string[] | null;
+  } = {},
+): string {
+  if (
+    typeof opts.consolidatedCents === 'number' &&
+    Number.isFinite(opts.consolidatedCents) &&
+    opts.currency &&
+    ISO_CURRENCY_RE.test(opts.currency.trim().toUpperCase())
+  ) {
+    return formatMoney(opts.consolidatedCents, opts.currency);
+  }
+  const entries = Object.entries(totalsByCurrency ?? {})
+    .filter(([cur, amt]) => ISO_CURRENCY_RE.test(cur.trim().toUpperCase()) && Number.isFinite(amt) && amt > 0)
+    .sort(([a], [b]) => {
+      if (a === 'USD' && b !== 'USD') return -1;
+      if (b === 'USD' && a !== 'USD') return 1;
+      return a.localeCompare(b);
+    });
+  if (entries.length > 0) {
+    return entries.map(([cur, amt]) => formatMoney(amt, cur)).join(' + ');
+  }
+  if (opts.consolidatedCents === 0 && opts.currency) {
+    return formatMoney(0, opts.currency);
+  }
+  return 'Unavailable';
+}
+
+export function formatThreadingRiskAmount(
+  report: Pick<ThreadingGapsReport, 'at_risk_pipeline_cents' | 'currency' | 'totals_by_currency' | 'missing_fx_pairs'>,
+): string {
+  return formatMultiCurrencyTotals(report.totals_by_currency, {
+    consolidatedCents: report.at_risk_pipeline_cents,
+    currency: report.currency,
+    missingFxPairs: report.missing_fx_pairs,
+  });
+}
 
 export function computeBuyingCommitteeThreadingGaps(
   rows: readonly DealThreadingSourceRow[],
-  opts: { minAmountCents?: number; nowIso?: string } = {},
+  opts: {
+    minAmountCents?: number;
+    targetCurrency?: string | null;
+    fxRates?: readonly FxRateInput[] | null;
+    displayLimit?: number;
+    nowIso?: string;
+  } = {},
 ): ThreadingGapsReport {
   const minAmountCents = Math.max(0, opts.minAmountCents ?? 2_500_000);
   const nowIso = opts.nowIso ?? new Date().toISOString();
+  const explicitTargetCurrency =
+    typeof opts.targetCurrency === 'string' && ISO_CURRENCY_RE.test(opts.targetCurrency.trim().toUpperCase())
+      ? opts.targetCurrency.trim().toUpperCase()
+      : null;
+  const fxMap = buildFxRateMap(opts.fxRates);
+  const comparisonCurrency = explicitTargetCurrency ?? 'USD';
 
   let totalStakeholders = 0;
   let singleThreadedCount = 0;
   let missingChampionCount = 0;
-  let atRiskPipelineCents = 0;
+  const totalsByCurrencyMap = new Map<string, number>();
+  const rowCurrencies = new Set<string>();
+  const normalizedByGap = new Map<string, number | null>();
   const gaps: ThreadingGapItem[] = [];
 
   for (const row of rows) {
+    const dealCurrency = normalizeCurrencyCode(row.currency, 'USD');
+    rowCurrencies.add(dealCurrency);
+
     const uniquePeople = new Set<string>();
     const rolesSet = new Set<string>();
     if (row.primary_person_id) uniquePeople.add(row.primary_person_id);
@@ -84,8 +182,10 @@ export function computeBuyingCommitteeThreadingGaps(
     const stakeholderCount = uniquePeople.size;
     totalStakeholders += stakeholderCount;
 
-    const amountCents = Math.max(0, Number(row.amount_cents ?? 0) || 0);
-    if (amountCents < minAmountCents) continue;
+    const amountCents = Math.max(0, Math.trunc(Number(row.amount_cents ?? 0) || 0));
+    const convertedForThreshold = convertCurrencyCents(amountCents, dealCurrency, comparisonCurrency, fxMap);
+    const comparableAmount = convertedForThreshold.ok ? convertedForThreshold.convertedCents : amountCents;
+    if (comparableAmount < minAmountCents) continue;
 
     const roles = Array.from(rolesSet);
     const isLateStage = LATE_STAGE_RE.test(row.stage_slug);
@@ -112,14 +212,16 @@ export function computeBuyingCommitteeThreadingGaps(
     if (gapCodes.length === 0) continue;
 
     const severity: 'high' | 'medium' =
-      stakeholderCount <= 1 && (isLateStage || amountCents >= 5_000_000) ? 'high' : 'medium';
+      stakeholderCount <= 1 && (isLateStage || comparableAmount >= 5_000_000) ? 'high' : 'medium';
 
     const reasons: string[] = [];
     if (stakeholderCount === 0) reasons.push('0 contacts linked');
     else if (stakeholderCount === 1) reasons.push('single-threaded (1 contact)');
     if (missingRoles.length > 0) reasons.push(`missing ${missingRoles.join(' + ')}`);
 
-    atRiskPipelineCents += amountCents;
+    totalsByCurrencyMap.set(dealCurrency, (totalsByCurrencyMap.get(dealCurrency) ?? 0) + amountCents);
+    normalizedByGap.set(row.id, convertedForThreshold.ok ? convertedForThreshold.convertedCents : null);
+
     gaps.push({
       deal_id: row.id,
       deal_title: row.title,
@@ -129,7 +231,7 @@ export function computeBuyingCommitteeThreadingGaps(
       owner_id: row.owner_id,
       primary_person_id: row.primary_person_id,
       amount_cents: amountCents,
-      currency: row.currency ?? null,
+      currency: dealCurrency,
       close_date: row.close_date,
       stakeholder_count: stakeholderCount,
       roles_present: roles,
@@ -140,23 +242,81 @@ export function computeBuyingCommitteeThreadingGaps(
     });
   }
 
+  const gapCurrencies = Array.from(totalsByCurrencyMap.keys()).sort();
+  const totalsByCurrency: Record<string, number> = {};
+  for (const cur of gapCurrencies) {
+    totalsByCurrency[cur] = totalsByCurrencyMap.get(cur)!;
+  }
+
+  const missingFxPairsSet = new Set<string>();
+  let consolidatedCurrency: string | null;
+  let atRiskPipelineCents: number | null;
+
+  if (gapCurrencies.length === 0) {
+    consolidatedCurrency =
+      explicitTargetCurrency ?? (rowCurrencies.size === 1 ? Array.from(rowCurrencies)[0]! : 'USD');
+    atRiskPipelineCents = 0;
+  } else if (gapCurrencies.length === 1 && (!explicitTargetCurrency || explicitTargetCurrency === gapCurrencies[0])) {
+    consolidatedCurrency = gapCurrencies[0]!;
+    atRiskPipelineCents = totalsByCurrency[consolidatedCurrency]!;
+  } else {
+    const target = explicitTargetCurrency ?? 'USD';
+    let convertedSum = 0;
+    for (const cur of gapCurrencies) {
+      const fx = convertCurrencyCents(totalsByCurrency[cur]!, cur, target, fxMap);
+      if (fx.ok) {
+        convertedSum += fx.convertedCents;
+      } else {
+        missingFxPairsSet.add(fx.missingPair);
+      }
+    }
+    if (missingFxPairsSet.size === 0) {
+      consolidatedCurrency = target;
+      atRiskPipelineCents = convertedSum;
+    } else {
+      consolidatedCurrency = null;
+      atRiskPipelineCents = null;
+    }
+  }
+
+  const missingFxPairs = Array.from(missingFxPairsSet).sort();
+  const allNormalized = missingFxPairs.length === 0;
+
+  // Sort deterministically: never compare raw unconverted minor units across different currencies.
   gaps.sort((a, b) => {
     if (a.severity !== b.severity) return a.severity === 'high' ? -1 : 1;
-    return b.amount_cents - a.amount_cents;
+    if (allNormalized) {
+      const aNorm = normalizedByGap.get(a.deal_id) ?? a.amount_cents;
+      const bNorm = normalizedByGap.get(b.deal_id) ?? b.amount_cents;
+      if (aNorm !== bNorm) return bNorm - aNorm;
+    } else {
+      if (a.currency !== b.currency) return a.currency.localeCompare(b.currency);
+      if (a.amount_cents !== b.amount_cents) return b.amount_cents - a.amount_cents;
+    }
+    return a.deal_id.localeCompare(b.deal_id);
   });
+
+  const displayLimit =
+    typeof opts.displayLimit === 'number' && Number.isFinite(opts.displayLimit) && opts.displayLimit >= 0
+      ? Math.trunc(opts.displayLimit)
+      : null;
+  const visibleGaps = displayLimit !== null ? gaps.slice(0, displayLimit) : gaps;
 
   const avgStakeholders =
     rows.length > 0 ? Math.round((totalStakeholders / rows.length) * 10) / 10 : 0;
 
   return {
     generated_at: nowIso,
+    currency: consolidatedCurrency,
     min_amount_cents: minAmountCents,
     open_deals_evaluated: rows.length,
     avg_stakeholders_per_deal: avgStakeholders,
     single_threaded_count: singleThreadedCount,
     missing_champion_count: missingChampionCount,
     at_risk_pipeline_cents: atRiskPipelineCents,
-    gaps,
+    totals_by_currency: totalsByCurrency,
+    missing_fx_pairs: missingFxPairs,
+    gaps: visibleGaps,
   };
 }
 
@@ -168,7 +328,8 @@ export function buildMultiThreadProposal(gap: ThreadingGapItem): {
 } {
   const roleLabel = gap.missing_roles.length > 0 ? gap.missing_roles.join(' and ') : 'second stakeholder';
   const headline = `Multi-thread ${gap.company_name} (${gap.stakeholder_count} linked · add ${roleLabel})`;
-  const rationale = `${gap.summary}. Deals above $25k with only 1 contact stall during procurement and security review.`;
+  const formattedDealValue = formatMoney(gap.amount_cents, gap.currency ?? 'USD');
+  const rationale = `${gap.summary} (${formattedDealValue}). High-value deals with only 1 contact stall during procurement and security review.`;
   const draftSubject = `Quick alignment before next steps — ${gap.company_name}`;
   const draftReplyText = `Hi there,\n\nAhead of our next milestone on ${gap.deal_title}, it usually saves everyone a week if we loop in your technical or finance partner early so security and order-form questions get answered in one pass.\n\nWho else on the ${gap.company_name} side should we include on our shared Buyer Room link?\n\nBest,\nYour Archway Team`;
 
@@ -190,10 +351,6 @@ export interface GtmDreamingProposal {
   diff_preview: string;
   content_markdown: string;
   highlights: string[];
-}
-
-function fmtUsd(cents: number): string {
-  return `$${Math.round(cents / 100).toLocaleString('en-US')}`;
 }
 
 function buildLineDiffPreview(before: string, after: string): {
@@ -230,6 +387,7 @@ export function synthesizeGtmDreamingProposal(input: {
 }): GtmDreamingProposal {
   const generatedAt = input.nowIso ?? new Date().toISOString();
   const ob = input.originBuckets;
+  const obCurrency = normalizeCurrencyCode(ob.currency, 'USD');
   const topBuckets = ob.buckets.filter((b) => b.leads_count > 0 || b.won_deals_count > 0).slice(0, 4);
   const topWinner = topBuckets.find((b) => b.won_deals_count > 0) ?? topBuckets[0] ?? null;
 
@@ -238,20 +396,29 @@ export function synthesizeGtmDreamingProposal(input: {
     highlights.push(`Revenue comparisons withheld pending exchange rates for ${ob.missing_fx_pairs.join(', ')}.`);
   } else if (topWinner) {
     highlights.push(
-      `Top origin bucket: ${topWinner.label} (${topWinner.leads_count} leads, ${topWinner.won_deals_count} won, ${fmtUsd(topWinner.revenue_per_lead_cents)}/lead).`,
+      `Top origin bucket: ${topWinner.label} (${topWinner.leads_count} leads, ${topWinner.won_deals_count} won, ${formatMoney(topWinner.revenue_per_lead_cents, obCurrency)}/lead).`,
     );
   }
   highlights.push(
     `Motion lane calibration: HIGH lane holds ${percent(ob.motion_lanes.high_share_pct)} of routed leads against the ${ob.motion_lanes.target_high_share_pct}% manual focus target.`,
   );
   if (input.revivalRadar && input.revivalRadar.total_revivable_deals > 0) {
+    const revivalMissingFx = input.revivalRadar.missing_fx_pairs ?? [];
+    const revivalAmountText =
+      revivalMissingFx.length > 0
+        ? `consolidated total withheld pending FX for ${revivalMissingFx.join(', ')}`
+        : formatMoney(input.revivalRadar.total_revivable_pipeline_cents, input.revivalRadar.currency ?? 'USD');
     highlights.push(
-      `Closed-lost revival queue: ${input.revivalRadar.total_revivable_deals} timed opportunities (${fmtUsd(input.revivalRadar.total_revivable_pipeline_cents)}) with ${input.revivalRadar.counts.ready_now} ready now.`,
+      `Closed-lost revival queue: ${input.revivalRadar.total_revivable_deals} timed opportunities (${revivalAmountText}) with ${input.revivalRadar.counts.ready_now} ready now.`,
     );
   }
   if (input.threadingGaps && input.threadingGaps.single_threaded_count > 0) {
+    const riskText = formatThreadingRiskAmount(input.threadingGaps);
+    const fxNote = input.threadingGaps.missing_fx_pairs?.length
+      ? `; FX missing for ${input.threadingGaps.missing_fx_pairs.join(', ')}`
+      : '';
     highlights.push(
-      `Multi-threading risk: ${input.threadingGaps.single_threaded_count} high-value open deals are single-threaded (${fmtUsd(input.threadingGaps.at_risk_pipeline_cents)} at risk).`,
+      `Multi-threading risk: ${input.threadingGaps.single_threaded_count} high-value open deals are single-threaded (${riskText} at risk${fxNote}).`,
     );
   }
 
@@ -261,7 +428,7 @@ export function synthesizeGtmDreamingProposal(input: {
       : topBuckets.length > 0
       ? topBuckets.map(
           (b) =>
-            `- **${b.label}** (\`${b.bucket}\`): ${b.leads_count} leads, ${b.won_deals_count}W/${b.lost_deals_count}L (${percent(roundedPercent(b.win_rate_bps))} win rate), ${fmtUsd(b.revenue_per_lead_cents)}/lead${b.avg_won_days_in_motion !== null ? `, ${b.avg_won_days_in_motion}d avg win cycle` : ''}.`,
+            `- **${b.label}** (\`${b.bucket}\`): ${b.leads_count} leads, ${b.won_deals_count}W/${b.lost_deals_count}L (${percent(roundedPercent(b.win_rate_bps))} win rate), ${formatMoney(b.revenue_per_lead_cents, obCurrency)}/lead${b.avg_won_days_in_motion !== null ? `, ${b.avg_won_days_in_motion}d avg win cycle` : ''}.`,
         )
       : ['- No routed origin buckets recorded yet.'];
 
@@ -281,9 +448,12 @@ export function synthesizeGtmDreamingProposal(input: {
   const threadingRules =
     input.threadingGaps && input.threadingGaps.gaps.length > 0
       ? [
-          `- Require at least 2 linked contacts (Champion + Economic Buyer) on deals >= ${fmtUsd(input.threadingGaps.min_amount_cents)} before Proposal.`,
+          `- Require at least 2 linked contacts (Champion + Economic Buyer) on deals >= ${formatMoney(input.threadingGaps.min_amount_cents, input.threadingGaps.currency ?? 'USD')} before Proposal.`,
           `- Current average stakeholders per open deal: ${input.threadingGaps.avg_stakeholders_per_deal}.`,
-          ...input.threadingGaps.gaps.slice(0, 3).map((g) => `- Coaching watch: ${g.summary} (${fmtUsd(g.amount_cents)}).`),
+          `- At-risk pipeline by currency: ${formatThreadingRiskAmount(input.threadingGaps)}${input.threadingGaps.missing_fx_pairs?.length ? ` (consolidated total withheld pending FX for ${input.threadingGaps.missing_fx_pairs.join(', ')})` : ''}.`,
+          ...input.threadingGaps.gaps
+            .slice(0, 3)
+            .map((g) => `- Coaching watch: ${g.summary} (${formatMoney(g.amount_cents, g.currency ?? 'USD')}).`),
         ]
       : ['- Maintain multi-threaded buying committees (Champion + Technical + Economic Buyer) on every enterprise opportunity.'];
 

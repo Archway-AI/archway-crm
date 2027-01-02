@@ -814,6 +814,7 @@ export const classifyReplyRequestSchema = z.object({
 
 export const decideAgentProposalRequestSchema = z.object({
   decision: z.enum(['approve', 'decline']),
+  compliance_resolution: z.enum(['confirm_withdrawal', 'clear_hold']).optional(),
   reason_code: z.string().max(64).optional(),
   note: z.string().max(2000).optional(),
   expected_recipient: z.string().min(1).max(320).optional(),

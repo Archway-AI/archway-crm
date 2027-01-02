@@ -212,7 +212,7 @@ test(
       sequence_slug: 'ab_growth_test',
       person_ids: [buyerId],
     });
-    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.status, 200, `Expected 200 previewing AB sequence: ${previewRes.text}`);
 
     const enrollRes = await api('POST', '/v1/cadences/enroll', {
       sequence_slug: 'ab_growth_test',
@@ -255,9 +255,36 @@ test(
       assignedVariant === 'B' ? 'https://archwayai.com/case-study-b' : 'https://archwayai.com/case-study',
     );
 
-    // Invalid unsubscribe token fails closed (400)
+    // Invalid unsubscribe token fails closed (400) on both GET and POST
+    const badUnsubGet = await app.request('/v1/public/unsubscribe/invalid.token', { method: 'GET' });
+    assert.equal(badUnsubGet.status, 400);
     const badUnsub = await app.request('/v1/public/unsubscribe/invalid.token', { method: 'POST' });
     assert.equal(badUnsub.status, 400);
+
+    // RFC 8058 safety: GET renders confirmation HTML with POST form and performs ZERO DB mutations
+    const getUnsubHtml = await app.request(`/v1/public/unsubscribe/${unsubMatch[1]}`, {
+      headers: { accept: 'text/html' },
+    });
+    assert.equal(getUnsubHtml.status, 200);
+    const getHtmlBody = await getUnsubHtml.text();
+    assert.match(getHtmlBody, /<form[^>]+method="POST"[^>]+action="\/v1\/public\/unsubscribe\//i);
+    assert.match(getHtmlBody, /Confirm Unsubscribe/i);
+
+    const personAfterGet = await withOrgReadQuery(
+      appPool,
+      orgId,
+      `SELECT p.consent_state, r.status AS cadence_status,
+              (SELECT count(*)::int FROM public.crm_email_suppressions WHERE email_norm = 'jordan@buyer.example' AND status = 'suppressed') AS sup_n,
+              (SELECT count(*)::int FROM public.crm_email_tracking_events WHERE event_type = 'unsubscribe' AND recipient_email = 'jordan@buyer.example') AS unsub_ev_n
+       FROM public.crm_people p
+       JOIN public.crm_cadence_runs r ON r.person_id = p.id
+       WHERE p.id = $1 AND r.id = $2`,
+      [buyerId, runId],
+    );
+    assert.equal(personAfterGet.rows[0].consent_state, 'granted', 'GET unsubscribe MUST NOT withdraw consent');
+    assert.equal(personAfterGet.rows[0].cadence_status, 'active', 'GET unsubscribe MUST NOT stop active cadences');
+    assert.equal(personAfterGet.rows[0].sup_n, 0, 'GET unsubscribe MUST NOT write suppressions');
+    assert.equal(personAfterGet.rows[0].unsub_ev_n, 0, 'GET unsubscribe MUST NOT log unsubscribe tracking event');
 
     // Valid RFC 8058 POST one-click unsubscribe opts contact out and stops active cadence
     const postUnsub = await app.request(`/v1/public/unsubscribe/${unsubMatch[1]}`, {
@@ -271,12 +298,13 @@ test(
     assert.equal(postUnsubJson.unsubscribed, true);
     assert.deepEqual(postUnsubJson.stopped_cadence_ids, [runId]);
 
-    // GET HTML confirmation page renders cleanly and stays idempotent
-    const getUnsubHtml = await app.request(`/v1/public/unsubscribe/${unsubMatch[1]}`, {
+    // Repeat POST (including browser HTML form submit) stays idempotent and returns confirmation HTML
+    const postUnsubHtml = await app.request(`/v1/public/unsubscribe/${unsubMatch[1]}`, {
+      method: 'POST',
       headers: { accept: 'text/html' },
     });
-    assert.equal(getUnsubHtml.status, 200);
-    assert.match(await getUnsubHtml.text(), /You have been unsubscribed/);
+    assert.equal(postUnsubHtml.status, 200);
+    assert.match(await postUnsubHtml.text(), /You have been unsubscribed/);
 
     const personAfterUnsub = await withOrgReadQuery(
       appPool,

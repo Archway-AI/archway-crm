@@ -1,6 +1,10 @@
 import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import { percent, rateBps, roundedPercent } from './report-rates.js';
-import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
+import {
+  formatThreadingRiskAmount,
+  type GtmDreamingProposal,
+  type ThreadingGapsReport,
+} from './gtm-dreaming.js';
 import type { OriginBucketAnalyticsReport } from './gtm-router.js';
 import {
   renewalSourceStatus,
@@ -16,6 +20,7 @@ export interface ExecutiveDigestDealRisk {
   company_name: string | null;
   stage_name: string;
   amount_cents: number;
+  currency?: string | null;
   days_in_stage: number;
   reason: string;
 }
@@ -78,7 +83,9 @@ export interface ExecutiveDigestOutput extends RenewalSourceStatus {
     revivable_pipeline_cents: number | null;
     ready_revivals: number | null;
     single_threaded_deals: number;
-    threading_at_risk_cents: number;
+    threading_at_risk_cents: number | null;
+    threading_at_risk_currency: string | null;
+    threading_at_risk_by_currency: Record<string, number>;
     dreaming_has_drift: boolean;
   };
   recommended_actions: string[];
@@ -235,19 +242,33 @@ export function buildExecutivePipelineDigest(input: {
       if (linked <= 1) reasons.push(linked === 0 ? 'no contacts linked' : 'single-threaded');
       if (missingClose) reasons.push('missing close date');
       if (reasons.length > 0) {
+        const dealCur =
+          typeof d.currency === 'string' && /^[A-Z]{3}$/.test(d.currency.trim().toUpperCase())
+            ? d.currency.trim().toUpperCase()
+            : null;
         atRiskDeals.push({
           id: String(d.id ?? ''),
           title: String(d.title ?? 'Untitled deal'),
           company_name: d.company_name ? String(d.company_name) : null,
           stage_name: stageName,
           amount_cents: amount,
+          currency: dealCur,
           days_in_stage: days,
           reason: reasons.join(', '),
         });
       }
     }
   }
-  atRiskDeals.sort((a, b) => b.amount_cents - a.amount_cents || b.days_in_stage - a.days_in_stage);
+  const atRiskCurrencies = new Set(atRiskDeals.map((d) => d.currency ?? currency ?? 'USD'));
+  atRiskDeals.sort((a, b) => {
+    if (atRiskCurrencies.size > 1) {
+      if (a.days_in_stage !== b.days_in_stage) return b.days_in_stage - a.days_in_stage;
+      const aCur = a.currency ?? '';
+      const bCur = b.currency ?? '';
+      if (aCur !== bCur) return aCur.localeCompare(bCur);
+    }
+    return b.amount_cents - a.amount_cents || b.days_in_stage - a.days_in_stage;
+  });
   const topRisks = atRiskDeals.slice(0, 5);
 
   const byChannel = Array.isArray(input.attribution?.by_channel)
@@ -275,8 +296,10 @@ export function buildExecutivePipelineDigest(input: {
   }));
 
   const highLaneSharePct = input.originBuckets?.motion_lanes.high_share_pct ?? null;
-  const missingPairs = input.originBuckets?.missing_fx_pairs ?? [];
-  const topOriginRow = missingPairs.length ? null :
+  const originMissingPairs = input.originBuckets?.missing_fx_pairs ?? [];
+  const threadingMissingPairs = input.threadingGaps?.missing_fx_pairs ?? [];
+  const missingPairs = Array.from(new Set([...originMissingPairs, ...threadingMissingPairs])).sort();
+  const topOriginRow = originMissingPairs.length ? null :
     input.originBuckets?.buckets.find((b) => b.won_deals_count > 0) ??
     input.originBuckets?.buckets.find((b) => b.leads_count > 0) ??
     null;
@@ -284,19 +307,35 @@ export function buildExecutivePipelineDigest(input: {
   const revivablePipelineCents = input.revivalRadar?.total_revivable_pipeline_cents ?? null;
   const readyRevivals = input.revivalRadar?.counts.ready_now ?? null;
   const singleThreadedDeals = input.threadingGaps?.single_threaded_count ?? 0;
-  const threadingAtRiskCents = input.threadingGaps?.at_risk_pipeline_cents ?? 0;
+  const threadingAtRiskCents: number | null = input.threadingGaps
+    ? input.threadingGaps.at_risk_pipeline_cents
+    : 0;
+  const threadingAtRiskCurrency: string | null = input.threadingGaps
+    ? input.threadingGaps.currency ?? (threadingAtRiskCents !== null ? currency : null)
+    : currency;
+  const threadingAtRiskByCurrency: Record<string, number> = input.threadingGaps?.totals_by_currency ?? {};
+  const threadingRiskDisplay = input.threadingGaps
+    ? Object.keys(threadingAtRiskByCurrency).length > 0 || input.threadingGaps.currency !== undefined
+      ? formatThreadingRiskAmount({
+          at_risk_pipeline_cents: threadingAtRiskCents,
+          currency: threadingAtRiskCurrency,
+          totals_by_currency: threadingAtRiskByCurrency,
+          missing_fx_pairs: threadingMissingPairs,
+        })
+      : formatAmount(threadingAtRiskCents, threadingAtRiskCurrency)
+    : formatAmount(0, currency);
   const dreamingHasDrift = Boolean(input.dreamingProposal?.changed);
 
   const recommendedActions: string[] = [];
   if (topRisks.length > 0) {
     const leadRisk = topRisks[0]!;
     recommendedActions.push(
-      `Unblock "${leadRisk.title}" (${formatAmount(leadRisk.amount_cents, currency)}, ${leadRisk.reason}) with a direct Mutual Action Plan check-in.`,
+      `Unblock "${leadRisk.title}" (${formatAmount(leadRisk.amount_cents, leadRisk.currency ?? currency)}, ${leadRisk.reason}) with a direct Mutual Action Plan check-in.`,
     );
   }
   if (singleThreadedDeals > 0) {
     recommendedActions.push(
-      `Multi-thread ${singleThreadedDeals} high-value single-threaded ${singleThreadedDeals === 1 ? 'deal' : 'deals'} (${formatAmount(threadingAtRiskCents, currency)} at risk) by queuing executive intros on /today.`,
+      `Multi-thread ${singleThreadedDeals} high-value single-threaded ${singleThreadedDeals === 1 ? 'deal' : 'deals'} (${threadingRiskDisplay} at risk) by queuing executive intros on /today.`,
     );
   }
   if (readyRevivals !== null && readyRevivals > 0) {
@@ -350,11 +389,11 @@ export function buildExecutivePipelineDigest(input: {
       : []),
     '',
     '## GTM Command Center (Origin Buckets, Revivals & Multi-Threading)',
-    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${formatAmount(topOriginRow.revenue_per_lead_cents, input.originBuckets?.currency ?? null)}/lead · ${percent(roundedPercent(topOriginRow.win_rate_bps))} win rate)` : missingPairs.length ? `Missing exchange rates for ${missingPairs.join(', ')}` : 'Awaiting routed leads'} · HIGH lane share ${percent(highLaneSharePct)}`,
+    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${formatAmount(topOriginRow.revenue_per_lead_cents, input.originBuckets?.currency ?? null)}/lead · ${percent(roundedPercent(topOriginRow.win_rate_bps))} win rate)` : originMissingPairs.length ? `Missing exchange rates for ${originMissingPairs.join(', ')}` : 'Awaiting routed leads'} · HIGH lane share ${percent(highLaneSharePct)}`,
     readyRevivals === null
       ? '- **Closed-Lost Revival Radar:** Unavailable'
       : `- **Closed-Lost Revival Radar:** ${readyRevivals} ready now · ${formatAmount(revivablePipelineCents, revivalCurrency)} total revivable pipeline`,
-    `- **Buying Committee Multi-Threading:** ${singleThreadedDeals} single-threaded high-value deals (${formatAmount(threadingAtRiskCents, currency)} at risk)`,
+    `- **Buying Committee Multi-Threading:** ${singleThreadedDeals} single-threaded high-value deals (${threadingRiskDisplay} at risk)`,
     `- **Knowledge Dreaming Status:** ${dreamingHasDrift ? `Unsynced learnings ready (+${input.dreamingProposal?.lines_added ?? 0} lines for gtm-learnings.md)` : 'Knowledge file aligned with live telemetry'}`,
     '',
     '## Deals Requiring Executive Coaching',
@@ -363,7 +402,7 @@ export function buildExecutivePipelineDigest(input: {
     lines.push('- All open pipeline deals are inside SLA with clean close hygiene.');
   } else {
     for (const r of topRisks) {
-      lines.push(`- **${r.title}** (${formatAmount(r.amount_cents, currency)} · ${r.stage_name}) — ${r.reason}`);
+      lines.push(`- **${r.title}** (${formatAmount(r.amount_cents, r.currency ?? currency)} · ${r.stage_name}) — ${r.reason}`);
     }
   }
   lines.push('', '## Priority Actions This Week');
@@ -421,6 +460,8 @@ export function buildExecutivePipelineDigest(input: {
       ready_revivals: readyRevivals,
       single_threaded_deals: singleThreadedDeals,
       threading_at_risk_cents: threadingAtRiskCents,
+      threading_at_risk_currency: threadingAtRiskCurrency,
+      threading_at_risk_by_currency: threadingAtRiskByCurrency,
       dreaming_has_drift: dreamingHasDrift,
     },
     recommended_actions: recommendedActions,
