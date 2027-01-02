@@ -1,0 +1,41 @@
+{
+  "name": "Archway CRM",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/rust:1": {}
+  },
+  "postCreateCommand": "rustup target add wasm32-unknown-unknown && (corepack enable || sudo corepack enable) && corepack prepare pnpm@10 --activate && pnpm install --frozen-lockfile",
+  "postAttachCommand": [
+    "printf",
+    "%s\n",
+    "Archway CRM ready. In Codespaces, both startup paths automatically configure forwarded HTTPS URLs for CRM_APP_URL, CRM_PUBLIC_BASE_URL, and CRM_PORTALS_URL while keeping CRM_API_URL internal. Run ./deploy/single-host/up.sh --seed (or --prebuilt --seed) for the full stack, or: pnpm run setup && node --env-file=.env -e 'import {spawnSync} from \"node:child_process\"; process.exit(spawnSync(\"pnpm\",[\"run\",\"dev\"],{stdio:\"inherit\"}).status??1)'"
+  ],
+  "forwardPorts": [
+    3020,
+    4201,
+    4321
+  ],
+  "portsAttributes": {
+    "3020": {
+      "label": "Archway CRM App",
+      "onAutoForward": "openBrowser"
+    },
+    "4201": {
+      "label": "Archway CRM API",
+      "onAutoForward": "notify"
+    },
+    "4321": {
+      "label": "Archway CRM Portals",
+      "onAutoForward": "notify"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "dbaeumer.vscode-eslint"
+      ]
+    }
+  }
+}

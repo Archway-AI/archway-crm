@@ -309,4 +309,42 @@ describe('scripts/setup-local.mjs', () => {
     );
     assert.equal(spawned[1].env.CRM_PORTAL_SIGNING_SECRET, rawPortalSecret);
   });
+
+  it('uses Codespaces forwarded HTTPS URLs while preserving explicit overrides and internal CRM_API_URL', () => {
+    const template = [
+      'CRM_API_URL=http://127.0.0.1:4201',
+      'CRM_PUBLIC_BASE_URL=http://127.0.0.1:4201',
+      'CRM_APP_URL=http://127.0.0.1:3020',
+      'CRM_PORTALS_URL=http://127.0.0.1:4321',
+      'CRM_APP_PASSWORD=replace_with_16plus_char_hex',
+    ].join('\n');
+
+    const parsed = parseDotEnv(
+      generateLocalEnvContent(template, () => 'a'.repeat(48), {
+        CODESPACE_NAME: 'demo-space',
+        GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: 'app.github.dev',
+        CRM_PORTALS_URL: 'https://custom-portals.example.test',
+      }),
+    );
+
+    assert.equal(parsed.CRM_API_URL, 'http://127.0.0.1:4201');
+    assert.equal(parsed.CRM_PUBLIC_BASE_URL, 'https://demo-space-4201.app.github.dev');
+    assert.equal(parsed.CRM_APP_URL, 'https://demo-space-3020.app.github.dev');
+    assert.equal(parsed.CRM_PORTALS_URL, 'https://custom-portals.example.test');
+
+    const withLegacyAliases = parseDotEnv(
+      generateLocalEnvContent(template, () => 'b'.repeat(48), {
+        CODESPACE_NAME: 'demo-space',
+        GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: 'app.github.dev',
+        CRM_PUBLIC_API_URL: 'https://legacy-api.example.test',
+        CRM_APP_PUBLIC_URL: 'https://legacy-app.example.test',
+        PORTALS_URL: 'https://legacy-portals.example.test',
+      }),
+    );
+
+    assert.equal(withLegacyAliases.CRM_API_URL, 'http://127.0.0.1:4201');
+    assert.equal(withLegacyAliases.CRM_PUBLIC_BASE_URL, 'https://legacy-api.example.test');
+    assert.equal(withLegacyAliases.CRM_APP_URL, 'https://legacy-app.example.test');
+    assert.equal(withLegacyAliases.CRM_PORTALS_URL, 'https://legacy-portals.example.test');
+  });
 });
