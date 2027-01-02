@@ -3,6 +3,11 @@ import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 import React, { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+  MAX_MIGRATION_V2_CHUNK_CSV_BYTES,
+  migrationV2ChunkUploadSchema,
+} from '@archwayai/crm-contracts';
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import { registerAppTsxLoader } from './_tsx-loader.mjs';
 
@@ -538,5 +543,149 @@ describe('Wave 14A Migration Studio UX, CsvImportWizardDialog completion persist
     assert.equal(csvLines.length, 3, `Expected header + 2 chunk rows without overwrite or duplicates:\n${csvLines.join('\n')}`);
     assert.match(csvLines[1], /company,0,1,created,,prev_c0,/);
     assert.match(csvLines[2], /company,1,2,created,,prev_c1,/);
+  });
+
+  it('Wave 15A P1-5: MigrationStudioDialog splits 500 x 9,000-char notes CSV into byte-bounded chunks strictly below 4 MiB and surfaces deterministic error on single oversized rows', async () => {
+    const encoder = new TextEncoder();
+    const noteBody = 'N'.repeat(9_000);
+    const lines = ['hs_object_id,hs_engagement_type,hs_timestamp,hs_note_body,contact_email'];
+    for (let i = 1; i <= 500; i += 1) {
+      lines.push(`note_${i},NOTE,2026-06-16T15:45:00Z,"${noteBody}",ada@acme.example`);
+    }
+    const bigCsv = `${lines.join('\n')}\n`;
+    assert.ok(encoder.encode(bigCsv).byteLength > MAX_MIGRATION_V2_CHUNK_CSV_BYTES);
+
+    const jobId = '01950000-0000-7000-8000-000000015a01';
+    const uploadedPayloads = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/crm/migrations/jobs' && init.method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, job: { id: jobId, status: 'staging' } }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (urlStr.endsWith(`/migrations/jobs/${jobId}/chunks`) && init.method === 'POST') {
+        const parsedBody = JSON.parse(String(init.body));
+        uploadedPayloads.push(parsedBody);
+        return new Response(JSON.stringify({ ok: true, chunk: { id: `chunk_${uploadedPayloads.length}`, status: 'staged' } }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (urlStr.endsWith(`/migrations/jobs/${jobId}/plan`) && init.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            plan: {
+              job_id: jobId,
+              status: 'planned',
+              plan_sha256: 'a'.repeat(64),
+              staged_chunks: uploadedPayloads.length,
+              dedupe_strategy: 'update',
+              has_blocking_conflicts: false,
+              would_create: { activity: 500 },
+              would_update: {},
+              would_unchanged: {},
+              would_skip: {},
+              would_reject: {},
+              totals_by_entity: {},
+              lists_to_create: 0,
+              list_entries_to_create: 0,
+              total_deal_amount_by_currency: {},
+              unmapped_owners: [],
+              unmapped_stages: [],
+              stage_distribution: [],
+              custom_fields_to_register: [],
+              orphaned_associations: [],
+              conflicts: [],
+              dedupe_conflicts: [],
+              suppressed_contacts: 0,
+              suppressed_emails: [],
+              warnings: [],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.startsWith('/api/crm/migrations/jobs')) {
+        return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch in test: ${init.method ?? 'GET'} ${urlStr}`);
+    };
+
+    try {
+      const mounted = mountWizard(MigrationStudioDialog, {
+        open: true,
+        onClose: () => {},
+      });
+
+      const activitiesArea = findElements(
+        mounted.getTree(),
+        (el) => el?.type === 'textarea' && el?.props?.id === 'studio-activities',
+      )[0];
+      assert.ok(activitiesArea, 'Expected Activities textarea in MigrationStudioDialog');
+      activitiesArea.props.onChange({ target: { value: bigCsv } });
+
+      const uploadBtn = findElements(
+        mounted.getTree(),
+        (el) => typeof el?.props?.onClick === 'function' && /Upload Chunks & Run Dry-Run Plan/.test(flattenText(el)),
+      )[0];
+      assert.ok(uploadBtn, 'Expected Upload Chunks & Run Dry-Run Plan button');
+
+      uploadBtn.props.onClick();
+      // Wait for async handleStageAndPlan to settle
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+        const step2Text = flattenText(mounted.getTree());
+        if (step2Text.includes('Commit Migration') || step2Text.includes('Failed')) break;
+      }
+
+      assert.ok(uploadedPayloads.length >= 2, `Expected >= 2 chunks uploaded, got ${uploadedPayloads.length}`);
+      let totalRows = 0;
+      for (let i = 0; i < uploadedPayloads.length; i += 1) {
+        const body = uploadedPayloads[i];
+        const validated = migrationV2ChunkUploadSchema.parse(body);
+        assert.equal(validated.entity_type, 'activity');
+        assert.equal(validated.chunk_index, i);
+        assert.equal(validated.total_chunks, uploadedPayloads.length);
+        assert.equal(validated.expected_rows, 500);
+        const utf8Bytes = encoder.encode(validated.payload_csv).byteLength;
+        assert.ok(utf8Bytes <= DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES, `Chunk ${i} exceeded ${DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES} bytes (${utf8Bytes})`);
+        assert.ok(utf8Bytes < MAX_MIGRATION_V2_CHUNK_CSV_BYTES, `Chunk ${i} exceeded 4 MiB limit (${utf8Bytes})`);
+        totalRows += validated.row_count;
+      }
+      assert.equal(totalRows, 500);
+
+      // Single oversized row must show a deterministic alert error without issuing any network call
+      const mountedOversized = mountWizard(MigrationStudioDialog, {
+        open: true,
+        onClose: () => {},
+      });
+      const countBefore = uploadedPayloads.length;
+      const hugeCsv = `hs_object_id,hs_note_body\nnote_big,"${'Z'.repeat(2_600_000)}"\n`;
+      const area2 = findElements(
+        mountedOversized.getTree(),
+        (el) => el?.type === 'textarea' && el?.props?.id === 'studio-activities',
+      )[0];
+      area2.props.onChange({ target: { value: hugeCsv } });
+      const uploadBtn2 = findElements(
+        mountedOversized.getTree(),
+        (el) => typeof el?.props?.onClick === 'function' && /Upload Chunks & Run Dry-Run Plan/.test(flattenText(el)),
+      )[0];
+      uploadBtn2.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(uploadedPayloads.length, countBefore, 'Oversized row must fail client-side before uploading any chunk');
+      const alertNode = findElements(mountedOversized.getTree(), (el) => el?.props?.role === 'alert')[0];
+      assert.ok(alertNode, 'Expected role=alert error banner for oversized CSV row');
+      assert.match(flattenText(alertNode), /exceeding the \d+-byte chunk limit/i);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

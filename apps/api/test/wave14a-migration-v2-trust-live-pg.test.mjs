@@ -1012,8 +1012,8 @@ describe(
                  AND c.relrowsecurity = true AND c.relforcerowsecurity = true) AS rls_tables
           `)
         ).rows[0];
-        assert.equal(meta.mig_count, 42);
-        assert.equal(meta.rls_tables, 111);
+        assert.equal(meta.mig_count, 43);
+        assert.equal(meta.rls_tables, 112);
 
         // Verify least-privilege upgRole can insert partially_rolled_back / unchanged and STILL cannot DELETE chunks
         upgAppPool = createCrmPool(makeDbUrl(ADMIN_URL, upgDb, { user: upgRole, password: upgPass }), {

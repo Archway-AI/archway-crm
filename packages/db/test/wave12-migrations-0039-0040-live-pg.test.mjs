@@ -106,7 +106,7 @@ describe(
           `)
         ).rows[0];
         assert.ok(meta.mig_count >= 40, `Expected >= 40 applied migrations, got ${meta.mig_count}`);
-        assert.equal(meta.rls_tables, 111, `Expected 111 FORCE RLS tables, got ${meta.rls_tables}`);
+        assert.equal(meta.rls_tables, 112, `Expected 112 FORCE RLS tables, got ${meta.rls_tables}`);
 
         const idxRes = await adminPool.query(
           `SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1::text[])`,

@@ -21,11 +21,13 @@ import {
   mergeUniqueIds,
   pushJobItem,
   pushOrphanedAssociation,
+  pushPlanDisposition,
   queueSecondaryLink,
   withExternalRefsInCustomFields,
 } from './helpers.js';
 import type {
   ExistingPersonRow,
+  MigrationJobItemRecordInput,
   MigrationTxContext,
   PreparedPerson,
 } from './types.js';
@@ -387,7 +389,8 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                 THEN custom_fields->'external_refs'
                 ELSE NULL
               END AS external_refs,
-              custom_fields
+              custom_fields,
+              updated_at::text
        FROM public.crm_people
        WHERE archived_at IS NULL
          AND (
@@ -546,6 +549,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             : `Skipped duplicate contact "${p.primary_email_norm ?? p.ext_id ?? existing.id}" matched existing person ${existing.id} (${matchKey})`,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          targetUpdatedAt: existing.updated_at ?? null,
         });
         return;
       }
@@ -571,6 +575,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: message,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          targetUpdatedAt: existing.updated_at ?? null,
         });
         return;
       }
@@ -970,6 +975,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: null,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          targetUpdatedAt: x.existing.updated_at ?? null,
         });
       }
     }
@@ -1022,10 +1028,30 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     peopleCreated = peopleToInsert.length;
 
     if (dryRun) {
+      for (const x of peopleToUpdate) {
+        pushPlanDisposition(txCtx, {
+          entityType: 'person',
+          action: 'updated',
+          sourceRowNumber: x.person.source_row_number ?? null,
+          sourceExternalId: x.person.ext_id ?? x.existing.ext_id ?? null,
+          targetRecordId: x.existing.id,
+          targetUpdatedAt: x.existing.updated_at ?? null,
+          reasonCode: null,
+        });
+      }
       peopleToInsert.forEach((x, idx) => {
         const key = `dry_pe:${idx}`;
         if (x.person.primary_email_norm) dryPersonKeyByEmail.set(x.person.primary_email_norm, key);
         if (x.person.ext_id) dryPersonKeyByExtId.set(x.person.ext_id, key);
+        pushPlanDisposition(txCtx, {
+          entityType: 'person',
+          action: 'created',
+          sourceRowNumber: x.person.source_row_number ?? null,
+          sourceExternalId: x.person.ext_id ?? null,
+          targetRecordId: null,
+          targetUpdatedAt: null,
+          reasonCode: null,
+        });
       });
     } else {
       const withdrawnTargets: Array<{
@@ -1036,6 +1062,8 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         extraEmails: string[];
       }> = [];
       const identitySyncEntries: ContactEmailIdentitySyncEntry[] = [];
+      const updatedPersonJobItemById = new Map<string, MigrationJobItemRecordInput>();
+      const touchedPersonJobItemById = new Map<string, MigrationJobItemRecordInput>();
 
       if (peopleToUpdate.length > 0) {
         const updateEmailsJson = peopleToUpdate.map((x) =>
@@ -1126,7 +1154,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           if (!after) continue;
           if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
           if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
-          pushJobItem(txCtx, {
+          const recordedUpdateItem = pushJobItem(txCtx, {
             entityType: 'person',
             action: 'updated',
             recordId: after.id,
@@ -1148,6 +1176,10 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             },
             recordUpdatedAtAfter: after.updated_at,
           });
+          if (recordedUpdateItem) {
+            updatedPersonJobItemById.set(after.id, recordedUpdateItem);
+            touchedPersonJobItemById.set(after.id, recordedUpdateItem);
+          }
           const extracted = extractPersonEmailIdentities({
             primary_email_norm: after.primary_email_norm,
             emails_json: x.person.emails_json,
@@ -1308,7 +1340,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
           if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
           const srcPerson = insertSourceByPrimary.get(r.primary_email_norm.toLowerCase());
-          pushJobItem(txCtx, {
+          const recordedInsertItem = pushJobItem(txCtx, {
             entityType: 'person',
             action: r.inserted ? 'created' : 'updated',
             recordId: r.id,
@@ -1319,6 +1351,10 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             beforeSnapshot: null,
             recordUpdatedAtAfter: r.updated_at,
           });
+          if (recordedInsertItem) {
+            touchedPersonJobItemById.set(r.id, recordedInsertItem);
+            if (!r.inserted) updatedPersonJobItemById.set(r.id, recordedInsertItem);
+          }
           const extracted = extractedByPrimary.get(r.primary_email_norm.toLowerCase());
           identitySyncEntries.push({
             personId: r.id,
@@ -1419,7 +1455,81 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
       }
 
       if (identitySyncEntries.length > 0) {
+        // Snapshot exact prior crm_contact_email_identities BEFORE mutating them so rollback
+        // can restore prior identities losslessly (and never leave imported aliases behind).
+        const priorSnapshotPersonIds = [...updatedPersonJobItemById.keys()];
+        if (priorSnapshotPersonIds.length > 0) {
+          const priorIdRes = await client.query<{
+            person_id: string;
+            email_norm: string;
+            is_primary: boolean;
+            source: string;
+          }>(
+            `SELECT person_id, email_norm, is_primary, source
+             FROM public.crm_contact_email_identities
+             WHERE person_id = ANY($1::uuid[])
+             ORDER BY person_id ASC, email_norm ASC`,
+            [priorSnapshotPersonIds],
+          );
+          const priorByPerson = new Map<
+            string,
+            Array<{ email_norm: string; is_primary: boolean; source: string }>
+          >();
+          for (const row of priorIdRes.rows) {
+            const list = priorByPerson.get(row.person_id) ?? [];
+            list.push({
+              email_norm: row.email_norm,
+              is_primary: Boolean(row.is_primary),
+              source: row.source,
+            });
+            priorByPerson.set(row.person_id, list);
+          }
+          for (const [personId, item] of updatedPersonJobItemById.entries()) {
+            const snap = item.beforeSnapshot ? { ...item.beforeSnapshot } : {};
+            snap.email_identities = priorByPerson.get(personId) ?? [];
+            item.beforeSnapshot = snap;
+          }
+        }
+
         await syncContactEmailIdentitiesTx(client, ctx.orgId, identitySyncEntries);
+
+        // Snapshot exact post-import crm_contact_email_identities for ALL created & updated
+        // people so rollback detects any intervening manual identity edits as an explicit conflict.
+        const touchedIds = [...touchedPersonJobItemById.keys()];
+        if (touchedIds.length > 0) {
+          const afterIdRes = await client.query<{
+            person_id: string;
+            email_norm: string;
+            is_primary: boolean;
+            source: string;
+            updated_at: string;
+          }>(
+            `SELECT person_id, email_norm, is_primary, source, updated_at::text
+             FROM public.crm_contact_email_identities
+             WHERE person_id = ANY($1::uuid[])
+             ORDER BY person_id ASC, email_norm ASC`,
+            [touchedIds],
+          );
+          const afterByPerson = new Map<
+            string,
+            Array<{ email_norm: string; is_primary: boolean; source: string; updated_at: string }>
+          >();
+          for (const row of afterIdRes.rows) {
+            const list = afterByPerson.get(row.person_id) ?? [];
+            list.push({
+              email_norm: row.email_norm,
+              is_primary: Boolean(row.is_primary),
+              source: row.source,
+              updated_at: row.updated_at,
+            });
+            afterByPerson.set(row.person_id, list);
+          }
+          for (const [personId, item] of touchedPersonJobItemById.entries()) {
+            const snap = item.beforeSnapshot ? { ...item.beforeSnapshot } : {};
+            snap.__post_import_email_identities = afterByPerson.get(personId) ?? [];
+            item.beforeSnapshot = snap;
+          }
+        }
       }
 
       // Bulk operational opt-out side effects matching withdraw-consent.ts (zero N+1 queries)

@@ -248,7 +248,7 @@ const tenantTables = [
   'crm_field_backfill_jobs', 'crm_field_definitions', 'crm_field_index', 'crm_field_unique',
   'crm_formula_fields', 'crm_fx_rates', 'crm_import_manifest_chunks', 'crm_import_manifest_rows', 'crm_import_manifests', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
   'crm_list_entries', 'crm_lists', 'crm_local_users', 'crm_local_warrants', 'crm_mailbox_backfill_jobs', 'crm_mailbox_daily_sends', 'crm_mailbox_reply_probes', 'crm_mailbox_sync_events', 'crm_mailboxes',
-  'crm_mcp_connectors', 'crm_meeting_preps', 'crm_migration_job_chunks', 'crm_migration_job_items', 'crm_migration_jobs', 'crm_notifications', 'crm_oauth_sealed_bindings',
+  'crm_mcp_connectors', 'crm_meeting_preps', 'crm_migration_job_chunks', 'crm_migration_job_items', 'crm_migration_jobs', 'crm_migration_source_identities', 'crm_notifications', 'crm_oauth_sealed_bindings',
   'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_outbound_mail_intents', 'crm_people',
   'crm_pipeline_snapshots', 'crm_pipeline_stages', 'crm_pipelines', 'crm_playbook_rules',
   'crm_playbook_runs', 'crm_portal_tokens', 'crm_price_books', 'crm_products',

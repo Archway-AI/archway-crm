@@ -21,11 +21,44 @@ function resolveOriginEntity(entityType: MigrationV2ItemEntityType): MigrationV2
   return null;
 }
 
+export function pushPlanDisposition(
+  txCtx: MigrationTxContext,
+  input: {
+    entityType: MigrationV2ItemEntityType;
+    action: MigrationJobItemRecordInput['action'];
+    chunkIndex?: number | null;
+    sourceRowNumber: number | null;
+    sourceExternalId: string | null;
+    targetRecordId: string | null;
+    targetUpdatedAt: string | null;
+    reasonCode?: string | null;
+  },
+): void {
+  if (!txCtx.planDispositions) return;
+  const originEntity = resolveOriginEntity(input.entityType);
+  let chunkIndex = input.chunkIndex ?? null;
+  let sourceRowNumber = input.sourceRowNumber ?? null;
+  if (originEntity && txCtx.resolveRowOrigin && sourceRowNumber !== null) {
+    const resolved = txCtx.resolveRowOrigin(originEntity, sourceRowNumber);
+    if (chunkIndex === null) chunkIndex = resolved.chunkIndex;
+    if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
+  }
+  txCtx.planDispositions.push({
+    entity_type: input.entityType,
+    chunk_index: chunkIndex,
+    source_row_number: sourceRowNumber,
+    source_external_id: input.sourceExternalId ?? null,
+    action: input.action,
+    target_record_id: input.targetRecordId ?? null,
+    target_updated_at: input.targetUpdatedAt ?? null,
+    reason_code: input.reasonCode ?? null,
+  });
+}
+
 export function pushJobItem(
   txCtx: MigrationTxContext,
   item: MigrationJobItemRecordInput,
-): void {
-  if (!txCtx.jobItems) return;
+): MigrationJobItemRecordInput | null {
   const originEntity = resolveOriginEntity(item.entityType);
   let chunkIndex = item.chunkIndex ?? null;
   let sourceRowNumber = item.sourceRowNumber ?? null;
@@ -34,13 +67,60 @@ export function pushJobItem(
     if (chunkIndex === null) chunkIndex = resolved.chunkIndex;
     if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
   }
-  txCtx.jobItems.push({
+  if (txCtx.dryRun && txCtx.planDispositions) {
+    txCtx.planDispositions.push({
+      entity_type: item.entityType,
+      chunk_index: chunkIndex,
+      source_row_number: sourceRowNumber,
+      source_external_id: item.sourceExternalId ?? null,
+      action: item.action,
+      target_record_id: item.recordId ?? null,
+      target_updated_at: item.targetUpdatedAt ?? null,
+      reason_code: item.reasonCode ?? null,
+    });
+  }
+  if (!txCtx.jobItems) return null;
+  const recorded: MigrationJobItemRecordInput = {
     ...item,
     chunkIndex,
     sourceRowNumber,
     reasonCode: item.reasonCode ?? null,
     errorMessage: item.errorMessage ?? null,
-  });
+  };
+  txCtx.jobItems.push(recorded);
+  return recorded;
+}
+
+export function truncateMigrationText(raw: string, maxLen: number): string {
+  if (raw.length <= maxLen) return raw;
+  if (maxLen <= 3) return raw.slice(0, maxLen);
+  return `${raw.slice(0, maxLen - 3)}...`;
+}
+
+export function normalizeOrphanedAssociation(
+  orphan: MigrationV2OrphanedAssociation,
+): MigrationV2OrphanedAssociation {
+  const rowNum =
+    typeof orphan.source_row_number === 'number' &&
+    Number.isInteger(orphan.source_row_number) &&
+    orphan.source_row_number >= 1
+      ? orphan.source_row_number
+      : null;
+  const sourceExternalId =
+    typeof orphan.source_external_id === 'string'
+      ? truncateMigrationText(orphan.source_external_id, 256)
+      : (orphan.source_external_id ?? null);
+  const targetRefRaw = typeof orphan.target_ref === 'string' ? orphan.target_ref.trim() : '';
+  const targetRef = truncateMigrationText(targetRefRaw || '(missing ref)', 256);
+  const reasonRaw = typeof orphan.reason === 'string' ? orphan.reason.trim() : '';
+  const reason = truncateMigrationText(reasonRaw || 'Orphaned association', 500);
+  return {
+    ...orphan,
+    source_row_number: rowNum,
+    source_external_id: sourceExternalId,
+    target_ref: targetRef,
+    reason,
+  };
 }
 
 export function pushOrphanedAssociation(
@@ -54,10 +134,12 @@ export function pushOrphanedAssociation(
     const resolved = txCtx.resolveRowOrigin(originEntity, sourceRowNumber);
     if (resolved.sourceRowNumber !== null) sourceRowNumber = resolved.sourceRowNumber;
   }
-  txCtx.orphanedAssociations.push({
-    ...orphan,
-    source_row_number: sourceRowNumber,
-  });
+  txCtx.orphanedAssociations.push(
+    normalizeOrphanedAssociation({
+      ...orphan,
+      source_row_number: sourceRowNumber,
+    }),
+  );
 }
 
 function stableJsonEqual(a: unknown, b: unknown): boolean {

@@ -2533,6 +2533,38 @@ ALTER TABLE ONLY public.crm_migration_jobs FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_migration_jobs IS 'Multi-entity CRM migration v2 jobs tracking staged files, pre/post totals, reconciliation reports, orphaned associations, and rollback metadata.';
 
 --
+-- Name: crm_migration_source_identities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_migration_source_identities (
+    id uuid DEFAULT uuidv7() NOT NULL,
+    org_id text NOT NULL,
+    source_provider text NOT NULL,
+    source_workspace text DEFAULT ''::text NOT NULL,
+    source_object_type text NOT NULL,
+    source_record_id text NOT NULL,
+    target_entity_type text NOT NULL,
+    target_record_id uuid NOT NULL,
+    last_job_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_migration_source_identities_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
+    CONSTRAINT crm_migration_source_identities_source_object_type_check CHECK ((source_object_type = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text, 'activity'::text, 'task'::text, 'list'::text]))),
+    CONSTRAINT crm_migration_source_identities_source_provider_check CHECK ((source_provider = ANY (ARRAY['salesforce'::text, 'hubspot'::text, 'folk'::text, 'attio'::text, 'apollo'::text, 'generic'::text]))),
+    CONSTRAINT crm_migration_source_identities_source_record_id_check CHECK (((length(btrim(source_record_id)) >= 1) AND (length(btrim(source_record_id)) <= 256))),
+    CONSTRAINT crm_migration_source_identities_source_workspace_check CHECK ((length(source_workspace) <= 160)),
+    CONSTRAINT crm_migration_source_identities_target_entity_type_check CHECK ((target_entity_type = ANY (ARRAY['company'::text, 'person'::text, 'deal'::text, 'activity'::text, 'task'::text, 'list'::text])))
+);
+
+ALTER TABLE ONLY public.crm_migration_source_identities FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: TABLE crm_migration_source_identities; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_migration_source_identities IS 'Durable per-tenant mapping from external CRM provider source record IDs to Archway CRM target record UUIDs for idempotent re-imports and rollback cleanup.';
+
+--
 -- Name: crm_notifications; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3855,6 +3887,8 @@ CREATE TABLE public.crm_tasks (
     cadence_run_id text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    description text,
+    occurred_at timestamp with time zone,
     CONSTRAINT crm_tasks_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
     CONSTRAINT crm_tasks_priority_check CHECK ((priority = ANY (ARRAY['low'::text, 'normal'::text, 'high'::text, 'urgent'::text]))),
     CONSTRAINT crm_tasks_status_check CHECK ((status = ANY (ARRAY['open'::text, 'completed'::text, 'cancelled'::text])))
@@ -3867,6 +3901,18 @@ ALTER TABLE ONLY public.crm_tasks FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_tasks IS 'Follow-up tasks optionally linked to a CRM record or cadence run.';
+
+--
+-- Name: COLUMN crm_tasks.description; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_tasks.description IS 'Optional task body or detailed notes preserved from native UI edits or external CRM migrations.';
+
+--
+-- Name: COLUMN crm_tasks.occurred_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_tasks.occurred_at IS 'Optional historical activity or creation timestamp distinct from due_at, preserved across external CRM migrations.';
 
 --
 -- Name: crm_team_members; Type: TABLE; Schema: public; Owner: -
@@ -4850,6 +4896,20 @@ ALTER TABLE ONLY public.crm_migration_jobs
 
 ALTER TABLE ONLY public.crm_migration_jobs
     ADD CONSTRAINT crm_migration_jobs_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_migration_source_identities crm_migration_source_identiti_org_id_source_provider_source_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_source_identities
+    ADD CONSTRAINT crm_migration_source_identiti_org_id_source_provider_source_key UNIQUE (org_id, source_provider, source_workspace, source_object_type, source_record_id);
+
+--
+-- Name: crm_migration_source_identities crm_migration_source_identities_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_source_identities
+    ADD CONSTRAINT crm_migration_source_identities_pkey PRIMARY KEY (id);
 
 --
 -- Name: crm_notifications crm_notifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -6142,6 +6202,18 @@ CREATE INDEX crm_migration_job_items_org_job_record_idx ON public.crm_migration_
 CREATE INDEX crm_migration_jobs_org_status_created_idx ON public.crm_migration_jobs USING btree (org_id, status, created_at DESC);
 
 --
+-- Name: crm_migration_source_identities_org_job_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_migration_source_identities_org_job_idx ON public.crm_migration_source_identities USING btree (org_id, last_job_id) WHERE (last_job_id IS NOT NULL);
+
+--
+-- Name: crm_migration_source_identities_org_target_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX crm_migration_source_identities_org_target_idx ON public.crm_migration_source_identities USING btree (org_id, target_entity_type, target_record_id);
+
+--
 -- Name: crm_notifications_recipient_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -6698,6 +6770,13 @@ ALTER TABLE ONLY public.crm_migration_job_items
     ADD CONSTRAINT crm_migration_job_items_org_id_job_id_fkey FOREIGN KEY (org_id, job_id) REFERENCES public.crm_migration_jobs(org_id, id) ON DELETE CASCADE;
 
 --
+-- Name: crm_migration_source_identities crm_migration_source_identities_org_id_last_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_migration_source_identities
+    ADD CONSTRAINT crm_migration_source_identities_org_id_last_job_id_fkey FOREIGN KEY (org_id, last_job_id) REFERENCES public.crm_migration_jobs(org_id, id) ON DELETE SET NULL (last_job_id);
+
+--
 -- Name: crm_people crm_people_org_id_company_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7132,6 +7211,12 @@ ALTER TABLE public.crm_migration_job_items ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.crm_migration_jobs ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: crm_migration_source_identities; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.crm_migration_source_identities ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: crm_notifications; Type: ROW SECURITY; Schema: public; Owner: -
@@ -7798,6 +7883,12 @@ CREATE POLICY tenant_isolation ON public.crm_migration_job_items USING ((org_id 
 --
 
 CREATE POLICY tenant_isolation ON public.crm_migration_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
+
+--
+-- Name: crm_migration_source_identities tenant_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tenant_isolation ON public.crm_migration_source_identities USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_notifications tenant_isolation; Type: POLICY; Schema: public; Owner: -

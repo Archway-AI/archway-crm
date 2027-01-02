@@ -363,6 +363,7 @@ export function registerMigrationV2Routes(
       defaultPipelineSlug: parsed.default_pipeline_slug,
       numberFormat: parsed.number_format,
       dateFormat: parsed.date_format,
+      timezone: parsed.timezone,
       confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
       preserveCustomSchema: parsed.preserve_custom_schema,
       createMissingCustomFields: parsed.create_missing_custom_fields,

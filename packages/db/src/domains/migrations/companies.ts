@@ -13,6 +13,7 @@ import {
   mergeObj,
   mergePresentFields,
   pushJobItem,
+  pushPlanDisposition,
 } from './helpers.js';
 import type {
   DeferredMoneyError,
@@ -215,7 +216,8 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
                 THEN external_refs
                 ELSE NULL
               END AS external_refs,
-              custom_fields
+              custom_fields,
+              updated_at::text
        FROM public.crm_companies
        WHERE archived_at IS NULL
          AND (
@@ -349,6 +351,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: `Skipped duplicate company "${company.name ?? company.domain_norm ?? existing.name}" matched existing company ${existing.id} (${matchKey})`,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          targetUpdatedAt: existing.updated_at ?? null,
         });
         return;
       }
@@ -374,6 +377,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: message,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          targetUpdatedAt: existing.updated_at ?? null,
         });
         return;
       }
@@ -887,6 +891,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           errorMessage: null,
           beforeSnapshot: null,
           recordUpdatedAtAfter: null,
+          targetUpdatedAt: existing.updated_at ?? null,
         });
         continue;
       }
@@ -1002,11 +1007,31 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
     companiesCreated = validCoInserts.length;
 
     if (dryRun) {
+      for (const x of coUpdates) {
+        pushPlanDisposition(txCtx, {
+          entityType: 'company',
+          action: 'updated',
+          sourceRowNumber: x.company.source_row_number ?? null,
+          sourceExternalId: x.company.ext_id ?? x.existing.ext_id ?? null,
+          targetRecordId: x.existing.id,
+          targetUpdatedAt: x.existing.updated_at ?? null,
+          reasonCode: null,
+        });
+      }
       validCoInserts.forEach((c, idx) => {
         const key = `dry_co:${idx}`;
         if (c.domain_norm) dryCompanyKeyByDomain.set(c.domain_norm.toLowerCase(), key);
         if (c.name) dryCompanyKeyByName.set(c.name.toLowerCase(), key);
         if (c.ext_id) dryCompanyKeyByExtId.set(c.ext_id, key);
+        pushPlanDisposition(txCtx, {
+          entityType: 'company',
+          action: 'created',
+          sourceRowNumber: c.source_row_number ?? null,
+          sourceExternalId: c.ext_id ?? null,
+          targetRecordId: null,
+          targetUpdatedAt: null,
+          reasonCode: null,
+        });
       });
     } else {
       if (coUpdates.length > 0) {

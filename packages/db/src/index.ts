@@ -35,4 +35,16 @@ export * from './subscriptions.js';
 export * from './seed.js';
 export * from './apollo-prospects.js';
 export * from './migrations-v2.js';
+export {
+  buildUnkeyedTaskFallbackSignature,
+  computeActivityAndTaskDispositions,
+} from './domains/migrations/activities-tasks.js';
+export {
+  assertMigrationTransition,
+  isLockedMigrationStatus,
+  isMigrationRollbackEligible,
+  isTerminalMigrationStatus,
+  resolvePostPlanStatus,
+  resolvePostStageStatus,
+} from './domains/migrations/state-machine.js';
 export * from './lists-and-merges.js';

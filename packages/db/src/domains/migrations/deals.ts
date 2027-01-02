@@ -19,6 +19,7 @@ import {
   mergeUniqueIds,
   pushJobItem,
   pushOrphanedAssociation,
+  pushPlanDisposition,
   queueSecondaryLink,
   recordStageDistribution,
   recordWonRevenue,
@@ -623,7 +624,8 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
                     THEN custom_fields->'external_refs'
                     ELSE NULL
                   END AS external_refs,
-                  custom_fields
+                  custom_fields,
+                  updated_at::text
            FROM public.crm_deals
            WHERE archived_at IS NULL
              AND (
@@ -671,6 +673,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         errorMessage: `Skipped duplicate deal "${deal.title}" matched existing deal ${existing.id} (${matchKey})`,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
+        targetUpdatedAt: existing.updated_at ?? null,
       });
       return;
     }
@@ -696,6 +699,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         errorMessage: message,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
+        targetUpdatedAt: existing.updated_at ?? null,
       });
       return;
     }
@@ -996,6 +1000,7 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
         errorMessage: null,
         beforeSnapshot: null,
         recordUpdatedAtAfter: null,
+        targetUpdatedAt: existing.updated_at ?? null,
       });
       continue;
     }
@@ -1126,10 +1131,30 @@ export async function migrateDealsTx(txCtx: MigrationTxContext): Promise<{
   dealsCreated = resolvedInserts.length;
 
   if (dryRun) {
+    for (const x of resolvedUpdates) {
+      pushPlanDisposition(txCtx, {
+        entityType: 'deal',
+        action: 'updated',
+        sourceRowNumber: x.deal.source_row_number ?? x.deal.source_row_index + 1,
+        sourceExternalId: x.deal.ext_id ?? x.existing.ext_id ?? null,
+        targetRecordId: x.existing.id,
+        targetUpdatedAt: x.existing.updated_at ?? null,
+        reasonCode: null,
+      });
+    }
     resolvedInserts.forEach((x, idx) => {
       if (x.deal.ext_id && txCtx.dryDealKeyByExtId) {
         txCtx.dryDealKeyByExtId.set(x.deal.ext_id, `dry_deal:${idx}`);
       }
+      pushPlanDisposition(txCtx, {
+        entityType: 'deal',
+        action: 'created',
+        sourceRowNumber: x.deal.source_row_number ?? x.deal.source_row_index + 1,
+        sourceExternalId: x.deal.ext_id ?? null,
+        targetRecordId: null,
+        targetUpdatedAt: null,
+        reasonCode: null,
+      });
     });
   }
 

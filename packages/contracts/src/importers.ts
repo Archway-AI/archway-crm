@@ -163,6 +163,8 @@ export interface ParseIncumbentOptions {
   validStagesByPipeline?: ReadonlyMap<string, readonly PipelineStageRef[]>;
   numberFormat?: MigrationNumberFormat;
   dateFormat?: MigrationDateFormat;
+  /** Optional IANA timezone for naive historical timestamps lacking an explicit offset (defaults to UTC). */
+  timezone?: string;
   stageMap?: Readonly<Record<string, string>>;
   ownerMap?: Readonly<Record<string, string>>;
   pipelineMap?: Readonly<Record<string, string>>;
@@ -2804,12 +2806,108 @@ export function parseIncumbentCrmExport<S extends MigrationImportSource = Migrat
   };
 }
 
-function parseImportTimestamp(
+export interface ParsedImportTimestampResult {
+  ok: boolean;
+  iso?: string;
+  assumedUtc?: boolean;
+  warning?: string;
+  code?: 'AMBIGUOUS_DATE_FORMAT' | 'INVALID_DATE';
+  message?: string;
+}
+
+export function isValidIanaTimeZone(tz: string): boolean {
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getWallClockUtcMsInZone(utcMs: number, timeZone: string): number {
+  const dtf = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = dtf.formatToParts(new Date(utcMs));
+  let year = 0;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'hour') hour = Number(part.value) % 24;
+    else if (part.type === 'minute') minute = Number(part.value);
+    else if (part.type === 'second') second = Number(part.value);
+  }
+  const ms = ((utcMs % 1000) + 1000) % 1000;
+  return Date.UTC(year, month - 1, day, hour, minute, second, ms);
+}
+
+function zonedWallClockToUtcIso(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  millisecond: number,
+  timeZone: string,
+): string | null {
+  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, second, millisecond);
+  if (!Number.isFinite(targetWallMs)) return null;
+  const upperTz = timeZone.toUpperCase();
+  if (upperTz === 'UTC' || upperTz === 'ETC/UTC' || upperTz === 'GMT') {
+    return new Date(targetWallMs).toISOString();
+  }
+  // Two-pass fixed-point offset resolution accurately handles DST transitions without external deps.
+  let utcCandidate = targetWallMs;
+  for (let i = 0; i < 2; i += 1) {
+    const offsetMs = getWallClockUtcMsInZone(utcCandidate, timeZone) - utcCandidate;
+    utcCandidate = targetWallMs - offsetMs;
+  }
+  const dt = new Date(utcCandidate);
+  return Number.isFinite(dt.getTime()) ? dt.toISOString() : null;
+}
+
+/**
+ * Parses historical CRM timestamps while strictly preserving time-of-day across ISO-8601,
+ * epoch milliseconds/seconds, and slash/dash date-time strings (`06/16/2026 15:45`,
+ * `06/17/2026 10:30 AM`, etc.). Respects `dateFormat` ambiguity rules and optional IANA
+ * `timezone` (defaulting to `UTC` with an explicit warning when a naive time-of-day omits an offset).
+ */
+export function parseImportTimestamp(
   raw: string,
   dateFormat: MigrationDateFormat = 'auto',
-): { ok: boolean; iso?: string; code?: 'AMBIGUOUS_DATE_FORMAT' | 'INVALID_DATE'; message?: string } {
+  opts?: string | { timezone?: string },
+): ParsedImportTimestampResult {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true };
+
+  const explicitTimezone =
+    typeof opts === 'string'
+      ? opts.trim() || undefined
+      : opts?.timezone?.trim() || undefined;
+  const effectiveTimezone = explicitTimezone ?? 'UTC';
+  if (!isValidIanaTimeZone(effectiveTimezone)) {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid timezone "${effectiveTimezone}" for timestamp "${trimmed}"`,
+    };
+  }
 
   // HubSpot hs_timestamp / epoch milliseconds (12-14 digits) or epoch seconds (10 digits)
   if (/^\d{12,14}$/.test(trimmed)) {
@@ -2823,29 +2921,143 @@ function parseImportTimestamp(
     if (Number.isFinite(dt.getTime())) return { ok: true, iso: dt.toISOString() };
   }
 
-  // Full ISO-8601 timestamp with time component (e.g. 2025-07-01T15:30:00Z or 2025-07-01 15:30:00)
-  const isoTsMatch = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)(Z|[+-]\d{2}:?\d{2})?$/.exec(trimmed);
-  if (isoTsMatch) {
-    const dateCheck = parseImportDate(isoTsMatch[1]!, 'iso');
-    if (!dateCheck.ok) return { ok: false, code: 'INVALID_DATE', message: dateCheck.message };
-    const tz = isoTsMatch[3] ?? 'Z';
-    const normalizedTz = /^[+-]\d{4}$/.test(tz) ? `${tz.slice(0, 3)}:${tz.slice(3)}` : tz;
-    const dt = new Date(`${isoTsMatch[1]}T${isoTsMatch[2]}${normalizedTz}`);
-    if (Number.isFinite(dt.getTime())) return { ok: true, iso: dt.toISOString() };
+  // Split into date part + optional time/offset part across ISO and slash/dash calendar dates.
+  let datePart: string | null = null;
+  let timePart: string | null = null;
+  const isoSplit = /^(\d{4}-\d{2}-\d{2})(?:[T\s]+(.+))?$/.exec(trimmed);
+  if (isoSplit) {
+    datePart = isoSplit[1]!;
+    timePart = isoSplit[2]?.trim() || null;
+  } else {
+    const ymdSlashSplit = /^(\d{4}\/\d{1,2}\/\d{1,2})(?:[T\s]+(.+))?$/.exec(trimmed);
+    if (ymdSlashSplit) {
+      datePart = ymdSlashSplit[1]!;
+      timePart = ymdSlashSplit[2]?.trim() || null;
+    } else {
+      const delimitedSplit = /^(\d{1,2}([/-])\d{1,2}\2\d{4})(?:[T\s]+(.+))?$/.exec(trimmed);
+      if (delimitedSplit) {
+        datePart = delimitedSplit[1]!;
+        timePart = delimitedSplit[3]?.trim() || null;
+      }
+    }
+  }
+
+  if (!datePart) {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Unrecognized timestamp "${trimmed}"`,
+    };
+  }
+
+  const parsedDate = parseImportDate(datePart, dateFormat);
+  if (!parsedDate.ok || !parsedDate.date) {
+    return {
+      ok: false,
+      code: parsedDate.code ?? 'INVALID_DATE',
+      message: parsedDate.message ?? `Unrecognized timestamp "${trimmed}"`,
+    };
+  }
+
+  // Pure calendar date (no time component) -> midnight UTC.
+  if (!timePart) {
+    return { ok: true, iso: `${parsedDate.date}T00:00:00.000Z` };
+  }
+
+  const timeMatch =
+    /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(?:\s*(AM|PM))?(?:\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}))?$/i.exec(
+      timePart,
+    );
+  if (!timeMatch) {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid time component "${timePart}" in timestamp "${trimmed}"`,
+    };
+  }
+
+  let hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  const second = timeMatch[3] !== undefined ? Number(timeMatch[3]) : 0;
+  const fracRaw = timeMatch[4] ?? '';
+  const millisecond = fracRaw ? Number(fracRaw.slice(0, 3).padEnd(3, '0')) : 0;
+  const meridiem = timeMatch[5]?.toUpperCase();
+  const tzToken = timeMatch[6]?.toUpperCase();
+
+  if (meridiem) {
+    if (hour < 1 || hour > 12) {
+      return {
+        ok: false,
+        code: 'INVALID_DATE',
+        message: `Invalid 12-hour clock value in timestamp "${trimmed}"`,
+      };
+    }
+    if (meridiem === 'AM') {
+      hour = hour === 12 ? 0 : hour;
+    } else {
+      hour = hour === 12 ? 12 : hour + 12;
+    }
+  } else if (hour < 0 || hour > 23) {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid hour in timestamp "${trimmed}"`,
+    };
+  }
+
+  if (minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid minute or second in timestamp "${trimmed}"`,
+    };
+  }
+
+  const [yStr, mStr, dStr] = parsedDate.date.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const hh = String(hour).padStart(2, '0');
+  const mm = String(minute).padStart(2, '0');
+  const ss = String(second).padStart(2, '0');
+  const ms = String(millisecond).padStart(3, '0');
+
+  if (tzToken) {
+    let normOffset: string;
+    if (tzToken === 'Z' || tzToken === 'UTC' || tzToken === 'GMT') {
+      normOffset = 'Z';
+    } else {
+      const offMatch = /^([+-])(\d{2}):?(\d{2})$/.exec(tzToken);
+      if (!offMatch) {
+        return { ok: false, code: 'INVALID_DATE', message: `Invalid timezone offset in timestamp "${trimmed}"` };
+      }
+      const offH = Number(offMatch[2]);
+      const offM = Number(offMatch[3]);
+      if (offH > 23 || offM > 59) {
+        return { ok: false, code: 'INVALID_DATE', message: `Invalid timezone offset in timestamp "${trimmed}"` };
+      }
+      normOffset = `${offMatch[1]}${offMatch[2]}:${offMatch[3]}`;
+    }
+    const dt = new Date(`${parsedDate.date}T${hh}:${mm}:${ss}.${ms}${normOffset}`);
+    if (Number.isFinite(dt.getTime())) {
+      return { ok: true, iso: dt.toISOString() };
+    }
     return { ok: false, code: 'INVALID_DATE', message: `Invalid timestamp "${trimmed}"` };
   }
 
-  // Fallback to calendar date parsing (preserves AMBIGUOUS_DATE_FORMAT guardrails)
-  const datePart = trimmed.split(/\s+/)[0] ?? trimmed;
-  const parsedDate = parseImportDate(datePart, dateFormat);
-  if (parsedDate.ok && parsedDate.date) {
-    return { ok: true, iso: `${parsedDate.date}T00:00:00.000Z` };
+  const iso = zonedWallClockToUtcIso(year, month, day, hour, minute, second, millisecond, effectiveTimezone);
+  if (!iso) {
+    return { ok: false, code: 'INVALID_DATE', message: `Invalid timestamp "${trimmed}"` };
   }
-  return {
-    ok: false,
-    code: parsedDate.code ?? 'INVALID_DATE',
-    message: parsedDate.message ?? `Unrecognized timestamp "${trimmed}"`,
-  };
+  if (!explicitTimezone) {
+    return {
+      ok: true,
+      iso,
+      assumedUtc: true,
+      warning: `Timestamp "${trimmed}" has no timezone offset; interpreted as UTC (pass options.timezone to override)`,
+    };
+  }
+  return { ok: true, iso };
 }
 
 function classifyActivityKind(
@@ -2938,8 +3150,9 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   }
 
   const extIdKeys = [
-    'source_external_id', 'external_id', 'external_id__c', 'hs_object_id', 'engagement_id',
-    'activity_id', 'note_id', 'task_id', 'event_id', 'interaction_id', 'record_id', 'id',
+    'source_external_id', 'external_id', 'external_id__c', 'hs_object_id', 'hs_task_id',
+    'hs_engagement_id', 'hs_note_id', 'hs_call_id', 'hs_meeting_id', 'hs_email_id',
+    'engagement_id', 'activity_id', 'note_id', 'task_id', 'event_id', 'interaction_id', 'record_id', 'id',
   ] as const;
   const kindKeys = [
     'kind', 'activity_type', 'engagement_type', 'hs_engagement_type', 'type', 'interaction_type', 'object_type',
@@ -2988,11 +3201,39 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
   ] as const;
 
   const hasOwnerMap = Boolean(opts.ownerMap && Object.keys(opts.ownerMap).length > 0);
+  const tsOpts = opts.timezone ? { timezone: opts.timezone } : undefined;
+  const recognizedKeys = new Set<string>([
+    ...extIdKeys,
+    ...kindKeys,
+    ...subTypeKeys,
+    ...summaryKeys,
+    ...bodyKeys,
+    ...occurredAtKeys,
+    ...dueAtKeys,
+    ...statusKeys,
+    ...priorityKeys,
+    ...ownerKeys,
+    ...contactExtIdKeys,
+    ...contactEmailKeys,
+    ...companyExtIdKeys,
+    ...companyDomainKeys,
+    ...dealExtIdKeys,
+    'whatid',
+    'what_id',
+  ]);
+  const unmappedActivityColumns = new Set<string>();
 
   for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
     const r = parsed.rows[rowIdx]!;
     const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
     const lineNumber = parsed.rowLineNumbers[rowIdx];
+
+    for (const [colKey, colVal] of Object.entries(r)) {
+      if (recognizedKeys.has(colKey)) continue;
+      if (colVal !== undefined && colVal !== null && String(colVal).trim() !== '') {
+        unmappedActivityColumns.add(colKey);
+      }
+    }
 
     const extId = firstNonEmpty(r, extIdKeys) || null;
     const rawKind = firstNonEmpty(r, kindKeys);
@@ -3004,7 +3245,7 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     const dueRaw = firstNonEmpty(r, dueAtKeys);
     const hasTaskSignals = Boolean(
       dueRaw ||
-        firstNonEmpty(r, ['hs_task_subject', 'hs_task_body', 'hs_task_status', 'task_id']),
+        firstNonEmpty(r, ['hs_task_id', 'hs_task_subject', 'hs_task_body', 'hs_task_status', 'task_id']),
     );
     const kind = classifyActivityKind(rawKind, rawSubType, hasTaskSignals, taskStatus);
 
@@ -3033,9 +3274,12 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     const occurredRaw = firstNonEmpty(r, occurredAtKeys);
     let occurredAt: string | null = null;
     if (occurredRaw) {
-      const parsedTs = parseImportTimestamp(occurredRaw, dateFormat);
+      const parsedTs = parseImportTimestamp(occurredRaw, dateFormat, tsOpts);
       if (parsedTs.ok) {
         occurredAt = parsedTs.iso ?? null;
+        if (parsedTs.warning) {
+          warnings.push(`${source}: row ${sourceRowNumber}: ${parsedTs.warning}`);
+        }
       } else if (parsedTs.code === 'AMBIGUOUS_DATE_FORMAT') {
         const msg = `${source}: ambiguous activity date "${occurredRaw}" at row ${sourceRowNumber} (${parsedTs.message ?? 'select mdy or dmy'})`;
         warnings.push(msg);
@@ -3062,9 +3306,12 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
     let dueAt: string | null = null;
     const effectiveDueRaw = dueRaw || (kind === 'task' ? firstNonEmpty(r, ['activitydate', 'activity_date']) : '');
     if (effectiveDueRaw) {
-      const parsedDue = parseImportTimestamp(effectiveDueRaw, dateFormat);
+      const parsedDue = parseImportTimestamp(effectiveDueRaw, dateFormat, tsOpts);
       if (parsedDue.ok) {
         dueAt = parsedDue.iso ?? null;
+        if (parsedDue.warning) {
+          warnings.push(`${source}: row ${sourceRowNumber}: ${parsedDue.warning}`);
+        }
       } else if (parsedDue.code === 'AMBIGUOUS_DATE_FORMAT') {
         const msg = `${source}: ambiguous task due date "${effectiveDueRaw}" at row ${sourceRowNumber} (${parsedDue.message ?? 'select mdy or dmy'})`;
         warnings.push(msg);
@@ -3143,6 +3390,13 @@ export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = Mi
       deal_external_id: dealExtIds[0] ?? null,
       deal_external_ids: dealExtIds,
     });
+  }
+
+  if (unmappedActivityColumns.size > 0) {
+    const sortedUnmapped = [...unmappedActivityColumns].sort((a, b) => a.localeCompare(b));
+    warnings.push(
+      `${source}: unmapped activity/task column(s) ignored (not stored on native fields): ${sortedUnmapped.join(', ')}`,
+    );
   }
 
   return {
