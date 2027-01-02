@@ -5,6 +5,7 @@ import {
   applyCrmMigrations,
   bootstrapWorkspace,
   createCrmPool,
+  CrmOAuthVaultRepository,
   CrmRepository,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
@@ -230,6 +231,72 @@ describe('OpenAPI 3.1 non-vacuous validator guardrails', () => {
       ),
     );
   });
+
+  it('validates CalendarEventResult and populated PublicBookingCreateResponse contracts', () => {
+    const spec = buildCrmOpenApiSpec('http://127.0.0.1:4201');
+    const googleEvent = {
+      provider: 'google_calendar',
+      externalEventId: 'archwaybooking123456',
+      calendarEventUrl: 'https://calendar.google.com/event?eid=archwaybooking123456',
+      meetingJoinUrl: 'https://meet.google.com/abc-defg-hij',
+      conferenceStatus: 'ready',
+      htmlLink: 'https://calendar.google.com/event?eid=archwaybooking123456',
+      meetingLink: 'https://meet.google.com/abc-defg-hij',
+    };
+    const m365PendingEvent = {
+      provider: 'm365_calendar',
+      externalEventId: 'AAMkAGI2THVSAAA=',
+      calendarEventUrl: 'https://outlook.office365.com/owa/?itemid=AAMkAGI2THVSAAA=',
+      meetingJoinUrl: null,
+      conferenceStatus: 'pending',
+      htmlLink: 'https://outlook.office365.com/owa/?itemid=AAMkAGI2THVSAAA=',
+      meetingLink: null,
+    };
+
+    assert.doesNotThrow(() =>
+      validateOpenApiValue(spec, { $ref: '#/components/schemas/CalendarEventResult' }, googleEvent, 'CalendarEventResult.google'),
+    );
+    assert.doesNotThrow(() =>
+      validateOpenApiValue(spec, { $ref: '#/components/schemas/CalendarEventResult' }, m365PendingEvent, 'CalendarEventResult.m365'),
+    );
+    assert.throws(
+      () =>
+        validateOpenApiValue(
+          spec,
+          { $ref: '#/components/schemas/CalendarEventResult' },
+          { ...googleEvent, provider: 'zoom' },
+          'CalendarEventResult.invalidProvider',
+        ),
+      /expected enum/,
+    );
+    assert.doesNotThrow(() =>
+      validateOpenApiValue(
+        spec,
+        { $ref: '#/components/schemas/PublicBookingCreateResponse' },
+        {
+          ok: true,
+          booking: {
+            id: '01950000-0000-7000-8000-000000000001',
+            host_owner_id: 'founder-oa-conf',
+            guest_email_norm: 'elena@conf-alpha.example',
+            guest_name: 'Elena Conformance',
+            slot_start_at: '2027-02-15T14:00:00.000Z',
+            slot_end_at: '2027-02-15T14:30:00.000Z',
+            timezone: 'UTC',
+            status: 'confirmed',
+          },
+          personId: '01950000-0000-7000-8000-000000000002',
+          companyId: '01950000-0000-7000-8000-000000000003',
+          availability_status: 'verified',
+          delivery_pending: true,
+          cadences_paused: 0,
+          calendar_event: googleEvent,
+          pending_effects: ['mail_sent'],
+        },
+        'PublicBookingCreateResponse.populated',
+      ),
+    );
+  });
 });
 
 function getOperationResponseSchema(spec, method, templatePath, statusCode) {
@@ -251,6 +318,7 @@ describe(
     let appPool;
     let app;
     let simulateAmbiguousSendFailure = false;
+    let simulateRetryableMailFailure = false;
     const appRole = `crm_app_oa_${Date.now().toString(36)}`;
     const appPassword = `oa_${randomBytes(16).toString('hex')}`;
     const token = `tok_oa_conf_${randomBytes(12).toString('hex')}`;
@@ -324,6 +392,12 @@ describe(
           if (simulateAmbiguousSendFailure) {
             const err = new Error('Simulated SES lost-response socket hang up');
             err.code = 'ECONNRESET';
+            throw err;
+          }
+          if (simulateRetryableMailFailure) {
+            const err = new Error('Simulated transient 503 mail failure');
+            err.statusCode = 503;
+            err.definitePreSendFailure = true;
             throw err;
           }
           return baseMail.send(req);
@@ -482,6 +556,16 @@ describe(
         expectedStatus: 201,
         body: { object_slug: 'deal', record_id: deal.id, kind: 'note', summary: 'Conformance review call completed' },
       });
+      const deal360Populated = await callAndValidate(
+        'GET',
+        '/v1/objects/{slug}/records/{id}/360',
+        `/v1/objects/deal/records/${deal.id}/360`,
+        { expectedStatus: 200 },
+      );
+      assert.ok(
+        Array.isArray(deal360Populated.json.activities) && deal360Populated.json.activities.length >= 1,
+        'GET /v1/objects/deal/records/{id}/360 must validate >= 1 activity after POST /v1/activities',
+      );
       const task = (
         await callAndValidate('POST', '/v1/tasks', '/v1/tasks', {
           expectedStatus: 201,
@@ -723,7 +807,32 @@ describe(
       } finally {
         simulateAmbiguousSendFailure = false;
       }
-      await callAndValidate('GET', '/v1/integrations/status', '/v1/integrations/status', { expectedStatus: 200 });
+      // Seed a sealed OAuth binding so OAuthBindingRecord is validated on both /v1/integrations/status and /v1/governance/bootstrap
+      const oauthVault = new CrmOAuthVaultRepository(appPool);
+      await oauthVault.upsertSealedBinding(
+        { orgId, actorId: 'founder-oa-conf', actorKind: 'human', sourceKind: 'web', role: 'admin' },
+        {
+          bindingRef: 'vault:google/founder-oa-conf',
+          provider: 'google',
+          accountEmail: 'rep@oa-conf.example',
+          scopes: [
+            'https://www.googleapis.com/auth/gmail.send',
+            'https://www.googleapis.com/auth/calendar.events',
+          ],
+          keyVersion: 'v1',
+          sealedIv: randomBytes(12).toString('base64'),
+          sealedTag: randomBytes(16).toString('base64'),
+          sealedCiphertext: randomBytes(32).toString('base64'),
+          tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+      );
+      const integrationsStatus = await callAndValidate('GET', '/v1/integrations/status', '/v1/integrations/status', {
+        expectedStatus: 200,
+      });
+      assert.ok(
+        Array.isArray(integrationsStatus.json.bindings) && integrationsStatus.json.bindings.length >= 1,
+        'GET /v1/integrations/status must validate >= 1 OAuth binding',
+      );
 
       const bookingPortal = (
         await callAndValidate('POST', '/v1/portals/tokens', '/v1/portals/tokens', {
@@ -731,6 +840,14 @@ describe(
           body: { kind: 'booking_link', slug: 'conf_founder_intro', config: { title: 'Intro Call', duration_minutes: 30 } },
         })
       ).json;
+      // Pick a future Monday >= 14 days ahead at 14:00 & 15:00 UTC so bookings are always upcoming & within business hours
+      const futureSlotBase = new Date(Date.now() + 14 * 86_400_000);
+      const daysToMonday = (8 - futureSlotBase.getUTCDay()) % 7;
+      futureSlotBase.setUTCDate(futureSlotBase.getUTCDate() + daysToMonday);
+      futureSlotBase.setUTCHours(14, 0, 0, 0);
+      const bookingSlot1Iso = futureSlotBase.toISOString();
+      const bookingSlot2Iso = new Date(futureSlotBase.getTime() + 3_600_000).toISOString();
+
       await callAndValidate('POST', '/v1/public/bookings/{token}', `/v1/public/bookings/${bookingPortal.token}`, {
         expectedStatus: 201,
         customHeaders: { 'content-type': 'application/json' },
@@ -738,11 +855,42 @@ describe(
           guest_name: 'Elena Conformance',
           guest_email: 'elena@conf-alpha.example',
           company_name: 'Conformance Alpha Inc',
-          slot_start_at: '2027-02-15T16:00:00.000Z',
+          slot_start_at: bookingSlot1Iso,
           duration_minutes: 30,
           timezone: 'UTC',
         },
       });
+      // Exercise pending_effects: ['mail_sent'] on public booking + retry drain via buyer-outbox/{effectKey}/retry
+      let pendingBookingEffectKey = '';
+      simulateRetryableMailFailure = true;
+      try {
+        const pendingBooking = await callAndValidate(
+          'POST',
+          '/v1/public/bookings/{token}',
+          `/v1/public/bookings/${bookingPortal.token}`,
+          {
+            expectedStatus: 201,
+            customHeaders: { 'content-type': 'application/json' },
+            body: {
+              guest_name: 'Elena Retry Conformance',
+              guest_email: 'elena-retry@conf-alpha.example',
+              company_name: 'Conformance Alpha Inc',
+              slot_start_at: bookingSlot2Iso,
+              duration_minutes: 30,
+              timezone: 'UTC',
+            },
+          },
+        );
+        assert.equal(pendingBooking.json.delivery_pending, true, 'Expected delivery_pending=true during mail outage');
+        assert.deepEqual(
+          pendingBooking.json.pending_effects,
+          ['mail_sent'],
+          'Expected pending_effects=["mail_sent"] on public booking retryable mail failure',
+        );
+        pendingBookingEffectKey = `booking_create:${pendingBooking.json.booking.id}`;
+      } finally {
+        simulateRetryableMailFailure = false;
+      }
 
       // 11. Agents, Proposals, Warrants (seeded via MCP pause), Simulation, MCP, Delivery Health & Governance Bootstrap
       const principalRes = await callAndValidate('POST', '/v1/agents/principals', '/v1/agents/principals', {
@@ -775,6 +923,29 @@ describe(
         expectedStatus: 200,
         body: { decision: 'approve' },
       });
+      // Seed a second proposal left pending so GET /v1/today validates populated agentProposals AND upcomingBookings
+      await callAndValidate('POST', '/v1/agent-proposals', '/v1/agent-proposals', {
+        expectedStatus: 201,
+        body: {
+          kind: 'stage_move',
+          intent: 'conformance_today_briefing',
+          object_slug: 'deal',
+          record_id: deal.id,
+          deal_id: deal.id,
+          headline: 'Pending approval proposal for Today briefing',
+          rationale: 'Ensures ApprovalProposal and BookingEvent validate when populated on GET /v1/today',
+          payload: { target_stage: 'negotiation' },
+        },
+      });
+      const todayPopulated = await callAndValidate('GET', '/v1/today', '/v1/today', { expectedStatus: 200 });
+      assert.ok(
+        Array.isArray(todayPopulated.json.agentProposals) && todayPopulated.json.agentProposals.length >= 1,
+        'GET /v1/today must validate >= 1 pending agentProposal',
+      );
+      assert.ok(
+        Array.isArray(todayPopulated.json.upcomingBookings) && todayPopulated.json.upcomingBookings.length >= 1,
+        'GET /v1/today must validate >= 1 upcomingBooking',
+      );
       // Pause a warrant-gated MCP call so crm_local_warrants has >= 1 pending approval for /v1/warrants/pending & delivery-health
       await callAndValidate('POST', '/v1/mcp', '/v1/mcp', {
         expectedStatus: 200,
@@ -802,6 +973,42 @@ describe(
         deliveryHealth.json.uncertain_outbound_mail_intents.length >= 1,
         'delivery-health must validate >= 1 uncertain_outbound_mail_intent item',
       );
+      assert.ok(
+        deliveryHealth.json.buyer_effects.length >= 1,
+        'delivery-health must validate >= 1 pending buyer_effect item before retry drain',
+      );
+      const retryOutboxRes = await callAndValidate(
+        'POST',
+        '/v1/ops/delivery-health/buyer-outbox/{effectKey}/retry',
+        `/v1/ops/delivery-health/buyer-outbox/${encodeURIComponent(pendingBookingEffectKey)}/retry`,
+        { expectedStatus: 200 },
+      );
+      assert.equal(retryOutboxRes.json.already_completed, false, 'Expected pending booking effect to be retried');
+      assert.ok(retryOutboxRes.json.drained !== null, 'Expected non-null drained BuyerEffectDrainResult');
+      assert.ok(retryOutboxRes.json.drained.claimed >= 1, 'Expected drained.claimed >= 1');
+      assert.ok(retryOutboxRes.json.drained.completed >= 1, 'Expected drained.completed >= 1');
+      assert.ok(retryOutboxRes.json.drained.results.length >= 1, 'Expected drained.results.length >= 1');
+
+      const evalReportRes = await callAndValidate('POST', '/v1/agents/eval', '/v1/agents/eval', {
+        expectedStatus: 200,
+        body: { mode: 'deterministic' },
+      });
+      assert.ok(
+        evalReportRes.json.report.deterministic?.total_cases >= 1,
+        'POST /v1/agents/eval must return populated deterministic scorecard',
+      );
+      const evalRunCreated = await callAndValidate('POST', '/v1/agents/eval/runs', '/v1/agents/eval/runs', {
+        expectedStatus: 201,
+        body: { agent_slug: 'conf_scout', mode: 'deterministic', dataset_name: 'reply_intent_golden' },
+      });
+      assert.equal(evalRunCreated.json.run.agent_slug, 'conf_scout');
+      const evalRunsListed = await callAndValidate(
+        'GET',
+        '/v1/agents/eval/runs',
+        '/v1/agents/eval/runs?agent_slug=conf_scout',
+        { expectedStatus: 200 },
+      );
+      assert.ok(evalRunsListed.json.runs.length >= 1, 'GET /v1/agents/eval/runs must return >= 1 eval run');
       await callAndValidate('POST', '/v1/agents/simulate', '/v1/agents/simulate', {
         expectedStatus: 200,
         body: { kind: 'stage_move', deal_id: deal.id, target_stage: 'closed_won' },
@@ -833,6 +1040,8 @@ describe(
       assert.ok(govBootstrap.json.subscriptions.length >= 1, 'governance/bootstrap must validate >= 1 webhook subscription');
       assert.ok(govBootstrap.json.deleted_items.items.length >= 1, 'governance/bootstrap must validate >= 1 deleted item');
       assert.ok(govBootstrap.json.integrations?.mailboxes?.length >= 1, 'governance/bootstrap must validate >= 1 mailbox');
+      assert.ok(govBootstrap.json.integrations?.bindings?.length >= 1, 'governance/bootstrap must validate >= 1 OAuth binding');
+      assert.ok(govBootstrap.json.eval_runs?.length >= 1, 'governance/bootstrap must validate >= 1 eval_run');
 
       await callAndValidate('GET', '/v1/objects/{slug}/records/{id}', `/v1/objects/deal/records/${compB.id}`, {
         expectedStatus: 404,

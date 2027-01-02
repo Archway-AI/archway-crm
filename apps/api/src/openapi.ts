@@ -745,6 +745,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     AgentLeaseReleaseResponse: reqEnv({ released: { type: 'boolean' } }),
     AgentRunsListResponse: reqEnv({ runs: arrRef('AgentRunRecord') }),
     AgentRunItemResponse: reqEnv({ run: ref('AgentRunRecord') }),
+    AgentEvalRunsListResponse: reqEnv({ runs: arrRef('AgentEvalRunRecord') }),
+    AgentEvalRunItemResponse: reqEnv({ run: ref('AgentEvalRunRecord') }),
     AgentEvalReportResponse: reqEnv({ report: ref('AgentEvalReport') }),
     AskHistoryResponse: reqEnv({ sessions: arrRef('AskTurnRecord') }),
     AskExecuteResponse: reqEnv({
@@ -1145,7 +1147,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       mcp_connectors: ref('ConnectorsListResponse'),
       deleted_items: ref('DeletedItemsResponse'),
       transcript_config: nullableRef('TranscriptWebhookConfigResponse'),
-      eval_runs: arrRef('AgentEvalReport'),
+      eval_runs: arrRef('AgentEvalRunRecord'),
     }),
     ReportsBootstrapResponse: reqEnv({
       measures: nullableRef('RevenueMeasures'),
@@ -1393,8 +1395,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         availability_status: { type: 'string', enum: ['verified', 'local_only', 'unavailable'] },
         delivery_pending: { type: 'boolean' },
         cadences_paused: { type: 'integer', minimum: 0 },
-        calendar_event: nullableRef('BookingEvent'),
-        pending_effects: arrRef('BuyerEffectItem'),
+        calendar_event: nullableRef('CalendarEventResult'),
+        pending_effects: strArr,
       },
       ['booking', 'personId', 'companyId', 'availability_status', 'delivery_pending'],
     ),
@@ -2303,7 +2305,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
       {
         already_completed: { type: 'boolean' },
         item: ref('BuyerEffectItem'),
-        drained: nullableRef('ExecutionReceipt'),
+        drained: nullableRef('BuyerEffectDrainResult'),
       },
       ['ok', 'already_completed', 'item', 'drained'],
     ),
@@ -5484,14 +5486,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       qParam('agent_slug'),
       qParam('limit', { type: 'integer', minimum: 1, maximum: 200, default: 50 }),
     ],
-    response: 'AgentRunsListResponse',
+    response: 'AgentEvalRunsListResponse',
   });
   route('post', '/v1/agents/eval/runs', {
     tags: ['Agent Governance'],
     summary: 'Execute agent eval run',
     body: 'RunShadowEvalRequest',
     status: '201',
-    response: 'AgentRunItemResponse',
+    response: 'AgentEvalRunItemResponse',
     errors: ['422'],
   });
   route('post', '/v1/autopilot/pricing-objection', {

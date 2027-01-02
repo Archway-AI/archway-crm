@@ -35,7 +35,7 @@
     "paths": 339,
     "operations": 406,
     "v1_operations": 400,
-    "schemas": 695,
+    "schemas": 702,
     "v1_json_2xx_operations": 384,
     "strict_multi_key_2xx_operations": 384,
     "mcp_rpc_2xx_operations": 0,
@@ -47,11 +47,11 @@
     "openapi_fully_typed_response_operations": 384,
     "openapi_all_unconstrained_response_operations": 0,
     "openapi_request_body_typed_operations": 200,
-    "openapi_runtime_conformance_operations_verified": 81,
-    "hosted_raw_bytes": 547758,
-    "hosted_gzip_bytes": 61670,
-    "local_raw_bytes": 547686,
-    "local_gzip_bytes": 61644
+    "openapi_runtime_conformance_operations_verified": 85,
+    "hosted_raw_bytes": 552159,
+    "hosted_gzip_bytes": 62449,
+    "local_raw_bytes": 552087,
+    "local_gzip_bytes": 62423
   },
   "mcp": {
     "total_tools": 104,
