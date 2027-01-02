@@ -1,23 +1,26 @@
 #!/usr/bin/env node
 /**
- * Production-backed 15-Flow Headless Chromium E2E Release Gate for Archway CRM.
+ * Production-backed 16-Flow Headless Chromium E2E Release Gate for Archway CRM.
  *
- * Boots a real isolated PostgreSQL 18 database (all 41 migrations + least-privilege
+ * Boots a real isolated PostgreSQL 18 database (all 42 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
  * crm-api server, a local loopback Apollo stub server, a real production Next.js
  * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
  * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
- * 15 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
+ * 16 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
  * founder lineage from empty org through CSV import, deal, quote, warrant approval,
  * Astro buyer signature, won deal, forecast, and logical pg_dump/psql restore
  * reconciliation, Flow 13 JPY buyer-room deal protection, mixed SaaS annual+setup
  * Astro portal billing labels, and Ask stage_move approval in /today, Flow 14
  * multi-page Ask pipeline accuracy, mixed JPY/USD artifact rendering, and canonical
- * SaaS ARR / one-time deal separation in live UI, and Flow 15 Wave 12-13 UI:
+ * SaaS ARR / one-time deal separation in live UI, Flow 15 Wave 12-13 UI:
  * canonical Subscriptions & Cohort NDR on /reports, global ? Radix keyboard
  * shortcuts modal, Migration Studio v2 & Merge History drawer on /directory/company,
- * and historical mailbox backfill + reply-routing self-test on /governance?section=mailboxes)
- * through headless
+ * and historical mailbox backfill + reply-routing self-test on /governance?section=mailboxes,
+ * and Flow 16 Wave 14A-14B complete browser Migration Studio lifecycle from CSV file
+ * upload through dry-run plan, commit staying open on Reconciliation panel, staged CSV
+ * purge, and 1-click consent-preserving rollback plus dedicated /subscriptions route
+ * status filter reset and multi-page cursor pagination) through headless
  * Chromium via portable Apache-2.0 `playwright-core` (default) with optional
  * `gstack/browse` fallback.
  *
@@ -177,6 +180,7 @@ const GOLDEN_ORG_ID = `org_uiprod_golden_${SUFFIX}`;
 const R8_ORG_ID = `org_uiprod_r8_${SUFFIX}`;
 const R9_ORG_ID = `org_uiprod_r9_${SUFFIX}`;
 const W13_ORG_ID = `org_uiprod_w13_${SUFFIX}`;
+const W14_ORG_ID = `org_uiprod_w14_${SUFFIX}`;
 const STATIC_TOKEN = `uiprod_static_${randomBytes(24).toString('hex')}`;
 const STANDALONE_AUTH_SECRET = `uiprod_auth_${randomBytes(24).toString('hex')}`;
 const SESSION_SECRET = `uiprod_sess_${randomBytes(24).toString('hex')}`;
@@ -475,6 +479,10 @@ async function runB(...args) {
     }
     case 'click': {
       await page.locator(String(rest[0])).first().click({ timeout: 15000 });
+      return '';
+    }
+    case 'upload': {
+      await page.locator(String(rest[0])).first().setInputFiles(String(rest[1] ?? ''), { timeout: 15000 });
       return '';
     }
     case 'press': {
@@ -2534,8 +2542,29 @@ async function main() {
           `Boolean([...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New quote'))`,
           'New quote button on deal Record360 quotes tab',
         );
-        await runB('js', `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New quote').click()`);
-        await waitForJs(`Boolean(document.querySelector('form.crm-quote-form'))`, 'CpqQuoteBuilder form rendered');
+        // Retry click until Next.js SSR hydration attaches the React onClick handler and mounts form.crm-quote-form
+        {
+          const openDeadline = Date.now() + 15000;
+          let formMounted = false;
+          while (Date.now() < openDeadline) {
+            await runB(
+              'js',
+              `(() => {
+                if (document.querySelector('form.crm-quote-form')) return true;
+                const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'New quote');
+                if (btn) btn.click();
+                return false;
+              })()`,
+            );
+            const ready = await runB('js', `Boolean(document.querySelector('form.crm-quote-form'))`);
+            if (ready === 'true') {
+              formMounted = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          assert.equal(formMounted, true, 'CpqQuoteBuilder form did not mount after clicking New quote');
+        }
 
         // Confirm sync_to_deal checkbox defaults unchecked
         const syncCheckedDefault = await runB(
@@ -4021,6 +4050,489 @@ async function main() {
           if (w13ApiServer) {
             await new Promise((resolve) => w13ApiServer.close(() => resolve()));
             w13ApiServer = undefined;
+          }
+        }
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 16: Wave 14A-14B Browser Migration Studio Complete Lifecycle
+    // (Upload -> Dry-Run -> Commit stays open -> Purge -> Rollback) & Dedicated
+    // /subscriptions Route (Status Filter Reset + 52-Row Cursor Pagination)
+    // -------------------------------------------------------------------------
+    await runStep(
+      16,
+      'Wave 14A-14B Migration Studio full lifecycle (upload->plan->commit->purge->rollback) & /subscriptions filter reset + pagination',
+      async () => {
+        await bootstrapWorkspace(appPool, {
+          orgId: W14_ORG_ID,
+          env: { CRM_SEED_DEMO_RECORDS: '0' },
+        });
+
+        const w14ApiPort = await findFreePort();
+        const w14AppPort = await findFreePort();
+        const w14ApiBaseUrl = `http://127.0.0.1:${w14ApiPort}`;
+        const w14AppBaseUrl = `http://127.0.0.1:${w14AppPort}`;
+        const w14StaticToken = `w14_f16_static_${randomBytes(20).toString('hex')}`;
+        const w14AuthSecret = `w14_f16_auth_${randomBytes(20).toString('hex')}`;
+        const w14SessionSecret = `w14_f16_sess_${randomBytes(20).toString('hex')}`;
+        const w14AdminEmail = 'founder.w14@prod-e2e.example';
+        const w14AdminPassword = 'Wave14Flow16Admin2027!Strong';
+
+        const w14ApiStatusLog = [];
+        let w14ApiFetch = null;
+        let w14ApiServer;
+        let w14NextChild;
+        const w14CsvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-flow16-csv-'));
+
+        const w14Listener = getRequestListener(async (req) => {
+          const res = await w14ApiFetch(req);
+          w14ApiStatusLog.push({ method: req.method, path: new URL(req.url).pathname, status: res.status });
+          return res;
+        });
+        w14ApiServer = http.createServer(w14Listener);
+        await new Promise((resolve, reject) => {
+          w14ApiServer.once('error', reject);
+          w14ApiServer.listen(w14ApiPort, '127.0.0.1', resolve);
+        });
+
+        const w14Repo = new CrmRepository(appPool);
+        const { app: w14App } = createCrmApp({
+          repo: w14Repo,
+          mail: createStubMailTransport(),
+          events: new ConnectionsEventEmitter(),
+          mailFrom: 'quotes@w14-flow16.test',
+          replyToDomain: 'inbound.w14-flow16.test',
+          replySigningSecret: 'w14_flow16_reply_secret_32_bytes_min',
+          portalSigningSecret: 'w14_flow16_portal_secret_32_bytes_min',
+          standaloneAuthSecret: w14AuthSecret,
+          publicBaseUrl: w14ApiBaseUrl,
+          portalsBaseUrl: w14AppBaseUrl,
+          appBaseUrl: w14AppBaseUrl,
+          auth: {
+            standaloneToken: w14StaticToken,
+            defaultOrgId: W14_ORG_ID,
+          },
+        });
+        w14ApiFetch = w14App.fetch;
+
+        const w14ApiCall = async (method, apiPath, { body, bearer = w14StaticToken, unauth = false } = {}) => {
+          const headers = { 'x-archway-org-id': W14_ORG_ID };
+          if (!unauth) {
+            if (bearer) headers.authorization = `Bearer ${bearer}`;
+            if (bearer === w14StaticToken) {
+              headers['x-archway-actor-id'] = 'w14_flow16_admin';
+              headers['x-archway-role'] = 'admin';
+            }
+          }
+          if (body !== undefined) headers['content-type'] = 'application/json';
+          const res = await fetch(`${w14ApiBaseUrl}${apiPath}`, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          const json = await res.json().catch(() => null);
+          return { status: res.status, json };
+        };
+
+        try {
+          const w14Setup = await w14ApiCall('POST', '/v1/auth/standalone/setup', {
+            unauth: true,
+            body: {
+              email: w14AdminEmail,
+              display_name: 'Wave 14 Founder',
+              password: w14AdminPassword,
+            },
+          });
+          assert.equal(w14Setup.status, 201, JSON.stringify(w14Setup.json));
+          w14ApiStatusLog.length = 0;
+
+          // Seed 52 canonical subscriptions (51 active + 1 paused) in PG 18.7 so /subscriptions exercises
+          // both status filter reset (All -> Paused -> All) and 2-page cursor pagination (50 + 2 = 52).
+          await withOrgTx(appPool, W14_ORG_ID, async (client) => {
+            await client.query(
+              `WITH comps AS (
+                 INSERT INTO public.crm_companies (org_id, name, currency, arr_cents, lifecycle_stage)
+                 SELECT $1,
+                        CASE WHEN i = 52 THEN 'Paused Flow16 Account' ELSE 'Active Flow16 Co ' || lpad(i::text, 2, '0') END,
+                        'USD',
+                        CASE WHEN i = 52 THEN 0 ELSE 120000 END,
+                        'customer'
+                 FROM generate_series(1, 52) AS i
+                 RETURNING id, name
+               ),
+               subs AS (
+                 INSERT INTO public.crm_subscriptions (
+                   org_id, company_id, plan_name, currency, billing_interval, status,
+                   current_arr_cents, current_mrr_cents, started_on, current_term_start, current_term_end
+                 )
+                 SELECT $1, id,
+                        CASE WHEN name = 'Paused Flow16 Account' THEN 'Paused Flow16 Plan' ELSE name || ' Plan' END,
+                        'USD', 'annual',
+                        CASE WHEN name = 'Paused Flow16 Account' THEN 'paused' ELSE 'active' END,
+                        120000, 10000, '2026-01-01', '2026-01-01', '2027-06-01'
+                 FROM comps
+                 RETURNING id
+               )
+               INSERT INTO public.crm_subscription_revisions (
+                 org_id, subscription_id, revision_num, event_type, effective_from, effective_to,
+                 currency, previous_arr_cents, new_arr_cents, previous_mrr_cents, new_mrr_cents, created_by
+               )
+               SELECT $1, id, 1, 'new', '2026-01-01', NULL, 'USD', 0, 120000, 0, 10000, 'flow16_seed'
+               FROM subs`,
+              [W14_ORG_ID],
+            );
+          });
+
+          // Write real HubSpot CSV files for browser file-input upload into Migration Studio
+          const companiesCsvPath = path.join(w14CsvDir, 'companies.csv');
+          const peopleCsvPath = path.join(w14CsvDir, 'people.csv');
+          const dealsCsvPath = path.join(w14CsvDir, 'deals.csv');
+          fs.writeFileSync(
+            companiesCsvPath,
+            [
+              'Record ID,Name,Domain',
+              'hs_f16_co1,Flow16 Alpha Corp,flow16-alpha.test',
+              'hs_f16_co2,Flow16 Beta Corp,flow16-beta.test',
+            ].join('\n') + '\n',
+            'utf8',
+          );
+          fs.writeFileSync(
+            peopleCsvPath,
+            [
+              'Record ID,First Name,Last Name,Email,Associated Company IDs,Opted Out of Email',
+              'hs_f16_p1,Ada,OptOut,ada-optout@flow16-alpha.test,hs_f16_co1,true',
+              'hs_f16_p2,Grace,Valid,grace@flow16-beta.test,hs_f16_co2,false',
+              ',NoEmail,Skipped,,hs_f16_co1,false',
+            ].join('\n') + '\n',
+            'utf8',
+          );
+          fs.writeFileSync(
+            dealsCsvPath,
+            [
+              'Record ID,Deal Name,Deal Stage,Amount,Currency,Associated Company IDs',
+              'hs_f16_d1,Flow16 Annual Platform,Proposal,42000,USD,hs_f16_co1',
+            ].join('\n') + '\n',
+            'utf8',
+          );
+
+          w14NextChild = spawn(
+            path.join(APP_DIR, 'node_modules/.bin/next'),
+            ['start', '-H', '127.0.0.1', '-p', String(w14AppPort)],
+            {
+              cwd: APP_DIR,
+              env: {
+                ...process.env,
+                NODE_ENV: 'production',
+                CRM_API_URL: w14ApiBaseUrl,
+                ARCHWAY_CRM_API_URL: w14ApiBaseUrl,
+                CRM_PUBLIC_API_URL: w14ApiBaseUrl,
+                CRM_APP_URL: w14AppBaseUrl,
+                ARCHWAY_CRM_ORG_ID: W14_ORG_ID,
+                ARCHWAY_CRM_SESSION_SECRET: w14SessionSecret,
+                ARCHWAY_PREVIEW_MODE: '0',
+                ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: '0',
+                ARCHWAY_CONSOLE_URL: '',
+                ARCHWAY_CONSOLE_ISSUER: '',
+                ARCHWAY_CONSOLE_COOKIE_KEYS: '',
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          w14NextChild.stderr?.on('data', (chunk) => {
+            nextStderrLines.push(`[w14-next] ${chunk.toString('utf8')}`);
+          });
+          await waitForHttp(`${w14AppBaseUrl}/api/health`, 25000);
+
+          await runB('console', '--clear');
+          await runB('network', '--clear');
+
+          // Sign into Flow 16 isolated workspace
+          await runB('goto', `${w14AppBaseUrl}/sign-in`);
+          await waitForJs(
+            `Boolean(document.querySelector('input[name="email"]:not([disabled])') && document.body.innerText.includes('Sign in to CRM'))`,
+            'Flow 16 /sign-in ready',
+          );
+          await runB('fill', 'input[name="email"]', w14AdminEmail);
+          await runB('fill', 'input[name="password"]', w14AdminPassword);
+          await runB('click', 'button[type="submit"]');
+          await waitForJs(`location.pathname !== '/sign-in' && location.pathname.startsWith('/')`, 'Flow 16 login redirect');
+          await runB('wait', '--load');
+          await assertNoPreviewMode('w14-flow16');
+
+          // 1. Open Migration Studio from /directory/company?task=import and upload real CSV files
+          await runB('goto', `${w14AppBaseUrl}/directory/company?task=import`);
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Open Migration Studio')))`,
+            'Flow 16 ?task=import exposes Open Migration Studio',
+            20000,
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Open Migration Studio'));
+              if (!btn) throw new Error('Open Migration Studio button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `Boolean((document.body?.innerText ?? '').includes('Migration Studio Multi-Entity Importer') && document.querySelector('#studio-companies'))`,
+            'Flow 16 Migration Studio opened on Step 1',
+          );
+
+          await runB('upload', '.crm-form-field:has(#studio-companies) input[type="file"]', companiesCsvPath);
+          await runB('upload', '.crm-form-field:has(#studio-people) input[type="file"]', peopleCsvPath);
+          await runB('upload', '.crm-form-field:has(#studio-deals) input[type="file"]', dealsCsvPath);
+          await waitForJs(
+            `(() => {
+              const c = document.querySelector('#studio-companies')?.value ?? '';
+              const p = document.querySelector('#studio-people')?.value ?? '';
+              const d = document.querySelector('#studio-deals')?.value ?? '';
+              return c.includes('Flow16 Alpha Corp') && p.includes('ada-optout@flow16-alpha.test') && d.includes('Flow16 Annual Platform');
+            })()`,
+            'Flow 16 uploaded CSV files populated Companies, People, and Deals textareas',
+          );
+
+          // 2. Run Dry-Run Plan and verify summary (creates, skipped email-less contact, suppression, deal total)
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('Upload Chunks & Run Dry-Run Plan'));
+              if (!btn) throw new Error('Upload Chunks & Run Dry-Run Plan button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Dry-Run Plan Ready') &&
+                t.includes('Suppressions detected: 1') &&
+                t.includes('ada-optout@flow16-alpha.test') &&
+                t.includes('USD 42,000.00');
+            })()`,
+            'Flow 16 dry-run summary renders creates, suppression, and USD 42,000.00 deal total',
+            25000,
+          );
+          const dryRunSkippedCell = await runB(
+            'js',
+            `(() => {
+              const rows = [...document.querySelectorAll('table[aria-label="Dry-run entity counts"] tbody tr')];
+              const personRow = rows.find((r) => r.cells[0]?.textContent?.trim() === 'person');
+              return personRow ? JSON.stringify({ create: personRow.cells[1]?.textContent?.trim(), skip: personRow.cells[4]?.textContent?.trim() }) : 'missing';
+            })()`,
+          );
+          assert.equal(dryRunSkippedCell, JSON.stringify({ create: '2', skip: '1' }), `Unexpected dry-run person counts: ${dryRunSkippedCell}`);
+          await snap('28-prod-w14-migration-studio-dry-run.png');
+
+          // 3. Confirm dry-run review and Commit Migration -> verify dialog STAYS OPEN on Reconciliation panel!
+          await runB(
+            'js',
+            `(() => {
+              const lbl = [...document.querySelectorAll('label')].find((l) => (l.textContent ?? '').includes('I have reviewed the dry-run counts'));
+              const cb = lbl?.querySelector('input[type="checkbox"]');
+              if (!cb) throw new Error('Dry-run confirmation checkbox not found');
+              cb.click();
+            })()`,
+          );
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('Commit Migration')))`,
+            'Flow 16 Commit Migration button enabled',
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('Commit Migration'));
+              if (!btn) throw new Error('Commit Migration button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Migration Studio Multi-Entity Importer') &&
+                t.includes('Accounting: Balanced') &&
+                t.includes('Outcome: Needs Review') &&
+                t.includes('Status: completed') &&
+                t.includes('Download Row-Level Reconciliation CSV') &&
+                Boolean([...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('1-Click Rollback'))) &&
+                Boolean([...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Purge Staged CSVs')));
+            })()`,
+            'Flow 16 Migration Studio stays open on Reconciliation panel after Commit',
+            25000,
+          );
+          await snap('29-prod-w14-migration-studio-reconciliation.png');
+
+          // Confirm imported rows and email suppression landed in PG 18.7
+          const committedCounts = (
+            await withOrgReadQuery(
+              appPool,
+              W14_ORG_ID,
+              `SELECT
+                 (SELECT count(*)::int FROM public.crm_companies WHERE domain_norm IN ('flow16-alpha.test', 'flow16-beta.test')) AS cos,
+                 (SELECT count(*)::int FROM public.crm_deals WHERE title = 'Flow16 Annual Platform') AS deals,
+                 (SELECT count(*)::int FROM public.crm_email_suppressions WHERE email_norm = 'ada-optout@flow16-alpha.test' AND status = 'suppressed') AS sups`,
+            )
+          ).rows[0];
+          assert.equal(Number(committedCounts.cos), 2);
+          assert.equal(Number(committedCounts.deals), 1);
+          assert.equal(Number(committedCounts.sups), 1);
+
+          // 4. Purge Staged CSVs from UI and verify payload_csv cleared in PG 18.7
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('Purge Staged CSVs'));
+              if (!btn) throw new Error('Purge Staged CSVs button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `Boolean((document.body?.innerText ?? '').includes('Staged CSV payloads purged for job'))`,
+            'Flow 16 staged CSV purge banner rendered',
+            15000,
+          );
+          const unpurgedChunks = (
+            await withOrgReadQuery(
+              appPool,
+              W14_ORG_ID,
+              `SELECT count(*)::int AS c FROM public.crm_migration_job_chunks WHERE payload_purged_at IS NULL OR payload_csv <> ''`,
+            )
+          ).rows[0].c;
+          assert.equal(Number(unpurgedChunks), 0, 'All staged migration chunks must be purged in PG 18.7');
+
+          // 5. Execute 1-Click Rollback from UI and verify entities revert while email suppression remains intact
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('1-Click Rollback'));
+              if (!btn) throw new Error('1-Click Rollback button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `Boolean((document.body?.innerText ?? '').includes('Roll back this migration?') && [...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('Confirm Rollback')))`,
+            'Flow 16 Rollback confirmation modal opened',
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => !b.disabled && (b.textContent ?? '').includes('Confirm Rollback'));
+              if (!btn) throw new Error('Confirm Rollback button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Rollback complete.') && t.includes('1 email suppression(s) preserved intact.');
+            })()`,
+            'Flow 16 rollback completed with 1 email suppression preserved',
+            25000,
+          );
+          await snap('30-prod-w14-migration-studio-rolled-back.png');
+
+          const postRollbackCounts = (
+            await withOrgReadQuery(
+              appPool,
+              W14_ORG_ID,
+              `SELECT
+                 (SELECT count(*)::int FROM public.crm_companies WHERE domain_norm IN ('flow16-alpha.test', 'flow16-beta.test')) AS cos,
+                 (SELECT count(*)::int FROM public.crm_deals WHERE title = 'Flow16 Annual Platform') AS deals,
+                 (SELECT count(*)::int FROM public.crm_email_suppressions WHERE email_norm = 'ada-optout@flow16-alpha.test' AND status = 'suppressed') AS sups`,
+            )
+          ).rows[0];
+          assert.equal(Number(postRollbackCounts.cos), 0, 'Rolled-back companies must be removed');
+          assert.equal(Number(postRollbackCounts.deals), 0, 'Rolled-back deal must be removed');
+          assert.equal(Number(postRollbackCounts.sups), 1, 'Email suppression must remain intact after UI rollback');
+
+          // 6. Navigate to dedicated /subscriptions route -> verify canonical SaaS ARR, status filter reset (All -> Paused -> All), and 52-row pagination
+          await runB('goto', `${w14AppBaseUrl}/subscriptions`);
+          await waitForJs(
+            `(() => {
+              const panel = document.querySelector('[data-testid="subscriptions-ndr-panel"]');
+              const summary = document.querySelector('[data-testid="subscriptions-count-summary"]')?.textContent ?? '';
+              const moreBtn = document.querySelector('[data-testid="load-more-subscriptions"]')?.textContent ?? '';
+              const t = panel?.innerText ?? '';
+              return Boolean(panel) &&
+                t.includes('Canonical SaaS ARR, Waterfall & Cohort NDR') &&
+                t.includes('$61,200') &&
+                summary.includes('Showing 50 of 52 subscriptions') &&
+                moreBtn.includes('Load more subscriptions (2 remaining)');
+            })()`,
+            'Flow 16 /subscriptions renders canonical SaaS ARR ($61,200 for 51 active subs) and page 1 (50 of 52)',
+            25000,
+          );
+          await snap('31-prod-w14-subscriptions-page1.png');
+
+          // Switch status filter to Paused
+          await runB('click', 'button[aria-label="Filter subscriptions by status"]');
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').trim() === 'Paused'))`,
+            'Flow 16 status filter listbox opened with Paused option',
+          );
+          await runB(
+            'js',
+            `[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').trim() === 'Paused').click()`,
+          );
+          await waitForJs(
+            `(() => {
+              const summary = document.querySelector('[data-testid="subscriptions-count-summary"]')?.textContent ?? '';
+              const t = document.querySelector('[data-testid="subscriptions-ndr-panel"]')?.innerText ?? '';
+              return summary.includes('Showing 1 of 1 subscription') && t.includes('Paused Flow16 Plan') && !t.includes('Active Flow16 Co ');
+            })()`,
+            'Flow 16 status filter narrowed to Paused (1 of 1)',
+            15000,
+          );
+
+          // Reset status filter back to All statuses -> active subscriptions MUST reappear!
+          await runB('click', 'button[aria-label="Filter subscriptions by status"]');
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').trim() === 'All statuses'))`,
+            'Flow 16 status filter listbox opened with All statuses option',
+          );
+          await runB(
+            'js',
+            `[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => (el.textContent ?? '').trim() === 'All statuses').click()`,
+          );
+          await waitForJs(
+            `(() => {
+              const summary = document.querySelector('[data-testid="subscriptions-count-summary"]')?.textContent ?? '';
+              const t = document.querySelector('[data-testid="subscriptions-ndr-panel"]')?.innerText ?? '';
+              return summary.includes('Showing 50 of 52 subscriptions') && t.includes('Active Flow16 Co ');
+            })()`,
+            'Flow 16 resetting Paused -> All statuses restored active subscriptions (50 of 52)',
+            15000,
+          );
+
+          // Paginate to page 2 via Load more subscriptions -> Showing 52 of 52 subscriptions!
+          await runB('click', '[data-testid="load-more-subscriptions"]');
+          await waitForJs(
+            `(() => {
+              const summary = document.querySelector('[data-testid="subscriptions-count-summary"]')?.textContent ?? '';
+              const moreBtn = document.querySelector('[data-testid="load-more-subscriptions"]');
+              return summary.includes('Showing 52 of 52 subscriptions') && !moreBtn;
+            })()`,
+            'Flow 16 Load more subscriptions loaded all 52 canonical subscriptions cleanly',
+            15000,
+          );
+          await snap('32-prod-w14-subscriptions-paginated.png');
+
+          const w14Console = stripUntrustedEnvelope(await runB('console', '--errors'));
+          assert.ok(
+            !w14Console || w14Console.includes('(no console errors)'),
+            `Unexpected browser console errors in Flow 16:\n${w14Console}`,
+          );
+          const w14Unexpected5xx = w14ApiStatusLog.filter((e) => e.status >= 500);
+          assert.deepEqual(w14Unexpected5xx, [], `Unexpected Flow 16 crm-api 5xx: ${JSON.stringify(w14Unexpected5xx)}`);
+
+          return 'Migration Studio CSV file upload->dry-run(skip=1,supp=1)->commit stayed open->purge(0 unpurged)->rollback(supp preserved), /subscriptions ARR($61.2k)+filter reset(All->Paused->All)+52-row pagination verified (0 console/5xx)';
+        } finally {
+          fs.rmSync(w14CsvDir, { recursive: true, force: true });
+          await killChildCleanly(w14NextChild);
+          w14NextChild = undefined;
+          if (w14ApiServer) {
+            await new Promise((resolve) => w14ApiServer.close(() => resolve()));
+            w14ApiServer = undefined;
           }
         }
       },
