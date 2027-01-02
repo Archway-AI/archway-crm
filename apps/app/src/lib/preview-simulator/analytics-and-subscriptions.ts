@@ -770,10 +770,20 @@ export function handleAnalyticsAndSubscriptionsPreview(ctx: PreviewRequestContex
         auto_renew: true,
         churned_on: null,
         churn_reason_code: null,
+        scheduled_revision: null,
       };
     });
+    const statusFilter = req.nextUrl.searchParams.get('status')?.trim();
+    const filteredSubs = statusFilter ? subs.filter((s) => s.status === statusFilter) : subs;
     return NextResponse.json(
-      { ok: true, previewMode: true, subscriptions: subs, next_cursor: null, total_count: subs.length },
+      {
+        ok: true,
+        previewMode: true,
+        subscriptions: filteredSubs,
+        next_cursor: null,
+        has_more: false,
+        total_count: filteredSubs.length,
+      },
       { headers: { 'Cache-Control': 'no-store' } },
     );
   }

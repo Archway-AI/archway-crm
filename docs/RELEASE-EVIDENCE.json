@@ -55,13 +55,13 @@
   },
   "suites": {
     "founder_journeys": 64,
-    "founder_suite_lines": 14314,
+    "founder_suite_lines": 14313,
     "browser_e2e_flows": 15,
     "browser_e2e_lines": 4057
   },
   "module_lines": {
     "app.ts": 564,
-    "repository.ts": 9494,
+    "repository.ts": 9557,
     "route.ts": 298,
     "phase4.ts": 126
   },

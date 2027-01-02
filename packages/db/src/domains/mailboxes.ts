@@ -32,8 +32,30 @@ function trimNullableText(value: string | null | undefined, maxLen: number): str
   return cleaned.slice(0, maxLen);
 }
 
+const NON_QUALIFYING_BOUNCE_SENDER_RE = /^(?:mailer-daemon|postmaster|mail-delivery-subsystem|bounces?|autoreply|auto-reply|no-?reply)@/i;
+const NON_QUALIFYING_BOUNCE_SUBJECT_RE = /^(?:delivery status notification\s*\(failure\)|undeliverable\b|mail delivery failed|returned mail:|failure notice\b)/i;
+
+function isQualifyingContactMessage(msg: RedactedSyncMessageInput): boolean {
+  if (msg.isDraft === true || msg.deliveryStatus === 'failed' || msg.deliveryStatus === 'simulated') {
+    return false;
+  }
+  const extLower = (msg.externalMessageId ?? '').trim().toLowerCase();
+  if (extLower.startsWith('draft:') || extLower.startsWith('failed:') || extLower.startsWith('simulated:')) {
+    return false;
+  }
+  if (msg.direction === 'inbound') {
+    const fromNorm = (msg.fromEmail ?? '').trim().toLowerCase();
+    if (NON_QUALIFYING_BOUNCE_SENDER_RE.test(fromNorm)) return false;
+    const subj = (msg.subjectMetadata ?? msg.summary ?? '').trim();
+    if (subj && NON_QUALIFYING_BOUNCE_SUBJECT_RE.test(subj)) return false;
+  }
+  return Number.isFinite(Date.parse(msg.occurredAt));
+}
+
 export interface RedactedSyncMessageInput {
   explicitOptOut?: boolean;
+  isDraft?: boolean;
+  deliveryStatus?: 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
   externalMessageId: string;
   threadId?: string | null;
   rfcMessageId?: string | null;
@@ -731,9 +753,21 @@ export async function ingestMailboxMessages(
       }
     }
 
-    // Refresh Warmest Intro relationship scores in bulk (2 queries total instead of 2N)
+    // Refresh Warmest Intro relationship scores and preserve accurate last_contacted_at in bulk
+    // (2 queries total instead of 2N, never overwriting recency with now() on historical backfills).
     const touchedIds = [...touchedPeople];
     if (touchedIds.length > 0) {
+      const maxContactedByPerson = new Map<string, { ms: number; iso: string }>();
+      for (const item of toInsert) {
+        if (!item.personId || !isQualifyingContactMessage(item.msg)) continue;
+        const ms = Date.parse(item.msg.occurredAt);
+        if (!Number.isFinite(ms)) continue;
+        const prev = maxContactedByPerson.get(item.personId);
+        if (!prev || ms > prev.ms) {
+          maxContactedByPerson.set(item.personId, { ms, iso: new Date(ms).toISOString() });
+        }
+      }
+
       const actsRes = await client.query<{ record_id: string; kind: string; occurred_at: string }>(
         `SELECT record_id, kind, occurred_at
          FROM (
@@ -763,13 +797,19 @@ export async function ingestMailboxMessages(
         }));
         return kernel.scoreRelationship(events).score;
       });
+      const maxOccurredAtList = touchedIds.map((pid) => maxContactedByPerson.get(pid)?.iso ?? null);
 
       await client.query(
         `UPDATE public.crm_people p
-         SET relationship_score = u.score, last_contacted_at = now(), updated_at = now()
-         FROM unnest($1::uuid[], $2::smallint[]) AS u(id, score)
+         SET relationship_score = u.score,
+             last_contacted_at = CASE
+               WHEN u.max_occurred_at IS NULL THEN p.last_contacted_at
+               ELSE GREATEST(COALESCE(p.last_contacted_at, '-infinity'::timestamptz), u.max_occurred_at)
+             END,
+             updated_at = now()
+         FROM unnest($1::uuid[], $2::smallint[], $3::timestamptz[]) AS u(id, score, max_occurred_at)
          WHERE p.id = u.id`,
-        [touchedIds, scores],
+        [touchedIds, scores, maxOccurredAtList],
       );
     }
 
@@ -1299,11 +1339,17 @@ export async function finalizeOutboundMailboxSend(
           days_ago: Math.max(0, Math.floor((nowMs - new Date(a.occurred_at).getTime()) / 86_400_000)),
         })),
       ).score;
+      const qualifiesForRecency = input.deliveryStatus === 'provider_accepted' && Number.isFinite(Date.parse(occurredAt));
       await client.query(
         `UPDATE public.crm_people
-         SET relationship_score = $2::smallint, last_contacted_at = now(), updated_at = now()
+         SET relationship_score = $2::smallint,
+             last_contacted_at = CASE
+               WHEN $3::timestamptz IS NULL THEN last_contacted_at
+               ELSE GREATEST(COALESCE(last_contacted_at, '-infinity'::timestamptz), $3::timestamptz)
+             END,
+             updated_at = now()
          WHERE id = $1::uuid`,
-        [personId, score],
+        [personId, score, qualifiesForRecency ? occurredAt : null],
       );
     }
 

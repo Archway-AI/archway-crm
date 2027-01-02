@@ -15,7 +15,7 @@ const CORE_PACK = fileURLToPath(new URL('../../../packs/b2b-core.crm.json', impo
 const PACK = fileURLToPath(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url));
 
 describe('@archwayai/crm-cli', () => {
-  it('validates and plans b2b-core default SaaS pack with subscription object and active_subscriptions view', () => {
+  it('validates and plans b2b-core default SaaS pack with workspace_deployment object and active_deployments view (no duplicate custom subscription object)', () => {
     const vOut = JSON.parse(execFileSync(process.execPath, [CLI, 'validate', CORE_PACK], { encoding: 'utf8' }));
     assert.equal(vOut.ok, true);
     assert.match(vOut.revision, /^cfg_[0-9a-f]{16}$/);
@@ -23,8 +23,9 @@ describe('@archwayai/crm-cli', () => {
     const pOut = JSON.parse(execFileSync(process.execPath, [CLI, 'plan', CORE_PACK], { encoding: 'utf8' }));
     assert.equal(pOut.ok, true);
     assert.equal(pOut.plan.dry_run, true);
-    assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'objects' && c.slug === 'subscription'));
-    assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'views' && c.slug === 'active_subscriptions'));
+    assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'objects' && c.slug === 'workspace_deployment'));
+    assert.equal(pOut.plan.changes.some((c) => c.resourceType === 'objects' && c.slug === 'subscription'), false);
+    assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'views' && c.slug === 'active_deployments'));
   });
 
   it('validates and plans b2b-wholesale-commerce pack cleanly', () => {

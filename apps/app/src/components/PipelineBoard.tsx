@@ -164,14 +164,52 @@ function sentenceCase(text: string): string {
 }
 
 
+function readTrimmedString(value: unknown): string {
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
+export function deriveDealNextStep(deal: Record<string, unknown>): string {
+  const fields = deal.custom_fields as Record<string, unknown> | undefined;
+  const explicit = readTrimmedString(fields?.next_step) || readTrimmedString(deal.next_step);
+  if (explicit) return explicit;
+
+  const pendingQuoteRaw = deal.pending_quote ?? fields?.pending_quote;
+  const pendingQuoteStatus = readTrimmedString(deal.pending_quote_status ?? fields?.pending_quote_status).toLowerCase();
+  const hasPendingQuote =
+    Boolean(pendingQuoteRaw) ||
+    pendingQuoteStatus === 'draft' ||
+    pendingQuoteStatus === 'sent' ||
+    pendingQuoteStatus === 'pending_approval';
+  if (hasPendingQuote) {
+    const quoteTitle =
+      (typeof pendingQuoteRaw === 'string' ? pendingQuoteRaw.trim() : '') ||
+      readTrimmedString(deal.pending_quote_title ?? fields?.pending_quote_title);
+    return quoteTitle ? `Follow up on quote: ${quoteTitle}` : 'Follow up on quote';
+  }
+
+  const nextTask = readTrimmedString(deal.next_task_title ?? fields?.next_task_title);
+  if (nextTask) return nextTask;
+
+  const nextActivity = readTrimmedString(deal.next_activity_summary ?? fields?.next_activity_summary);
+  if (nextActivity) return nextActivity;
+
+  const status = readTrimmedString(deal.status).toLowerCase();
+  const closeDate = readTrimmedString(deal.close_date);
+  if (closeDate && status !== 'won' && status !== 'lost') {
+    const formatted = formatShortDate(closeDate);
+    return `Close target ${formatted && formatted !== '—' ? formatted : closeDate}`;
+  }
+
+  return 'Schedule next step';
+}
+
 function nextStep(deal: Record<string, unknown>) {
-  const value = (deal.custom_fields as Record<string, unknown> | undefined)?.next_step;
-  return typeof value === 'string' && value.trim() ? value : 'No next step listed';
+  return deriveDealNextStep(deal);
 }
 
 function nextStepDue(deal: Record<string, unknown>) {
   const fields = deal.custom_fields as Record<string, unknown> | undefined;
-  return formatWorkDate(fields?.next_step_due_at ?? fields?.next_step_due_date);
+  return formatWorkDate(fields?.next_step_due_at ?? fields?.next_step_due_date ?? deal.next_task_due_at);
 }
 
 function nextQuarter(quarter: string) {

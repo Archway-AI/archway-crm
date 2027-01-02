@@ -78,6 +78,9 @@ export interface MailboxSyncResult {
   nextCursor: Record<string, unknown>;
   removedCount?: number;
   optOutBodyDetectionAvailable?: boolean;
+  deltaReset?: boolean;
+  reconciling?: boolean;
+  resetFolders?: Array<'inbox' | 'sentitems'>;
 }
 
 export interface RepMailboxAdapter {
@@ -465,6 +468,7 @@ export const DEFAULT_MAILBOX_MAX_SYNC_AGE_MS = 15 * 60_000;
 export type MailboxSyncHealthCode =
   | 'healthy'
   | 'gmail_reconcile_incomplete'
+  | 'm365_reconcile_incomplete'
   | 'm365_continuation_pending'
   | 'sync_cursor_stale'
   | 'sync_pages_pending'
@@ -568,6 +572,12 @@ export interface Microsoft365SyncCursor {
   sentNextLink?: string;
   hasPendingPages?: boolean;
   missingDeltaCheckpoint?: boolean;
+  deltaReset?: boolean;
+  reconciling?: boolean;
+  m365ReconcilePending?: boolean;
+  m365DeltaResetFolders?: Array<'inbox' | 'sentitems'>;
+  lastDeltaResetAt?: string;
+  m365DeltaResetCount?: number;
   lastSyncedAt?: string;
   lastSyncAttemptAt?: string;
   lastHealthySyncAt?: string;
@@ -668,6 +678,33 @@ function readPositiveNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
+const M365_EXPIRED_DELTA_CODE_RE = /\b(?:syncStateNotFound|resyncRequired|syncStateInvalid|errorSyncStateNotFound)\b/i;
+
+/**
+ * Detects Microsoft Graph expired/invalid delta sync cursor errors:
+ * HTTP 410 Gone, or Graph error codes `syncStateNotFound` / `resyncRequired` /
+ * `syncStateInvalid` / `ErrorSyncStateNotFound`.
+ */
+export function isM365ExpiredDeltaError(status: number, bodyOrMessage: string): boolean {
+  if (status === 410) return true;
+  if (!bodyOrMessage) return false;
+  if (/\b(?:http\s+410|status\s+410|failed\s*\(410\))/i.test(bodyOrMessage)) return true;
+  if (M365_EXPIRED_DELTA_CODE_RE.test(bodyOrMessage)) return true;
+  try {
+    const parsed = JSON.parse(bodyOrMessage) as {
+      error?: { code?: string; message?: string; innerError?: { code?: string } };
+    };
+    const codes = [
+      parsed?.error?.code,
+      parsed?.error?.innerError?.code,
+      parsed?.error?.message,
+    ].filter((v): v is string => typeof v === 'string');
+    return codes.some((c) => M365_EXPIRED_DELTA_CODE_RE.test(c));
+  } catch {
+    return false;
+  }
+}
+
 export function isM365ContinuationLink(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return false;
@@ -708,7 +745,10 @@ export function assessMailboxSyncHealth(
   const gmailReconcileNextPageToken = readNonEmptyString(obj.gmailReconcileNextPageToken);
   const gmailReconcilePending =
     obj.gmailReconcilePending === true || Boolean(gmailReconcileNextPageToken);
-  const reconciliationRequired = obj.reconciliationRequired === true || gmailReconcilePending;
+  const m365ReconcilePending =
+    obj.m365ReconcilePending === true || obj.reconciling === true;
+  const reconciliationRequired =
+    obj.reconciliationRequired === true || gmailReconcilePending || m365ReconcilePending;
   const reconciliationPagesProcessed = Math.max(
     readNonNegativeInt(obj.gmailReconcilePagesProcessed),
     readNonNegativeInt(obj.reconciliationPagesFetched),
@@ -796,7 +836,9 @@ export function assessMailboxSyncHealth(
   if (imapPendingUids.length > 0) {
     reasons.push(`${imapPendingUids.length} pending IMAP UID(s)`);
   }
-  if (reconciliationRequired) {
+  if (m365ReconcilePending) {
+    reasons.push('m365_reconcile_incomplete: Microsoft 365 delta reset reconciliation in progress');
+  } else if (reconciliationRequired) {
     reasons.push(
       reconciliationPagesProcessed > 0
         ? `gmail_reconcile_incomplete (${reconciliationPagesProcessed} page(s) processed; continuation pending)`
@@ -819,6 +861,8 @@ export function assessMailboxSyncHealth(
     let code: MailboxSyncHealthCode = 'mailbox_sync_unhealthy';
     if (reconsentRequired) {
       code = 'reconsent_required';
+    } else if (m365ReconcilePending) {
+      code = 'm365_reconcile_incomplete';
     } else if (m365PendingPages) {
       code = 'm365_continuation_pending';
     } else if (gmailReconcilePending || reconciliationRequired) {
@@ -1761,6 +1805,8 @@ interface M365FolderDeltaResult {
   completedDeltaLink: string | null;
   pendingNextLink: string | null;
   missingCheckpoint: boolean;
+  deltaReset: boolean;
+  resetError: string | null;
   removedCount: number;
   skippedCount: number;
 }
@@ -1782,14 +1828,25 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
 
   private async syncFolderDelta(
     startUrl: string,
+    freshBaseUrl: string,
     direction: 'inbound' | 'outbound',
-    opts: { accessToken: string; maxMessages: number; fullContent: boolean; allowNotFound?: boolean },
+    opts: {
+      accessToken: string;
+      maxMessages: number;
+      fullContent: boolean;
+      usedSavedCheckpoint: boolean;
+      allowNotFound?: boolean;
+    },
   ): Promise<M365FolderDeltaResult> {
     const messages: SyncedEmailMessage[] = [];
     let nextUrl: string | null = startUrl;
     let completedDeltaLink: string | null = null;
     let pendingNextLink: string | null = null;
     let missingCheckpoint = false;
+    let deltaReset = false;
+    let resetError: string | null = null;
+    let hasResetFolder = false;
+    let usingSavedCheckpoint = opts.usedSavedCheckpoint;
     let removedCount = 0;
     let skippedCount = 0;
     let pages = 0;
@@ -1800,13 +1857,24 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       const remaining = opts.maxMessages - messages.length;
       const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
       const requestUrl = withRemainingTop(currentPageUrl, pageSize);
-      const res = await this.fetchImpl(requestUrl, {
-        headers: {
-          authorization: `Bearer ${opts.accessToken}`,
-          accept: 'application/json',
-          prefer: `odata.maxpagesize=${pageSize}`,
-        },
-      });
+      let res: Response;
+      try {
+        res = await this.fetchImpl(requestUrl, {
+          headers: {
+            authorization: `Bearer ${opts.accessToken}`,
+            accept: 'application/json',
+            prefer: `odata.maxpagesize=${pageSize}`,
+          },
+        });
+      } catch (err) {
+        if (deltaReset) {
+          resetError = err instanceof Error ? err.message : String(err);
+          completedDeltaLink = null;
+          pendingNextLink = null;
+          break;
+        }
+        throw err;
+      }
       if (!res.ok) {
         if (opts.allowNotFound && res.status === 404) {
           return {
@@ -1814,11 +1882,39 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
             completedDeltaLink,
             pendingNextLink,
             missingCheckpoint: false,
+            deltaReset,
+            resetError,
             removedCount,
             skippedCount,
           };
         }
-        throw new Error(`Microsoft Graph sync failed (${res.status}): ${await res.text()}`);
+        const errBody = await res.text();
+        if (isM365ExpiredDeltaError(res.status, errBody)) {
+          // Clear expired delta/continuation cursor and immediately execute a fresh resumable
+          // folder delta sync once per call (idempotent via provider message IDs).
+          deltaReset = true;
+          completedDeltaLink = null;
+          pendingNextLink = null;
+          if (!hasResetFolder && (usingSavedCheckpoint || pages > 1)) {
+            hasResetFolder = true;
+            usingSavedCheckpoint = false;
+            nextUrl = freshBaseUrl;
+            // Do not count the rejected expired-cursor request against the page budget.
+            pages = Math.max(0, pages - 1);
+            continue;
+          }
+          resetError = `Microsoft Graph sync failed (${res.status}): ${errBody}`;
+          break;
+        }
+        if (deltaReset) {
+          // Preserve the cleared cursor state so the caller persists the reset and never reuses
+          // the expired deltaLink on the next tick.
+          completedDeltaLink = null;
+          pendingNextLink = null;
+          resetError = `Microsoft Graph sync failed (${res.status}): ${errBody}`;
+          break;
+        }
+        throw new Error(`Microsoft Graph sync failed (${res.status}): ${errBody}`);
       }
       const body = (await res.json()) as {
         '@odata.deltaLink'?: string;
@@ -1945,6 +2041,8 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       completedDeltaLink,
       pendingNextLink,
       missingCheckpoint,
+      deltaReset,
+      resetError,
       removedCount,
       skippedCount,
     };
@@ -1979,24 +2077,22 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const priorSentNext = rawSentNext ?? legacySentNext;
 
     const selectParam = buildM365DeltaSelect(fullContent);
-    const inboxUrl =
-      priorInboxNext ??
-      priorInboxDelta ??
-      `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
-    const sentUrl =
-      priorSentNext ??
-      priorSentDelta ??
-      `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
+    const freshInboxUrl = `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
+    const freshSentUrl = `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
+    const inboxUrl = priorInboxNext ?? priorInboxDelta ?? freshInboxUrl;
+    const sentUrl = priorSentNext ?? priorSentDelta ?? freshSentUrl;
 
-    const inboxOut = await this.syncFolderDelta(inboxUrl, 'inbound', {
+    const inboxOut = await this.syncFolderDelta(inboxUrl, freshInboxUrl, 'inbound', {
       accessToken: opts.accessToken,
       maxMessages,
       fullContent,
+      usedSavedCheckpoint: Boolean(priorInboxNext || priorInboxDelta),
     });
-    const sentOut = await this.syncFolderDelta(sentUrl, 'outbound', {
+    const sentOut = await this.syncFolderDelta(sentUrl, freshSentUrl, 'outbound', {
       accessToken: opts.accessToken,
       maxMessages,
       fullContent,
+      usedSavedCheckpoint: Boolean(priorSentNext || priorSentDelta),
       allowNotFound: true,
     });
 
@@ -2009,12 +2105,23 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     }
 
     const nowIso = this.now().toISOString();
-    const inboxCompleted = inboxOut.completedDeltaLink ?? priorInboxDelta;
-    const sentCompleted = sentOut.completedDeltaLink ?? priorSentDelta;
+    // Never fall back to an expired deltaLink after a 410/syncStateNotFound reset!
+    const inboxCompleted = inboxOut.completedDeltaLink ?? (inboxOut.deltaReset ? null : priorInboxDelta);
+    const sentCompleted = sentOut.completedDeltaLink ?? (sentOut.deltaReset ? null : priorSentDelta);
     const inboxPending = inboxOut.pendingNextLink;
     const sentPending = sentOut.pendingNextLink;
     const hasPendingPages = Boolean(inboxPending || sentPending);
     const missingCheckpoint = inboxOut.missingCheckpoint || sentOut.missingCheckpoint;
+    const deltaReset = inboxOut.deltaReset || sentOut.deltaReset;
+    const resetFolders: Array<'inbox' | 'sentitems'> = [
+      ...(inboxOut.deltaReset ? (['inbox'] as const) : []),
+      ...(sentOut.deltaReset ? (['sentitems'] as const) : []),
+    ];
+    const resetErrors = [inboxOut.resetError, sentOut.resetError].filter((e): e is string => Boolean(e));
+    const wasReconciling = cursor.m365ReconcilePending === true || cursor.reconciling === true;
+    const stillReconciling =
+      resetErrors.length > 0 ||
+      ((deltaReset || wasReconciling) && (hasPendingPages || missingCheckpoint));
 
     const nextCursor: Record<string, unknown> = {
       ...cursor,
@@ -2055,10 +2162,38 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       delete nextCursor.hasPendingPages;
     }
 
-    if (missingCheckpoint) {
+    if (deltaReset) {
+      nextCursor.lastDeltaResetAt = nowIso;
+      nextCursor.m365DeltaResetCount = readNonNegativeInt(cursor.m365DeltaResetCount) + 1;
+    }
+
+    if (stillReconciling) {
+      nextCursor.deltaReset = true;
+      nextCursor.reconciling = true;
+      nextCursor.m365ReconcilePending = true;
+      if (resetFolders.length > 0) {
+        nextCursor.m365DeltaResetFolders = resetFolders;
+      }
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
+      nextCursor.syncHealth = 'degraded';
+      if (resetErrors.length > 0) {
+        nextCursor.lastSyncError = `Microsoft 365 delta cursor reset; fresh reconciliation retry pending (${resetErrors.join('; ')})`;
+      } else {
+        const pendingFolders = [
+          ...(inboxPending ? ['inbox'] : []),
+          ...(sentPending ? ['sent'] : []),
+        ];
+        nextCursor.lastSyncError = `Microsoft 365 delta cursor reset; reconciliation in progress (${pendingFolders.join(', ') || 'resync'})`;
+      }
+    } else if (missingCheckpoint) {
       nextCursor.missingDeltaCheckpoint = true;
       nextCursor.syncHealth = 'degraded';
       nextCursor.lastSyncError = 'm365_missing_delta_checkpoint';
+      delete nextCursor.reconciling;
+      delete nextCursor.m365ReconcilePending;
+      delete nextCursor.deltaReset;
+      delete nextCursor.m365DeltaResetFolders;
     } else if (hasPendingPages) {
       const pendingFolders = [
         ...(inboxPending ? ['inbox'] : []),
@@ -2067,6 +2202,10 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       delete nextCursor.missingDeltaCheckpoint;
       delete nextCursor.reconsentRequired;
       delete nextCursor.missingScopes;
+      delete nextCursor.reconciling;
+      delete nextCursor.m365ReconcilePending;
+      delete nextCursor.deltaReset;
+      delete nextCursor.m365DeltaResetFolders;
       nextCursor.syncHealth = 'degraded';
       nextCursor.lastSyncError = `Microsoft 365 delta sync has unfinished continuation pages (${pendingFolders.join(', ')})`;
     } else {
@@ -2074,6 +2213,10 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       delete nextCursor.lastSyncError;
       delete nextCursor.reconsentRequired;
       delete nextCursor.missingScopes;
+      delete nextCursor.reconciling;
+      delete nextCursor.m365ReconcilePending;
+      delete nextCursor.deltaReset;
+      delete nextCursor.m365DeltaResetFolders;
       nextCursor.syncHealth = 'healthy';
       nextCursor.lastSyncedAt = nowIso;
       nextCursor.lastHealthySyncAt = nowIso;
@@ -2084,6 +2227,8 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       nextCursor,
       removedCount: inboxOut.removedCount + sentOut.removedCount,
       optOutBodyDetectionAvailable: fullContent,
+      ...(deltaReset ? { deltaReset: true, resetFolders } : {}),
+      ...(stillReconciling ? { reconciling: true } : {}),
     };
   }
 

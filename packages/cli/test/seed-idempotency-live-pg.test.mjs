@@ -6,6 +6,7 @@ import {
   applyCrmMigrations,
   createCrmPool,
   CrmRepository,
+  listSubscriptions,
   withOrgTx,
 } from '@archwayai/crm-db';
 
@@ -89,6 +90,8 @@ describe(
       assert.equal(out1.seeded.people, 3);
       assert.equal(out1.seeded.deals, 3);
       assert.equal(out1.seeded.deals_created, 3);
+      assert.equal(out1.seeded.workspace_deployments, 2);
+      assert.equal(out1.seeded.workspace_deployments_created, 2);
       assert.equal(out1.seeded.subscriptions, 2);
       assert.equal(out1.seeded.subscriptions_created, 2);
       assert.equal(out1.seeded.quotes, 1);
@@ -104,6 +107,7 @@ describe(
       assert.equal(out2.pack, 'b2b-core');
       assert.equal(out2.idempotent_reused, true);
       assert.equal(out2.seeded.deals_created, 0);
+      assert.equal(out2.seeded.workspace_deployments_created, 0);
       assert.equal(out2.seeded.subscriptions_created, 0);
       assert.equal(out2.seeded.quotes_created, 0);
       assert.equal(out2.portals.quote_room, null);
@@ -122,9 +126,16 @@ describe(
         ['devon@meridiandata.dev', 'elena@veridian.ai', 'maya@acmecloud.io'],
       );
 
-      const subscriptions = (await repo.queryRecords(ctx, 'subscription', { limit: 50 })).rows;
+      const deployments = (await repo.queryRecords(ctx, 'workspace_deployment', { limit: 50 })).rows;
       assert.deepEqual(
-        subscriptions.map((s) => s.values_json?.subscription_code).sort(),
+        deployments.map((d) => d.values_json?.deployment_code).sort(),
+        ['DEP-2027-001', 'DEP-2027-002'],
+      );
+
+      const canonicalSubs = await listSubscriptions(appPool, ctx, { limit: 50 });
+      assert.equal(canonicalSubs.total_count, 2);
+      assert.deepEqual(
+        canonicalSubs.subscriptions.map((s) => s.external_contract_key).sort(),
         ['SUB-2027-001', 'SUB-2027-002'],
       );
 

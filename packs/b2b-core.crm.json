@@ -5,17 +5,17 @@
   "resources": {
     "objects": [
       {
-        "slug": "subscription",
-        "singular_name": "Subscription",
-        "plural_name": "Subscriptions",
+        "slug": "workspace_deployment",
+        "singular_name": "Workspace Deployment",
+        "plural_name": "Workspace Deployments",
         "kind": "custom",
         "fields": [
-          { "slug": "subscription_code", "label": "Subscription Code", "field_type": "text", "is_required": true, "is_unique": true, "is_indexed": true },
-          { "slug": "plan_tier", "label": "Plan Tier", "field_type": "select", "is_indexed": true, "options": ["starter", "growth", "enterprise"] },
-          { "slug": "mrr_cents", "label": "MRR", "field_type": "money", "is_indexed": true },
-          { "slug": "seats", "label": "Seats", "field_type": "number", "is_indexed": true },
-          { "slug": "renewal_date", "label": "Renewal Date", "field_type": "timestamptz", "is_indexed": true },
-          { "slug": "is_active", "label": "Active", "field_type": "boolean", "is_indexed": true }
+          { "slug": "deployment_code", "label": "Deployment Code", "field_type": "text", "is_required": true, "is_unique": true, "is_indexed": true },
+          { "slug": "region", "label": "Region", "field_type": "select", "is_indexed": true, "options": ["us_east", "us_west", "eu_central", "ap_northeast"] },
+          { "slug": "environment_tier", "label": "Environment Tier", "field_type": "select", "is_indexed": true, "options": ["starter", "growth", "enterprise"] },
+          { "slug": "seat_limit", "label": "Seat Limit", "field_type": "number", "is_indexed": true },
+          { "slug": "go_live_date", "label": "Go-Live Date", "field_type": "timestamptz", "is_indexed": true },
+          { "slug": "active", "label": "Active", "field_type": "boolean", "is_indexed": true }
         ]
       }
     ],
@@ -105,12 +105,12 @@
         "visibility": "workspace"
       },
       {
-        "slug": "active_subscriptions",
-        "name": "Active Subscriptions",
-        "object_slug": "subscription",
+        "slug": "active_deployments",
+        "name": "Active Workspace Deployments",
+        "object_slug": "workspace_deployment",
         "view_type": "table",
-        "filter_ast": { "op": "eq", "field": "is_active", "value": true },
-        "sort": { "field": "mrr_cents", "dir": "desc" },
+        "filter_ast": { "op": "eq", "field": "active", "value": true },
+        "sort": { "field": "seat_limit", "dir": "desc" },
         "visibility": "workspace"
       }
     ],

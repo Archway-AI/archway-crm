@@ -95,6 +95,21 @@ export interface CanonicalSaasMetricsView {
   consolidated_cohorts: SaasCohortRowView[] | null;
 }
 
+export interface ScheduledSubscriptionRevisionView {
+  id: string;
+  revision_num: number;
+  event_type: 'new' | 'renewal' | 'expansion' | 'contraction' | 'churn' | 'reactivation';
+  effective_from: string;
+  currency: string;
+  previous_arr_cents: number;
+  new_arr_cents: number;
+  delta_arr_cents: number;
+  previous_mrr_cents?: number;
+  new_mrr_cents?: number;
+  seat_count?: number | null;
+  notes?: string | null;
+}
+
 export interface SubscriptionRowView {
   id: string;
   company_id: string;
@@ -112,6 +127,7 @@ export interface SubscriptionRowView {
   auto_renew: boolean;
   churned_on: string | null;
   churn_reason_code: string | null;
+  scheduled_revision?: ScheduledSubscriptionRevisionView | null;
 }
 
 export interface SubscriptionRevisionRowView {
@@ -139,8 +155,20 @@ export interface SubscriptionsAndNdrPanelProps {
   endDate?: string;
   initialMetrics?: CanonicalSaasMetricsView | null;
   initialSubscriptions?: SubscriptionRowView[] | null;
+  initialNextCursor?: string | null;
+  initialTotalCount?: number | null;
   initialError?: string | null;
 }
+
+const SUBSCRIPTION_STATUS_FILTER_OPTIONS: readonly CrmSelectOption[] = [
+  { value: '', label: 'All statuses' },
+  { value: 'active', label: 'Active' },
+  { value: 'pending', label: 'Pending' },
+  { value: 'paused', label: 'Paused' },
+  { value: 'churned', label: 'Churned' },
+];
+
+export type SubscriptionStatusFilter = '' | 'active' | 'pending' | 'paused' | 'churned';
 
 const REVISION_EVENT_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'expansion', label: 'Expansion' },
@@ -260,6 +288,88 @@ export async function extractApiErrorMessage(res: Response, fallback: string): P
   return `${fallback} (HTTP ${res.status})`;
 }
 
+export function formatScheduledRevisionNotice(
+  scheduled: ScheduledSubscriptionRevisionView | null | undefined,
+): string | null {
+  if (!scheduled) return null;
+  const dateLabel = scheduled.effective_from;
+  if (scheduled.event_type === 'churn') {
+    return `Scheduled churn on ${dateLabel}`;
+  }
+  if (scheduled.event_type === 'new') {
+    return `Scheduled start on ${dateLabel} (${formatSaasMoney(scheduled.new_arr_cents, scheduled.currency)} ARR)`;
+  }
+  return `Scheduled ${scheduled.event_type} on ${dateLabel} (${formatSaasMoney(scheduled.new_arr_cents, scheduled.currency)} ARR)`;
+}
+
+export function mergeSubscriptionPages(
+  existing: ReadonlyArray<SubscriptionRowView>,
+  incoming: ReadonlyArray<SubscriptionRowView>,
+): SubscriptionRowView[] {
+  const seen = new Set(existing.map((row) => row.id));
+  const merged = [...existing];
+  for (const row of incoming) {
+    if (!seen.has(row.id)) {
+      seen.add(row.id);
+      merged.push(row);
+    }
+  }
+  return merged;
+}
+
+export interface SubscriptionsPageResult {
+  subscriptions: SubscriptionRowView[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  totalCount: number | null;
+  error: string | null;
+}
+
+export async function fetchSubscriptionsPage(
+  opts: {
+    companyId?: string;
+    status?: SubscriptionStatusFilter;
+    cursor?: string | null;
+    limit?: number;
+  } = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<SubscriptionsPageResult> {
+  const params = new URLSearchParams();
+  params.set('limit', String(opts.limit ?? 50));
+  if (opts.companyId) params.set('company_id', opts.companyId);
+  if (opts.status) params.set('status', opts.status);
+  if (opts.cursor) params.set('cursor', opts.cursor);
+
+  const res = await fetchImpl(`/api/crm/subscriptions?${params.toString()}`, { cache: 'no-store' });
+  if (!res.ok) {
+    return {
+      subscriptions: [],
+      nextCursor: null,
+      hasMore: false,
+      totalCount: null,
+      error: await extractApiErrorMessage(res, 'Could not load subscriptions'),
+    };
+  }
+  const body = (await res.json()) as {
+    subscriptions?: SubscriptionRowView[];
+    next_cursor?: string | null;
+    has_more?: boolean;
+    total_count?: number;
+  };
+  const subscriptions = Array.isArray(body.subscriptions) ? body.subscriptions : [];
+  const nextCursor = typeof body.next_cursor === 'string' && body.next_cursor.trim() ? body.next_cursor : null;
+  const hasMore = typeof body.has_more === 'boolean' ? body.has_more : Boolean(nextCursor);
+  const totalCount =
+    typeof body.total_count === 'number' && Number.isFinite(body.total_count) ? body.total_count : null;
+  return {
+    subscriptions,
+    nextCursor,
+    hasMore,
+    totalCount,
+    error: null,
+  };
+}
+
 export async function fetchSubscriptionsPanelData(
   opts: {
     mode: 'org' | 'company';
@@ -268,11 +378,16 @@ export async function fetchSubscriptionsPanelData(
     startDate?: string;
     endDate?: string;
     targetCurrency?: string;
+    status?: SubscriptionStatusFilter;
+    limit?: number;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{
   metrics?: CanonicalSaasMetricsView;
   subscriptions?: SubscriptionRowView[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  totalCount: number | null;
   error: string | null;
 }> {
   if (opts.mode === 'org') {
@@ -282,14 +397,13 @@ export async function fetchSubscriptionsPanelData(
     if (opts.endDate) params.set('end_date', opts.endDate);
     if (opts.targetCurrency) params.set('currency', opts.targetCurrency);
 
-    const [metricsRes, subsRes] = await Promise.all([
+    const [metricsRes, subsPage] = await Promise.all([
       fetchImpl(`/api/crm/analytics/saas-metrics?${params.toString()}`, { cache: 'no-store' }),
-      fetchImpl('/api/crm/subscriptions?limit=50', { cache: 'no-store' }),
+      fetchSubscriptionsPage({ status: opts.status, limit: opts.limit ?? 50 }, fetchImpl),
     ]);
 
     const errors: string[] = [];
     let metrics: CanonicalSaasMetricsView | undefined;
-    let subscriptions: SubscriptionRowView[] | undefined;
 
     if (metricsRes.ok) {
       const mj = (await metricsRes.json()) as { metrics?: CanonicalSaasMetricsView };
@@ -298,38 +412,35 @@ export async function fetchSubscriptionsPanelData(
       errors.push(await extractApiErrorMessage(metricsRes, 'Could not load canonical SaaS metrics'));
     }
 
-    if (subsRes.ok) {
-      const sj = (await subsRes.json()) as { subscriptions?: SubscriptionRowView[] };
-      if (Array.isArray(sj.subscriptions)) subscriptions = sj.subscriptions;
-    } else {
-      errors.push(await extractApiErrorMessage(subsRes, 'Could not load subscriptions'));
+    if (subsPage.error) {
+      errors.push(subsPage.error);
     }
 
     return {
       metrics,
-      subscriptions,
+      subscriptions: subsPage.error ? undefined : subsPage.subscriptions,
+      nextCursor: subsPage.nextCursor,
+      hasMore: subsPage.hasMore,
+      totalCount: subsPage.totalCount,
       error: errors.length > 0 ? errors.join(' · ') : null,
     };
   }
 
   if (opts.companyId) {
-    const subsRes = await fetchImpl(
-      `/api/crm/subscriptions?company_id=${encodeURIComponent(opts.companyId)}&limit=50`,
-      { cache: 'no-store' },
+    const subsPage = await fetchSubscriptionsPage(
+      { companyId: opts.companyId, status: opts.status, limit: opts.limit ?? 50 },
+      fetchImpl,
     );
-    if (!subsRes.ok) {
-      return {
-        error: await extractApiErrorMessage(subsRes, 'Could not load subscriptions'),
-      };
-    }
-    const sj = (await subsRes.json()) as { subscriptions?: SubscriptionRowView[] };
     return {
-      subscriptions: Array.isArray(sj.subscriptions) ? sj.subscriptions : [],
-      error: null,
+      subscriptions: subsPage.error ? undefined : subsPage.subscriptions,
+      nextCursor: subsPage.nextCursor,
+      hasMore: subsPage.hasMore,
+      totalCount: subsPage.totalCount,
+      error: subsPage.error,
     };
   }
 
-  return { error: null };
+  return { nextCursor: null, hasMore: false, totalCount: null, error: null };
 }
 
 export function SubscriptionsAndNdrPanel({
@@ -341,13 +452,21 @@ export function SubscriptionsAndNdrPanel({
   endDate,
   initialMetrics = null,
   initialSubscriptions = null,
+  initialNextCursor = null,
+  initialTotalCount = null,
   initialError = null,
 }: SubscriptionsAndNdrPanelProps) {
   const [cohortGrain, setCohortGrain] = useState<'quarter' | 'month'>(initialMetrics?.cohort_grain ?? 'quarter');
   const [targetCurrency, setTargetCurrency] = useState<string>(initialMetrics?.target_currency ?? '');
+  const [statusFilter, setStatusFilter] = useState<SubscriptionStatusFilter>('');
   const [metrics, setMetrics] = useState<CanonicalSaasMetricsView | null>(initialMetrics);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRowView[]>(initialSubscriptions ?? []);
+  const [nextCursor, setNextCursor] = useState<string | null>(initialNextCursor);
+  const [totalCount, setTotalCount] = useState<number | null>(
+    initialTotalCount ?? (initialSubscriptions ? initialSubscriptions.length : null),
+  );
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
 
   // Company 360 revision drawer / dialog state
@@ -382,29 +501,66 @@ export function SubscriptionsAndNdrPanel({
         startDate,
         endDate,
         targetCurrency,
+        status: statusFilter,
       });
       if (result.metrics !== undefined) setMetrics(result.metrics);
-      if (result.subscriptions !== undefined) setSubscriptions(result.subscriptions);
+      if (result.subscriptions !== undefined) {
+        setSubscriptions(result.subscriptions);
+        setNextCursor(result.nextCursor);
+        setTotalCount(result.totalCount ?? result.subscriptions.length);
+      }
       if (result.error) setError(result.error);
     } catch {
       setError('Could not load canonical subscription metrics.');
     } finally {
       setLoading(false);
     }
-  }, [mode, companyId, cohortGrain, startDate, endDate, targetCurrency]);
+  }, [mode, companyId, cohortGrain, startDate, endDate, targetCurrency, statusFilter]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const page = await fetchSubscriptionsPage({
+        companyId: mode === 'company' ? companyId : undefined,
+        status: statusFilter,
+        cursor: nextCursor,
+        limit: 50,
+      });
+      if (page.error) {
+        setError(page.error);
+        return;
+      }
+      setSubscriptions((prev) => mergeSubscriptionPages(prev, page.subscriptions));
+      setNextCursor(page.nextCursor);
+      if (page.totalCount !== null) setTotalCount(page.totalCount);
+    } catch {
+      setError('Could not load more subscriptions.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [companyId, loadingMore, mode, nextCursor, statusFilter]);
 
   useEffect(() => {
     if (initialError) {
       return;
     }
-    if (mode === 'org' && initialMetrics && initialSubscriptions && cohortGrain === initialMetrics.cohort_grain && targetCurrency === (initialMetrics.target_currency ?? '')) {
+    if (
+      mode === 'org' &&
+      initialMetrics &&
+      initialSubscriptions &&
+      statusFilter === '' &&
+      cohortGrain === initialMetrics.cohort_grain &&
+      targetCurrency === (initialMetrics.target_currency ?? '')
+    ) {
       return;
     }
-    if (mode === 'company' && initialSubscriptions) {
+    if (mode === 'company' && initialSubscriptions && statusFilter === '') {
       return;
     }
     void loadData();
-  }, [mode, initialMetrics, initialSubscriptions, initialError, cohortGrain, targetCurrency, loadData]);
+  }, [mode, initialMetrics, initialSubscriptions, initialError, cohortGrain, targetCurrency, statusFilter, loadData]);
 
   const loadRevisions = useCallback(async (subscriptionId: string) => {
     if (expandedSubId === subscriptionId) {
@@ -753,14 +909,27 @@ export function SubscriptionsAndNdrPanel({
         <div className="crm-section-head">
           <div>
             <strong>
-              {mode === 'company' ? `Subscriptions${companyName ? ` · ${companyName}` : ''}` : 'Active & Recent Subscriptions'}
+              {mode === 'company' ? `Subscriptions${companyName ? ` · ${companyName}` : ''}` : 'Canonical Subscriptions'}
             </strong>
+            {totalCount !== null && totalCount > 0 && (
+              <p className="crm-help" data-testid="subscriptions-count-summary">
+                Showing {subscriptions.length} of {totalCount} {totalCount === 1 ? 'subscription' : 'subscriptions'}
+              </p>
+            )}
           </div>
-          {mode === 'company' && companyId && (
-            <Button size="sm" variant="secondary" onClick={() => { setRevNotice(null); setCreateOpen(true); }}>
-              New subscription
-            </Button>
-          )}
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            <CrmSelect
+              ariaLabel="Filter subscriptions by status"
+              value={statusFilter}
+              options={SUBSCRIPTION_STATUS_FILTER_OPTIONS}
+              onChange={(v) => setStatusFilter((v as SubscriptionStatusFilter) || '')}
+            />
+            {mode === 'company' && companyId && (
+              <Button size="sm" variant="secondary" onClick={() => { setRevNotice(null); setCreateOpen(true); }}>
+                New subscription
+              </Button>
+            )}
+          </div>
         </div>
 
         <DataTable
@@ -781,21 +950,36 @@ export function SubscriptionsAndNdrPanel({
               id: 'plan',
               label: 'Plan',
               phone: 'primary',
-              cell: (s: SubscriptionRowView) => (
-                <>
-                  <strong>{s.plan_name}</strong>
-                  <span className="crm-help block">
-                    {formatHumanLabel(s.billing_interval)} · Started {formatShortDate(s.started_on)}
-                  </span>
-                </>
-              ),
+              cell: (s: SubscriptionRowView) => {
+                const scheduledNotice = formatScheduledRevisionNotice(s.scheduled_revision);
+                return (
+                  <>
+                    <strong>{s.plan_name}</strong>
+                    <span className="crm-help block">
+                      {formatHumanLabel(s.billing_interval)} · Started {formatShortDate(s.started_on)}
+                    </span>
+                    {scheduledNotice && (
+                      <span className="crm-help block" data-testid="scheduled-revision-notice">
+                        {scheduledNotice}
+                      </span>
+                    )}
+                  </>
+                );
+              },
             },
             {
               id: 'status',
               label: 'Status',
               phone: 'state',
               cell: (s: SubscriptionRowView) => (
-                <Badge tone={statusBadgeTone(s.status)}>{formatHumanLabel(s.status)}</Badge>
+                <div style={{ display: 'flex', gap: '0.25rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <Badge tone={statusBadgeTone(s.status)}>{formatHumanLabel(s.status)}</Badge>
+                  {s.scheduled_revision && (
+                    <Badge tone={s.scheduled_revision.event_type === 'churn' ? 'warn' : 'idle'}>
+                      Scheduled {s.scheduled_revision.event_type}
+                    </Badge>
+                  )}
+                </div>
               ),
             },
             {
@@ -831,6 +1015,24 @@ export function SubscriptionsAndNdrPanel({
           )}
         />
 
+        {nextCursor && (
+          <div style={{ display: 'flex', justifyContent: 'center', paddingTop: '0.25rem' }}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={loadingMore}
+              onClick={() => void handleLoadMore()}
+              data-testid="load-more-subscriptions"
+            >
+              {loadingMore
+                ? 'Loading more subscriptions…'
+                : totalCount !== null && totalCount > subscriptions.length
+                  ? `Load more subscriptions (${totalCount - subscriptions.length} remaining)`
+                  : 'Load more subscriptions'}
+            </Button>
+          </div>
+        )}
+
         {expandedSubId && revisionsBySubId[expandedSubId] && (
           <div className="crm-framed">
             <table className="crm-table" aria-label="Subscription revision ledger">
@@ -846,20 +1048,31 @@ export function SubscriptionsAndNdrPanel({
                 </tr>
               </thead>
               <tbody>
-                {revisionsBySubId[expandedSubId]!.map((rev) => (
-                  <tr key={rev.id}>
-                    <td>#{rev.revision_num}</td>
-                    <td>{formatHumanLabel(rev.event_type)}</td>
-                    <td>
-                      {formatShortDate(rev.effective_from)}
-                      {rev.effective_to ? ` -> ${formatShortDate(rev.effective_to)}` : ' -> Open'}
-                    </td>
-                    <td>{formatSaasMoney(rev.previous_arr_cents, rev.currency)}</td>
-                    <td>{formatSaasMoney(rev.new_arr_cents, rev.currency)}</td>
-                    <td>{formatSignedSaasMoney(rev.delta_arr_cents, rev.currency)}</td>
-                    <td>{formatSaasMoney(rev.one_time_cents, rev.currency)}</td>
-                  </tr>
-                ))}
+                {revisionsBySubId[expandedSubId]!.map((rev) => {
+                  const isFuture = rev.effective_from > todayIsoUtc();
+                  return (
+                    <tr key={rev.id}>
+                      <td>#{rev.revision_num}</td>
+                      <td>
+                        {formatHumanLabel(rev.event_type)}
+                        {isFuture && (
+                          <>
+                            {' '}
+                            <Badge tone="warn">Scheduled</Badge>
+                          </>
+                        )}
+                      </td>
+                      <td>
+                        {formatShortDate(rev.effective_from)}
+                        {rev.effective_to ? ` -> ${formatShortDate(rev.effective_to)}` : ' -> Open'}
+                      </td>
+                      <td>{formatSaasMoney(rev.previous_arr_cents, rev.currency)}</td>
+                      <td>{formatSaasMoney(rev.new_arr_cents, rev.currency)}</td>
+                      <td>{formatSignedSaasMoney(rev.delta_arr_cents, rev.currency)}</td>
+                      <td>{formatSaasMoney(rev.one_time_cents, rev.currency)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

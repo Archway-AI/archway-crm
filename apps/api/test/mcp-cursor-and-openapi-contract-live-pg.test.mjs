@@ -340,13 +340,13 @@ describe(
         role: 'admin',
       };
       const customIds = new Set();
-      const mrrValues = [5000, 5000, 5000, 5000, 2500, 2500, 1000, null, null, null, null];
-      for (let i = 0; i < mrrValues.length; i += 1) {
-        const rec = await repo.createRecord(customActor, 'subscription', {
-          display_name: `Sub ${i + 1}`,
-          subscription_code: `SUB-${String(i + 1).padStart(3, '0')}`,
-          ...(mrrValues[i] !== null ? { mrr_cents: mrrValues[i] } : {}),
-          plan_tier: i % 2 === 0 ? 'growth' : 'enterprise',
+      const seatValues = [500, 500, 500, 500, 250, 250, 100, null, null, null, null];
+      for (let i = 0; i < seatValues.length; i += 1) {
+        const rec = await repo.createRecord(customActor, 'workspace_deployment', {
+          display_name: `Deployment ${i + 1}`,
+          deployment_code: `DEP-${String(i + 1).padStart(3, '0')}`,
+          ...(seatValues[i] !== null ? { seat_limit: seatValues[i] } : {}),
+          environment_tier: i % 2 === 0 ? 'growth' : 'enterprise',
         });
         customIds.add(String(rec.id));
       }
@@ -362,8 +362,8 @@ describe(
           {
             name: 'crm_query_records',
             arguments: {
-              object: 'subscription',
-              sort: { field: 'mrr_cents', dir: 'desc' },
+              object: 'workspace_deployment',
+              sort: { field: 'seat_limit', dir: 'desc' },
               limit: 3,
               ...(customCursor !== null ? { cursor: customCursor } : {}),
             },
@@ -382,12 +382,12 @@ describe(
         if (!customCursor) break;
       }
       assert.equal(customPages, 4);
-      assert.equal(customCollected.length, mrrValues.length);
+      assert.equal(customCollected.length, seatValues.length);
       assert.deepEqual(customSeen, customIds);
       // Last 4 custom rows must be NULLS LAST
-      for (let i = mrrValues.length - 4; i < mrrValues.length; i += 1) {
-        const mrr = customCollected[i].values_json?.mrr_cents ?? customCollected[i].mrr_cents ?? null;
-        assert.equal(mrr, null, `custom row ${i} should have null mrr_cents`);
+      for (let i = seatValues.length - 4; i < seatValues.length; i += 1) {
+        const seats = customCollected[i].values_json?.seat_limit ?? customCollected[i].seat_limit ?? null;
+        assert.equal(seats, null, `custom row ${i} should have null seat_limit`);
       }
 
       // 5. Also validate live REST POST /v1/objects/deal/query nextCursor against OpenAPI ListEnvelope!

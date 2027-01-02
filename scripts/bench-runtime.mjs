@@ -412,20 +412,19 @@ async function seedScaleWorkspace({ repo, phase2, phase4, pack, orgId, companyCo
     });
   }
 
-  // Seed 205 custom subscription records with intentional ties and NULLs
-  const mrrBuckets = [0, 1999.5, 50_000, 100_000, 250_000, 500_000];
+  // Seed 205 custom workspace_deployment records with intentional ties and NULLs
+  const seatBuckets = [0, 15.5, 25, 50, 100, 250];
   const tierBuckets = ['starter', 'growth', 'enterprise'];
-  const subs = Array.from({ length: customCount }, (_, i) => ({
-    subscription_code: `SUB-${String(i + 1).padStart(4, '0')}`,
-    display_name: i % 15 === 0 ? `Shared Tier ${i % 3}` : `Subscription ${i + 1}`,
-    mrr_cents: i < 150 ? mrrBuckets[i % mrrBuckets.length] : null,
-    seats: i < 170 ? (i % 10) * 5 : null,
-    plan_tier: i < 175 ? tierBuckets[i % tierBuckets.length] : null,
-    is_active: i % 2 === 0,
+  const deployments = Array.from({ length: customCount }, (_, i) => ({
+    deployment_code: `DEP-${String(i + 1).padStart(4, '0')}`,
+    display_name: i % 15 === 0 ? `Shared Tier ${i % 3}` : `Deployment ${i + 1}`,
+    seat_limit: i < 150 ? seatBuckets[i % seatBuckets.length] : null,
+    environment_tier: i < 175 ? tierBuckets[i % tierBuckets.length] : null,
+    active: i % 2 === 0,
   }));
-  const subOut = await repo.batchUpsert(ctx, 'subscription', 'subscription_code', subs);
-  if (subOut.results.length !== customCount) {
-    throw new Error(`Expected ${customCount} subscriptions seeded, got ${subOut.results.length}`);
+  const depOut = await repo.batchUpsert(ctx, 'workspace_deployment', 'deployment_code', deployments);
+  if (depOut.results.length !== customCount) {
+    throw new Error(`Expected ${customCount} workspace deployments seeded, got ${depOut.results.length}`);
   }
 
   const mailbox = await phase2.createMailbox(ctx, {
@@ -585,16 +584,16 @@ async function main() {
       );
 
       httpResults.push(
-        await measure('POST /v1/objects/subscription/query', counter, DEFAULT_RUNS, async () => {
-          const r = await fetch(`${baseUrl}/v1/objects/subscription/query`, {
+        await measure('POST /v1/objects/workspace_deployment/query', counter, DEFAULT_RUNS, async () => {
+          const r = await fetch(`${baseUrl}/v1/objects/workspace_deployment/query`, {
             method: 'POST',
             headers,
-            body: JSON.stringify({ sort: { field: 'mrr_cents', dir: 'desc' }, limit: 50 }),
+            body: JSON.stringify({ sort: { field: 'seat_limit', dir: 'desc' }, limit: 50 }),
           });
-          if (r.status !== 200) throw new Error(`subscription query -> ${r.status}`);
+          if (r.status !== 200) throw new Error(`workspace_deployment query -> ${r.status}`);
           const body = await r.json();
           if (!body.ok || !Array.isArray(body.rows) || body.rows.length !== 50 || !body.nextCursor) {
-            throw new Error(`subscription query expected 50 rows + nextCursor, got ${body.rows?.length}`);
+            throw new Error(`workspace_deployment query expected 50 rows + nextCursor, got ${body.rows?.length}`);
           }
         }),
       );

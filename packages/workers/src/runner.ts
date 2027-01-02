@@ -23,7 +23,10 @@ import {
 } from '@archwayai/crm-mail';
 import { resolveCrmAiClientFromEnv } from './ai-gateway.js';
 import { scanOrgAutoCaptureSuggestions } from './auto-capture.js';
-import { runOrgMailboxBackfillTick } from './mailbox-backfill-worker.js';
+import {
+  DEFAULT_BACKFILL_MAX_TICK_DURATION_MS,
+  runOrgMailboxBackfillTick,
+} from './mailbox-backfill-worker.js';
 import {
   advanceRepCadenceStep,
   runOrgMailboxSyncSweep,
@@ -48,7 +51,21 @@ export interface WorkerTickSummary {
   capturesFound: number;
   queuedPlaybooksDrained: number;
   backfillPagesProcessed?: number;
+  backfillTimeBudgetExceeded?: boolean;
   errors: string[];
+}
+
+export interface RunWorkerTickOptions {
+  shadow?: CrmShadowConfig;
+  shadowFetch?: typeof fetch;
+  /** Strict per-tick wall-clock budget for historical mailbox backfill (default: 2000 ms). */
+  backfillMaxTickDurationMs?: number;
+  /** Bounded backfill pages per worker tick (default: 2) so backfill never starves realtime work. */
+  backfillMaxPagesPerTick?: number;
+  /** Bounded backfill messages per worker tick (default: 100). */
+  backfillMaxMessagesPerTick?: number;
+  /** Injectable monotonic clock in ms for deterministic backfill budget tests. */
+  backfillMonotonicNowMs?: () => number;
 }
 
 function errMsg(err: unknown): string {
@@ -60,7 +77,7 @@ export async function runWorkerTickForOrg(
   enterprise: CrmEnterpriseRepository,
   orgId: string,
   webhookMasterSecret: string,
-  opts: { shadow?: CrmShadowConfig; shadowFetch?: typeof fetch } = {},
+  opts: RunWorkerTickOptions = {},
 ): Promise<WorkerTickSummary> {
   const cadenceBatchSize = 20;
   const effectiveShadow = opts.shadow ?? deps.shadow;
@@ -235,9 +252,15 @@ export async function runWorkerTickForOrg(
     };
   });
 
-  // Historical mailbox backfill runs in an isolated branch so errors or rate-limits
-  // NEVER block live mailbox sync sweeps or cadence advancement.
-  const backfillTick = await runOrgMailboxBackfillTick(deps, orgId).catch((err) => {
+  // Historical mailbox backfill runs AFTER all high-priority realtime ticks (reply sync,
+  // cadence suppression/dispatch, rotting deals, webhooks, playbooks) under a strict per-tick
+  // wall-clock time budget and bounded page count so large imports never starve realtime CRM work.
+  const backfillTick = await runOrgMailboxBackfillTick(deps, orgId, {
+    maxPagesPerTick: opts.backfillMaxPagesPerTick ?? 2,
+    maxMessagesPerTick: opts.backfillMaxMessagesPerTick ?? 100,
+    maxTickDurationMs: opts.backfillMaxTickDurationMs ?? DEFAULT_BACKFILL_MAX_TICK_DURATION_MS,
+    ...(opts.backfillMonotonicNowMs ? { monotonicNowMs: opts.backfillMonotonicNowMs } : {}),
+  }).catch((err) => {
     recordSubsystemError('mailbox_backfill_tick', err);
     return {
       jobsProcessed: 0,
@@ -248,6 +271,8 @@ export async function runWorkerTickForOrg(
       contactsMatched: 0,
       rateLimited: false,
       retryAfterAt: null,
+      timeBudgetExceeded: false,
+      elapsedMs: 0,
       relationshipsRecomputed: 0,
       job: null,
       errors: [],
@@ -268,6 +293,7 @@ export async function runWorkerTickForOrg(
     capturesFound: captureScan.suggestionsCreated,
     queuedPlaybooksDrained: drainedPlaybooks.completed + drainedPlaybooks.skipped,
     backfillPagesProcessed: backfillTick.pagesProcessed,
+    backfillTimeBudgetExceeded: backfillTick.timeBudgetExceeded,
     errors,
   };
 }

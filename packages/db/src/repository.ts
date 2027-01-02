@@ -7618,6 +7618,27 @@ export class CrmRepository {
            WHERE l.source_object_slug = 'deal'
              AND l.source_record_id = ANY(ARRAY(SELECT id FROM page_deals))
            GROUP BY l.source_record_id
+         ),
+         page_deal_next_task AS (
+           SELECT DISTINCT ON (t.record_id)
+             t.record_id,
+             t.title AS next_task_title,
+             t.due_at AS next_task_due_at
+           FROM public.crm_tasks t
+           WHERE t.object_slug = 'deal'
+             AND t.status = 'open'
+             AND t.record_id = ANY(ARRAY(SELECT id FROM page_deals))
+           ORDER BY t.record_id, t.due_at ASC NULLS LAST, t.created_at ASC
+         ),
+         page_deal_pending_quote AS (
+           SELECT DISTINCT ON (q.deal_id)
+             q.deal_id,
+             q.title AS pending_quote_title,
+             q.status AS pending_quote_status
+           FROM public.crm_quotes q
+           WHERE q.deal_id = ANY(ARRAY(SELECT id FROM page_deals))
+             AND q.status IN ('draft', 'sent', 'pending_approval')
+           ORDER BY q.deal_id, q.updated_at DESC, q.version_num DESC
          )
          SELECT jsonb_build_object(
            'availablePipelines', COALESCE((SELECT jsonb_agg(row_to_json(all_pips)) FROM all_pips), '[]'::jsonb),
@@ -7637,9 +7658,16 @@ export class CrmRepository {
                  pd._cursor_updated_at, pd.custom_fields, pd.company_name, pd.company_domain,
                  pd.days_in_stage, pd.is_rotting, pd.weighted_cents::text AS weighted_cents,
                  COALESCE(dl.cnt, 0) AS linked_count,
+                 nt.next_task_title,
+                 nt.next_task_due_at,
+                 (pq.deal_id IS NOT NULL) AS pending_quote,
+                 pq.pending_quote_title,
+                 pq.pending_quote_status,
                  pd._rn
                FROM page_deals pd
                LEFT JOIN page_deal_links dl ON dl.source_record_id = pd.id
+               LEFT JOIN page_deal_next_task nt ON nt.record_id = pd.id
+               LEFT JOIN page_deal_pending_quote pq ON pq.deal_id = pd.id
              ) t
            ), '[]'::jsonb)
          ) AS payload`,
@@ -7888,6 +7916,27 @@ export class CrmRepository {
            WHERE l.source_object_slug = 'deal'
              AND l.source_record_id = ANY(ARRAY(SELECT id FROM page_deals))
            GROUP BY l.source_record_id
+         ),
+         page_deal_next_task AS (
+           SELECT DISTINCT ON (t.record_id)
+             t.record_id,
+             t.title AS next_task_title,
+             t.due_at AS next_task_due_at
+           FROM public.crm_tasks t
+           WHERE t.object_slug = 'deal'
+             AND t.status = 'open'
+             AND t.record_id = ANY(ARRAY(SELECT id FROM page_deals))
+           ORDER BY t.record_id, t.due_at ASC NULLS LAST, t.created_at ASC
+         ),
+         page_deal_pending_quote AS (
+           SELECT DISTINCT ON (q.deal_id)
+             q.deal_id,
+             q.title AS pending_quote_title,
+             q.status AS pending_quote_status
+           FROM public.crm_quotes q
+           WHERE q.deal_id = ANY(ARRAY(SELECT id FROM page_deals))
+             AND q.status IN ('draft', 'sent', 'pending_approval')
+           ORDER BY q.deal_id, q.updated_at DESC, q.version_num DESC
          )
          SELECT jsonb_build_object(
            'pipelineFound', EXISTS(SELECT 1 FROM chosen_pip),
@@ -7902,9 +7951,16 @@ export class CrmRepository {
                  pd._cursor_updated_at, pd.custom_fields, pd.company_name, pd.company_domain,
                  pd.days_in_stage, pd.is_rotting, pd.weighted_cents::text AS weighted_cents,
                  COALESCE(dl.cnt, 0) AS linked_count,
+                 nt.next_task_title,
+                 nt.next_task_due_at,
+                 (pq.deal_id IS NOT NULL) AS pending_quote,
+                 pq.pending_quote_title,
+                 pq.pending_quote_status,
                  pd._rn
                FROM page_deals pd
                LEFT JOIN page_deal_links dl ON dl.source_record_id = pd.id
+               LEFT JOIN page_deal_next_task nt ON nt.record_id = pd.id
+               LEFT JOIN page_deal_pending_quote pq ON pq.deal_id = pd.id
              ) t
            ), '[]'::jsonb)
          ) AS payload`,
@@ -8328,7 +8384,11 @@ export class CrmRepository {
          ),
          touch AS (
            UPDATE public.crm_people
-           SET last_contacted_at = now(), updated_at = now()
+           SET last_contacted_at = GREATEST(
+                 COALESCE(last_contacted_at, '-infinity'::timestamptz),
+                 (SELECT occurred_at FROM ins LIMIT 1)
+               ),
+               updated_at = now()
            WHERE $2 = 'person'
              AND $4 IN ('email', 'meeting', 'call')
              AND NOT $12::boolean
@@ -8379,8 +8439,11 @@ export class CrmRepository {
       );
       if (!input.skip_contact_touch && input.object_slug === 'person' && ['email', 'meeting', 'call'].includes(input.kind)) {
         await client.query(
-          `UPDATE public.crm_people SET last_contacted_at = now(), updated_at = now() WHERE id = $1`,
-          [record.id],
+          `UPDATE public.crm_people
+           SET last_contacted_at = GREATEST(COALESCE(last_contacted_at, '-infinity'::timestamptz), $2::timestamptz),
+               updated_at = now()
+           WHERE id = $1`,
+          [record.id, res.rows[0]!.occurred_at],
         );
       }
       return res.rows[0]!;

@@ -31,13 +31,14 @@ export interface MaterializeSubscriptionFromQuoteInput {
   existingSubscriptionId?: string | null;
   externalContractKey?: string | null;
   planName?: string | null;
+  asOfDate?: string;
 }
 
 export interface MaterializeSubscriptionFromQuoteResult {
   materialized: boolean;
   alreadyExisted: boolean;
   reason?: 'no_recurring_line_items';
-  subscription: SubscriptionRecord | null;
+  subscription: ProjectedSubscriptionRecord | null;
   revision: SubscriptionRevisionRecord | null;
   recurring_arr_cents: number;
   recurring_mrr_cents: number;
@@ -58,32 +59,76 @@ export interface ListSubscriptionsFilter {
   renewingWithinDays?: number;
   limit?: number;
   cursor?: string;
+  asOfDate?: string;
   rbacScope?: SubscriptionRbacScope;
 }
 
+export interface ScheduledSubscriptionRevisionSummary {
+  id: string;
+  revision_num: number;
+  event_type: SubscriptionRevisionEventType;
+  effective_from: string;
+  currency: string;
+  previous_arr_cents: number;
+  new_arr_cents: number;
+  delta_arr_cents: number;
+  previous_mrr_cents: number;
+  new_mrr_cents: number;
+  seat_count: number | null;
+  notes: string | null;
+}
+
+export interface ProjectedSubscriptionState {
+  as_of_date: string;
+  status: SubscriptionStatus;
+  current_arr_cents: number;
+  current_mrr_cents: number;
+  billing_interval: SubscriptionBillingInterval;
+  seat_count: number | null;
+  churned_on: string | null;
+  churn_reason_code: string | null;
+  active_revision: SubscriptionRevisionRecord | null;
+  scheduled_revision: ScheduledSubscriptionRevisionSummary | null;
+  scheduled_revisions: ScheduledSubscriptionRevisionSummary[];
+}
+
+export type ProjectedSubscriptionRecord = SubscriptionRecord & {
+  scheduled_revision: ScheduledSubscriptionRevisionSummary | null;
+};
+
 export interface ListSubscriptionsResult {
-  subscriptions: Array<SubscriptionRecord & { company_name: string | null }>;
+  subscriptions: Array<ProjectedSubscriptionRecord & { company_name: string | null }>;
   next_cursor: string | null;
+  has_more: boolean;
   total_count: number;
 }
 
 export interface SubscriptionWithRevisionsResult {
-  subscription: SubscriptionRecord & { company_name: string | null };
+  subscription: ProjectedSubscriptionRecord & { company_name: string | null };
   revisions: SubscriptionRevisionRecord[];
 }
 
 export interface GetSubscriptionOptions {
+  asOfDate?: string;
   rbacScope?: SubscriptionRbacScope;
 }
 
 export interface CreateSubscriptionOptions {
   warrantActionId?: string | null;
+  asOfDate?: string;
   rbacScope?: SubscriptionRbacScope;
 }
 
 export interface RecordSubscriptionRevisionOptions {
   warrantActionId?: string | null;
+  asOfDate?: string;
   rbacScope?: SubscriptionRbacScope;
+}
+
+export interface SyncCompanyArrOptions {
+  asOfDate?: string;
+  mode?: 'exact' | 'monotonic';
+  subscriptionCurrency?: string;
 }
 
 export interface SaasBookingsSummary {
@@ -297,6 +342,214 @@ function isoDateFromTimestamp(iso: string): string {
     throw new CrmDomainError(422, 'INVALID_DATE', `Invalid timestamp '${iso}'`);
   }
   return new Date(ms).toISOString().slice(0, 10);
+}
+
+function todayUtcIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function resolveAsOfDate(asOfDate?: string): string {
+  return asOfDate !== undefined ? assertValidIsoDate(asOfDate, 'as_of_date') : todayUtcIsoDate();
+}
+
+function toScheduledRevisionSummary(
+  rev: SubscriptionRevisionRecord,
+): ScheduledSubscriptionRevisionSummary {
+  return {
+    id: rev.id,
+    revision_num: rev.revision_num,
+    event_type: rev.event_type,
+    effective_from: rev.effective_from,
+    currency: rev.currency,
+    previous_arr_cents: rev.previous_arr_cents,
+    new_arr_cents: rev.new_arr_cents,
+    delta_arr_cents: rev.delta_arr_cents,
+    previous_mrr_cents: rev.previous_mrr_cents,
+    new_mrr_cents: rev.new_mrr_cents,
+    seat_count: rev.seat_count,
+    notes: rev.notes,
+  };
+}
+
+export interface SubscriptionProjectionBase {
+  status?: SubscriptionStatus;
+  billing_interval?: SubscriptionBillingInterval;
+  current_arr_cents?: number;
+  current_mrr_cents?: number;
+  seat_count?: number | null;
+  churn_reason_code?: string | null;
+}
+
+/**
+ * Pure effective-date projection for a canonical subscription ledger.
+ * Evaluates which revision is active strictly as of `asOfDate` (YYYY-MM-DD UTC) and surfaces
+ * any upcoming future-dated revisions (`effective_from > asOfDate`, earliest first) without
+ * prematurely mutating current active ARR or status.
+ *
+ * SaaS accounting policy:
+ * - Only `'active'` subscriptions with positive effective recurring ARR count as active paying ARR.
+ * - Explicitly `'paused'` and manually held `'pending'` subscriptions are excluded from active
+ *   paying ARR and active customer counts even when they carry contracted ARR values.
+ * - Future-dated `'active'` subscriptions (`effective_from > asOfDate` on all revisions) project
+ *   as `'pending'` with 0 current ARR and `scheduled_revision` populated until `asOfDate >= effective_from`.
+ */
+export function projectSubscriptionStateAsOf(
+  revisions: ReadonlyArray<SubscriptionRevisionRecord>,
+  asOfDate?: string,
+  base: SubscriptionProjectionBase = {},
+): ProjectedSubscriptionState {
+  const effectiveAsOf = resolveAsOfDate(asOfDate);
+  const ordered = [...revisions].sort(
+    (a, b) => a.effective_from.localeCompare(b.effective_from) || a.revision_num - b.revision_num,
+  );
+
+  const effectiveCandidates: SubscriptionRevisionRecord[] = [];
+  const futureRevisions: SubscriptionRevisionRecord[] = [];
+
+  for (const rev of ordered) {
+    if (rev.effective_from <= effectiveAsOf) {
+      effectiveCandidates.push(rev);
+    } else {
+      futureRevisions.push(rev);
+    }
+  }
+
+  let activeRevision: SubscriptionRevisionRecord | null = null;
+  for (let i = effectiveCandidates.length - 1; i >= 0; i -= 1) {
+    const candidate = effectiveCandidates[i]!;
+    if (candidate.effective_to === null || candidate.effective_to >= effectiveAsOf) {
+      activeRevision = candidate;
+      break;
+    }
+  }
+  if (!activeRevision && effectiveCandidates.length > 0) {
+    activeRevision = effectiveCandidates[effectiveCandidates.length - 1]!;
+  }
+
+  const scheduledRevisions = futureRevisions.map(toScheduledRevisionSummary);
+  const scheduledRevision = scheduledRevisions[0] ?? null;
+  const billingInterval: SubscriptionBillingInterval = base.billing_interval ?? 'annual';
+
+  const isManuallyPaused = base.status === 'paused';
+  const isManuallyPending = base.status === 'pending' && (base.current_arr_cents ?? 0) > 0;
+
+  if (isManuallyPaused || isManuallyPending) {
+    if (activeRevision?.event_type === 'churn') {
+      return {
+        as_of_date: effectiveAsOf,
+        status: 'churned',
+        current_arr_cents: 0,
+        current_mrr_cents: 0,
+        billing_interval: billingInterval,
+        seat_count: activeRevision.seat_count ?? base.seat_count ?? null,
+        churned_on: activeRevision.effective_from,
+        churn_reason_code: base.churn_reason_code ?? null,
+        active_revision: activeRevision,
+        scheduled_revision: scheduledRevision,
+        scheduled_revisions: scheduledRevisions,
+      };
+    }
+    return {
+      as_of_date: effectiveAsOf,
+      status: isManuallyPaused ? 'paused' : 'pending',
+      current_arr_cents: activeRevision ? activeRevision.new_arr_cents : (base.current_arr_cents ?? 0),
+      current_mrr_cents: activeRevision ? activeRevision.new_mrr_cents : (base.current_mrr_cents ?? 0),
+      billing_interval: billingInterval,
+      seat_count: activeRevision ? (activeRevision.seat_count ?? base.seat_count ?? null) : (base.seat_count ?? null),
+      churned_on: null,
+      churn_reason_code: null,
+      active_revision: activeRevision,
+      scheduled_revision: scheduledRevision,
+      scheduled_revisions: scheduledRevisions,
+    };
+  }
+
+  if (!activeRevision) {
+    if (futureRevisions.length > 0) {
+      return {
+        as_of_date: effectiveAsOf,
+        status: 'pending',
+        current_arr_cents: 0,
+        current_mrr_cents: 0,
+        billing_interval: billingInterval,
+        seat_count: null,
+        churned_on: null,
+        churn_reason_code: null,
+        active_revision: null,
+        scheduled_revision: scheduledRevision,
+        scheduled_revisions: scheduledRevisions,
+      };
+    }
+    return {
+      as_of_date: effectiveAsOf,
+      status: base.status ?? 'pending',
+      current_arr_cents: base.current_arr_cents ?? 0,
+      current_mrr_cents: base.current_mrr_cents ?? 0,
+      billing_interval: billingInterval,
+      seat_count: base.seat_count ?? null,
+      churned_on: base.status === 'churned' ? effectiveAsOf : null,
+      churn_reason_code: base.status === 'churned' ? (base.churn_reason_code ?? null) : null,
+      active_revision: null,
+      scheduled_revision: null,
+      scheduled_revisions: [],
+    };
+  }
+
+  if (activeRevision.event_type === 'churn') {
+    return {
+      as_of_date: effectiveAsOf,
+      status: 'churned',
+      current_arr_cents: 0,
+      current_mrr_cents: 0,
+      billing_interval: billingInterval,
+      seat_count: activeRevision.seat_count ?? base.seat_count ?? null,
+      churned_on: activeRevision.effective_from,
+      churn_reason_code: base.churn_reason_code ?? null,
+      active_revision: activeRevision,
+      scheduled_revision: scheduledRevision,
+      scheduled_revisions: scheduledRevisions,
+    };
+  }
+
+  return {
+    as_of_date: effectiveAsOf,
+    status: 'active',
+    current_arr_cents: activeRevision.new_arr_cents,
+    current_mrr_cents: activeRevision.new_mrr_cents,
+    billing_interval: billingInterval,
+    seat_count: activeRevision.seat_count ?? base.seat_count ?? null,
+    churned_on: null,
+    churn_reason_code: null,
+    active_revision: activeRevision,
+    scheduled_revision: scheduledRevision,
+    scheduled_revisions: scheduledRevisions,
+  };
+}
+
+function applyProjectedStateToSubscription(
+  sub: SubscriptionRecord,
+  revisions: ReadonlyArray<SubscriptionRevisionRecord>,
+  asOfDate?: string,
+): ProjectedSubscriptionRecord {
+  const projected = projectSubscriptionStateAsOf(revisions, asOfDate, {
+    status: sub.status,
+    billing_interval: sub.billing_interval,
+    current_arr_cents: sub.current_arr_cents,
+    current_mrr_cents: sub.current_mrr_cents,
+    seat_count: sub.seat_count,
+    churn_reason_code: sub.churn_reason_code,
+  });
+  return {
+    ...sub,
+    status: projected.status,
+    current_arr_cents: projected.current_arr_cents,
+    current_mrr_cents: projected.current_mrr_cents,
+    billing_interval: projected.billing_interval,
+    seat_count: projected.seat_count,
+    churned_on: projected.churned_on,
+    churn_reason_code: projected.churn_reason_code,
+    scheduled_revision: projected.scheduled_revision,
+  };
 }
 
 function addUtcDays(dateStr: string, days: number): string {
@@ -553,52 +806,126 @@ export function computeRecurringBreakdownFromLineItems(
   };
 }
 
-async function syncCompanyArrMonotonicallyTx(client: PoolClient, companyId: string): Promise<void> {
-  await client.query(
-    `UPDATE public.crm_companies c
-     SET arr_cents = GREATEST(COALESCE(c.arr_cents, 0), agg.total_arr_cents),
-         updated_at = now()
-     FROM (
-       SELECT
-         COUNT(DISTINCT UPPER(currency)) AS currency_count,
-         MAX(UPPER(currency)) AS only_currency,
-         COALESCE(SUM(current_arr_cents), 0)::bigint AS total_arr_cents
-       FROM public.crm_subscriptions
-       WHERE company_id = $1::uuid
-         AND status = 'active'
-     ) agg
-     WHERE c.id = $1::uuid
-       AND agg.currency_count = 1
-       AND UPPER(COALESCE(NULLIF(BTRIM(c.currency), ''), 'USD')) = agg.only_currency`,
-    [companyId],
-  );
-}
-
-async function syncCompanyArrExactIfSingleCurrencyTx(
+async function syncCompanyArrEffectiveTx(
   client: PoolClient,
   companyId: string,
-  subscriptionCurrency: string,
+  opts: { asOfDate: string; mode: 'exact' | 'monotonic'; subscriptionCurrency?: string },
 ): Promise<void> {
+  const effectiveSubsCte = `
+    WITH eff_subs AS (
+      SELECT
+        s.id,
+        UPPER(s.currency) AS currency,
+        CASE
+          WHEN s.status = 'paused' THEN
+            CASE WHEN eff.event_type = 'churn' THEN 'churned' ELSE 'paused' END
+          WHEN s.status = 'pending' AND s.current_arr_cents > 0 THEN
+            CASE WHEN eff.event_type = 'churn' THEN 'churned' ELSE 'pending' END
+          WHEN eff.id IS NULL THEN
+            CASE WHEN fut.id IS NOT NULL THEN 'pending' ELSE s.status END
+          WHEN eff.event_type = 'churn' THEN 'churned'
+          ELSE 'active'
+        END AS effective_status,
+        CASE
+          WHEN eff.id IS NOT NULL THEN eff.new_arr_cents::bigint
+          WHEN fut.id IS NOT NULL THEN 0::bigint
+          ELSE s.current_arr_cents::bigint
+        END AS effective_arr_cents
+      FROM public.crm_subscriptions s
+      LEFT JOIN LATERAL (
+        SELECT r.id, r.event_type, r.new_arr_cents
+        FROM public.crm_subscription_revisions r
+        WHERE r.subscription_id = s.id
+          AND r.effective_from <= $2::date
+        ORDER BY r.effective_from DESC, r.revision_num DESC
+        LIMIT 1
+      ) eff ON true
+      LEFT JOIN LATERAL (
+        SELECT r.id
+        FROM public.crm_subscription_revisions r
+        WHERE r.subscription_id = s.id
+          AND r.effective_from > $2::date
+        ORDER BY r.effective_from ASC, r.revision_num ASC
+        LIMIT 1
+      ) fut ON true
+      WHERE s.company_id = $1::uuid
+    ),
+    agg AS (
+      SELECT
+        COUNT(DISTINCT currency) AS currency_count,
+        MAX(currency) AS only_currency,
+        COALESCE(SUM(effective_arr_cents), 0)::bigint AS total_arr_cents
+      FROM eff_subs
+      WHERE effective_status = 'active'
+        AND effective_arr_cents > 0
+    )
+  `;
+
+  if (opts.mode === 'monotonic') {
+    await client.query(
+      `${effectiveSubsCte}
+       UPDATE public.crm_companies c
+       SET arr_cents = GREATEST(COALESCE(c.arr_cents, 0), agg.total_arr_cents),
+           updated_at = now()
+       FROM agg
+       WHERE c.id = $1::uuid
+         AND agg.currency_count = 1
+         AND UPPER(COALESCE(NULLIF(BTRIM(c.currency), ''), 'USD')) = agg.only_currency`,
+      [companyId, opts.asOfDate],
+    );
+    return;
+  }
+
   await client.query(
-    `UPDATE public.crm_companies c
+    `${effectiveSubsCte}
+     UPDATE public.crm_companies c
      SET arr_cents = agg.total_arr_cents,
          updated_at = now()
-     FROM (
-       SELECT
-         COUNT(DISTINCT UPPER(currency)) AS currency_count,
-         MAX(UPPER(currency)) AS only_currency,
-         COALESCE(SUM(current_arr_cents), 0)::bigint AS total_arr_cents
-       FROM public.crm_subscriptions
-       WHERE company_id = $1::uuid
-         AND status = 'active'
-     ) agg
+     FROM agg
      WHERE c.id = $1::uuid
        AND (
          (agg.currency_count = 1 AND UPPER(COALESCE(NULLIF(BTRIM(c.currency), ''), 'USD')) = agg.only_currency)
-         OR (agg.currency_count = 0 AND UPPER(COALESCE(NULLIF(BTRIM(c.currency), ''), 'USD')) = $2::text)
+         OR (
+           agg.currency_count = 0
+           AND ($3::text IS NULL OR UPPER(COALESCE(NULLIF(BTRIM(c.currency), ''), 'USD')) = $3::text)
+         )
        )`,
-    [companyId, subscriptionCurrency.toUpperCase()],
+    [companyId, opts.asOfDate, opts.subscriptionCurrency ? opts.subscriptionCurrency.toUpperCase() : null],
   );
+}
+
+export async function syncCompanyArrFromSubscriptions(
+  pool: Pool,
+  ctx: ActorContext,
+  companyIdRaw: string,
+  opts: SyncCompanyArrOptions = {},
+): Promise<{ company_id: string; as_of_date: string; arr_cents: number }> {
+  const companyId = assertUuid(companyIdRaw, 'company_id');
+  const asOfDate = resolveAsOfDate(opts.asOfDate);
+  const mode = opts.mode ?? 'exact';
+  const subscriptionCurrency = opts.subscriptionCurrency
+    ? assertValidCurrency(opts.subscriptionCurrency, 'subscriptionCurrency')
+    : undefined;
+
+  return withOrgTx(pool, ctx.orgId, async (client) => {
+    await syncCompanyArrEffectiveTx(client, companyId, {
+      asOfDate,
+      mode,
+      subscriptionCurrency,
+    });
+    const res = await client.query<{ arr_cents: string | null }>(
+      `SELECT arr_cents::text AS arr_cents FROM public.crm_companies WHERE id = $1::uuid LIMIT 1`,
+      [companyId],
+    );
+    if (!res.rows[0]) {
+      throw new CrmDomainError(404, 'COMPANY_NOT_FOUND', `Company '${companyId}' not found`);
+    }
+    return {
+      company_id: companyId,
+      as_of_date: asOfDate,
+      arr_cents: toSafeInt(res.rows[0].arr_cents),
+    };
+  });
 }
 
 /**
@@ -618,6 +945,7 @@ export async function materializeSubscriptionFromQuoteTx(
   const currency = assertValidCurrency(input.currency, 'currency');
   const actorId = input.actorId.trim() || 'system';
   const signedDate = isoDateFromTimestamp(input.signedAtIso);
+  const asOfDate = resolveAsOfDate(input.asOfDate);
   const breakdown = computeRecurringBreakdownFromLineItems(input.lineItems);
 
   // 1. Idempotency check on source_quote_id
@@ -638,10 +966,20 @@ export async function materializeSubscriptionFromQuoteTx(
        LIMIT 1`,
       [rev.subscription_id],
     );
+    const allRevsRes = await client.query<Record<string, unknown>>(
+      `SELECT ${REVISION_SELECT_COLS}
+       FROM public.crm_subscription_revisions r
+       WHERE r.subscription_id = $1::uuid
+       ORDER BY r.revision_num ASC`,
+      [rev.subscription_id],
+    );
+    const allRevs = allRevsRes.rows.map(mapRevisionRow);
     return {
       materialized: true,
       alreadyExisted: true,
-      subscription: subRes.rows[0] ? mapSubscriptionRow(subRes.rows[0]) : null,
+      subscription: subRes.rows[0]
+        ? applyProjectedStateToSubscription(mapSubscriptionRow(subRes.rows[0]), allRevs, asOfDate)
+        : null,
       revision: rev,
       recurring_arr_cents: rev.new_arr_cents,
       recurring_mrr_cents: rev.new_mrr_cents,
@@ -733,6 +1071,7 @@ export async function materializeSubscriptionFromQuoteTx(
   ).slice(0, 256);
 
   if (!existingSubRow) {
+    const isFutureStart = signedDate > asOfDate;
     const subInsert = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_subscriptions (
          org_id,
@@ -753,7 +1092,7 @@ export async function materializeSubscriptionFromQuoteTx(
          auto_renew,
          owner_id
        )
-       VALUES ($1, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8, $9, 'active', $10::bigint, $11::bigint, $12::date, $12::date, $13::date, true, $14)
+       VALUES ($1, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, $11::bigint, $12::bigint, $13::date, $13::date, $14::date, true, $15)
        RETURNING ${SUBSCRIPTION_SELECT_COLS.replace(/\bs\./g, '')}`,
       [
         orgId,
@@ -765,14 +1104,15 @@ export async function materializeSubscriptionFromQuoteTx(
         planName,
         currency,
         breakdown.billing_interval,
-        breakdown.recurring_arr_cents,
-        breakdown.recurring_mrr_cents,
+        isFutureStart ? 'pending' : 'active',
+        isFutureStart ? 0 : breakdown.recurring_arr_cents,
+        isFutureStart ? 0 : breakdown.recurring_mrr_cents,
         signedDate,
         termEnd,
         input.ownerId ?? null,
       ],
     );
-    const sub = mapSubscriptionRow(subInsert.rows[0]!);
+    const rawSub = mapSubscriptionRow(subInsert.rows[0]!);
 
     const revInsert = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_subscription_revisions (
@@ -798,7 +1138,7 @@ export async function materializeSubscriptionFromQuoteTx(
        RETURNING ${REVISION_SELECT_COLS.replace(/\br\./g, '')}`,
       [
         orgId,
-        sub.id,
+        rawSub.id,
         signedDate,
         currency,
         breakdown.recurring_arr_cents,
@@ -813,12 +1153,12 @@ export async function materializeSubscriptionFromQuoteTx(
     );
     const rev = mapRevisionRow(revInsert.rows[0]!);
 
-    await syncCompanyArrMonotonicallyTx(client, companyId);
+    await syncCompanyArrEffectiveTx(client, companyId, { asOfDate, mode: 'monotonic' });
 
     return {
       materialized: true,
       alreadyExisted: false,
-      subscription: sub,
+      subscription: applyProjectedStateToSubscription(rawSub, [rev], asOfDate),
       revision: rev,
       recurring_arr_cents: breakdown.recurring_arr_cents,
       recurring_mrr_cents: breakdown.recurring_mrr_cents,
@@ -846,8 +1186,11 @@ export async function materializeSubscriptionFromQuoteTx(
   const effectiveFrom =
     priorRev && signedDate < priorRev.effective_from ? priorRev.effective_from : signedDate;
 
+  const isChurnedAtPrior = priorRev
+    ? priorRev.event_type === 'churn' || priorRev.new_arr_cents === 0
+    : existingSub.status === 'churned' || previousArr === 0;
   let eventType: SubscriptionRevisionEventType;
-  if (existingSub.status === 'churned' || previousArr === 0) {
+  if (isChurnedAtPrior) {
     eventType = 'reactivation';
   } else if (breakdown.recurring_arr_cents > previousArr) {
     eventType = 'expansion';
@@ -911,40 +1254,70 @@ export async function materializeSubscriptionFromQuoteTx(
   );
   const rev = mapRevisionRow(revInsert.rows[0]!);
 
+  const allRevsRes = await client.query<Record<string, unknown>>(
+    `SELECT ${REVISION_SELECT_COLS}
+     FROM public.crm_subscription_revisions r
+     WHERE r.subscription_id = $1::uuid
+     ORDER BY r.revision_num ASC`,
+    [existingSub.id],
+  );
+  const allRevs = allRevsRes.rows.map(mapRevisionRow);
+  const projected = projectSubscriptionStateAsOf(allRevs, asOfDate, {
+    status: existingSub.status,
+    billing_interval: effectiveFrom <= asOfDate ? breakdown.billing_interval : existingSub.billing_interval,
+    current_arr_cents: existingSub.current_arr_cents,
+    current_mrr_cents: existingSub.current_mrr_cents,
+    seat_count: existingSub.seat_count,
+    churn_reason_code: existingSub.churn_reason_code,
+  });
+
+  const isEffectiveNow = effectiveFrom <= asOfDate;
   const subUpdate = await client.query<Record<string, unknown>>(
     `UPDATE public.crm_subscriptions
-     SET status = 'active',
-         latest_quote_id = $2::uuid,
-         plan_name = $3,
-         billing_interval = $4,
-         current_arr_cents = $5::bigint,
-         current_mrr_cents = $6::bigint,
-         current_term_start = $7::date,
-         current_term_end = $8::date,
-         churned_on = NULL,
-         churn_reason_code = NULL,
+     SET status = $2,
+         latest_quote_id = COALESCE($3::uuid, latest_quote_id),
+         plan_name = $4,
+         billing_interval = $5,
+         current_arr_cents = $6::bigint,
+         current_mrr_cents = $7::bigint,
+         current_term_start = $8::date,
+         current_term_end = $9::date,
+         churned_on = $10::date,
+         churn_reason_code = $11,
          updated_at = now()
      WHERE id = $1::uuid
      RETURNING ${SUBSCRIPTION_SELECT_COLS.replace(/\bs\./g, '')}`,
     [
       existingSub.id,
+      projected.status,
       quoteId,
-      planName,
-      breakdown.billing_interval,
-      breakdown.recurring_arr_cents,
-      breakdown.recurring_mrr_cents,
-      effectiveFrom,
-      computeSubscriptionTermEnd(effectiveFrom, breakdown.billing_interval),
+      isEffectiveNow ? planName : existingSub.plan_name,
+      projected.billing_interval,
+      projected.current_arr_cents,
+      projected.current_mrr_cents,
+      isEffectiveNow ? effectiveFrom : existingSub.current_term_start,
+      isEffectiveNow
+        ? computeSubscriptionTermEnd(effectiveFrom, breakdown.billing_interval)
+        : existingSub.current_term_end,
+      projected.churned_on,
+      projected.churn_reason_code,
     ],
   );
   const updatedSub = mapSubscriptionRow(subUpdate.rows[0]!);
 
-  await syncCompanyArrExactIfSingleCurrencyTx(client, companyId, currency);
+  await syncCompanyArrEffectiveTx(client, companyId, {
+    asOfDate,
+    mode: 'exact',
+    subscriptionCurrency: currency,
+  });
 
   return {
     materialized: true,
     alreadyExisted: false,
-    subscription: updatedSub,
+    subscription: {
+      ...updatedSub,
+      scheduled_revision: projected.scheduled_revision,
+    },
     revision: rev,
     recurring_arr_cents: breakdown.recurring_arr_cents,
     recurring_mrr_cents: breakdown.recurring_mrr_cents,
@@ -1116,25 +1489,30 @@ export async function createSubscription(
   ctx: ActorContext,
   input: CreateSubscriptionRequest,
   opts: CreateSubscriptionOptions = {},
-): Promise<{ subscription: SubscriptionRecord; revision: SubscriptionRevisionRecord; alreadyExisted: boolean }> {
+): Promise<{ subscription: ProjectedSubscriptionRecord; revision: SubscriptionRevisionRecord; alreadyExisted: boolean }> {
   const companyId = assertUuid(input.company_id, 'company_id');
   const originDealId = input.origin_deal_id ? assertUuid(input.origin_deal_id, 'origin_deal_id') : null;
   const currency = assertValidCurrency(input.currency, 'currency');
   const startedOn = assertValidIsoDate(input.started_on, 'started_on');
   const termStart = assertValidIsoDate(input.current_term_start, 'current_term_start');
   const termEnd = assertValidIsoDate(input.current_term_end, 'current_term_end');
+  const asOfDate = resolveAsOfDate(opts.asOfDate);
   if (termEnd < termStart) {
     throw new CrmDomainError(422, 'INVALID_TERM_DATES', 'current_term_end must be on or after current_term_start');
   }
-  const status = input.status ?? 'active';
+  const requestedStatus = input.status ?? 'active';
   const churnedOn = input.churned_on ? assertValidIsoDate(input.churned_on, 'churned_on') : null;
-  if (status === 'churned' && (input.current_arr_cents !== 0 || input.current_mrr_cents !== 0)) {
+  if (requestedStatus === 'churned' && (input.current_arr_cents !== 0 || input.current_mrr_cents !== 0)) {
     throw new CrmDomainError(
       422,
       'INVALID_SUBSCRIPTION_STATE',
       'Churned subscriptions must have current_arr_cents = 0 and current_mrr_cents = 0',
     );
   }
+  const isFutureScheduledActive = requestedStatus === 'active' && startedOn > asOfDate;
+  const storedStatus: SubscriptionStatus = isFutureScheduledActive ? 'pending' : requestedStatus;
+  const storedArrCents = isFutureScheduledActive ? 0 : input.current_arr_cents;
+  const storedMrrCents = isFutureScheduledActive ? 0 : input.current_mrr_cents;
   const actorId = ctx.actorId?.trim() || 'system';
   const externalKey = input.external_contract_key?.trim() ? input.external_contract_key.trim() : null;
   const warrantActionId = opts.warrantActionId?.trim() || null;
@@ -1191,8 +1569,20 @@ export async function createSubscription(
                 [priorSubId],
               );
         if (existingSubRes.rows[0] && existingRevRes.rows[0]) {
+          const allRevsRes = await client.query<Record<string, unknown>>(
+            `SELECT ${REVISION_SELECT_COLS}
+             FROM public.crm_subscription_revisions r
+             WHERE r.subscription_id = $1::uuid
+             ORDER BY r.revision_num ASC`,
+            [priorSubId],
+          );
+          const allRevs = allRevsRes.rows.map(mapRevisionRow);
           return {
-            subscription: mapSubscriptionRow(existingSubRes.rows[0]),
+            subscription: applyProjectedStateToSubscription(
+              mapSubscriptionRow(existingSubRes.rows[0]),
+              allRevs,
+              asOfDate,
+            ),
             revision: mapRevisionRow(existingRevRes.rows[0]),
             alreadyExisted: true,
           };
@@ -1242,9 +1632,9 @@ export async function createSubscription(
           input.plan_name.trim(),
           currency,
           input.billing_interval,
-          status,
-          input.current_arr_cents,
-          input.current_mrr_cents,
+          storedStatus,
+          storedArrCents,
+          storedMrrCents,
           input.seat_count ?? null,
           startedOn,
           termStart,
@@ -1268,7 +1658,7 @@ export async function createSubscription(
       throw err;
     }
 
-    const subscription = mapSubscriptionRow(subRow);
+    const rawSubscription = mapSubscriptionRow(subRow);
     const revRes = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_subscription_revisions (
          org_id,
@@ -1294,22 +1684,23 @@ export async function createSubscription(
        RETURNING ${REVISION_SELECT_COLS.replace(/\br\./g, '')}`,
       [
         ctx.orgId,
-        subscription.id,
+        rawSubscription.id,
         startedOn,
         currency,
-        subscription.current_arr_cents,
-        subscription.current_mrr_cents,
-        subscription.seat_count,
-        subscription.origin_deal_id,
-        subscription.latest_quote_id,
+        input.current_arr_cents,
+        input.current_mrr_cents,
+        input.seat_count ?? null,
+        rawSubscription.origin_deal_id,
+        rawSubscription.latest_quote_id,
         JSON.stringify(input.line_items_snapshot ?? []),
         input.notes ?? null,
         actorId,
       ],
     );
     const revision = mapRevisionRow(revRes.rows[0]!);
+    const subscription = applyProjectedStateToSubscription(rawSubscription, [revision], asOfDate);
 
-    await syncCompanyArrMonotonicallyTx(client, companyId);
+    await syncCompanyArrEffectiveTx(client, companyId, { asOfDate, mode: 'monotonic' });
 
     await client.query(
       `INSERT INTO public.crm_audit_events
@@ -1343,10 +1734,11 @@ export async function recordSubscriptionRevision(
   subscriptionIdRaw: string,
   input: CreateSubscriptionRevisionRequest,
   opts: RecordSubscriptionRevisionOptions = {},
-): Promise<{ subscription: SubscriptionRecord; revision: SubscriptionRevisionRecord; alreadyExisted: boolean }> {
+): Promise<{ subscription: ProjectedSubscriptionRecord; revision: SubscriptionRevisionRecord; alreadyExisted: boolean }> {
   const subscriptionId = assertUuid(subscriptionIdRaw, 'subscription_id');
   const currency = assertValidCurrency(input.currency, 'currency');
   const effectiveFrom = assertValidIsoDate(input.effective_from, 'effective_from');
+  const asOfDate = resolveAsOfDate(opts.asOfDate);
   if (input.effective_to !== undefined && input.effective_to !== null) {
     throw new CrmDomainError(
       422,
@@ -1436,8 +1828,19 @@ export async function recordSubscriptionRevision(
           [priorRevId],
         );
         if (existingWarrantRevRes.rows[0]) {
+          const allRevsRes = await client.query<Record<string, unknown>>(
+            `SELECT ${REVISION_SELECT_COLS}
+             FROM public.crm_subscription_revisions r
+             WHERE r.subscription_id = $1::uuid
+             ORDER BY r.revision_num ASC`,
+            [subscriptionId],
+          );
           return {
-            subscription: existingSub,
+            subscription: applyProjectedStateToSubscription(
+              existingSub,
+              allRevsRes.rows.map(mapRevisionRow),
+              asOfDate,
+            ),
             revision: mapRevisionRow(existingWarrantRevRes.rows[0]),
             alreadyExisted: true,
           };
@@ -1463,7 +1866,22 @@ export async function recordSubscriptionRevision(
             `source_quote_id '${input.source_quote_id}' is already linked to another subscription`,
           );
         }
-        return { subscription: existingSub, revision: dupRev, alreadyExisted: true };
+        const allRevsRes = await client.query<Record<string, unknown>>(
+          `SELECT ${REVISION_SELECT_COLS}
+           FROM public.crm_subscription_revisions r
+           WHERE r.subscription_id = $1::uuid
+           ORDER BY r.revision_num ASC`,
+          [subscriptionId],
+        );
+        return {
+          subscription: applyProjectedStateToSubscription(
+            existingSub,
+            allRevsRes.rows.map(mapRevisionRow),
+            asOfDate,
+          ),
+          revision: dupRev,
+          alreadyExisted: true,
+        };
       }
     }
 
@@ -1487,10 +1905,13 @@ export async function recordSubscriptionRevision(
 
     const previousArr = priorRev ? priorRev.new_arr_cents : existingSub.current_arr_cents;
     const previousMrr = priorRev ? priorRev.new_mrr_cents : existingSub.current_mrr_cents;
+    const isChurnedAtPrior = priorRev
+      ? priorRev.event_type === 'churn' || priorRev.new_arr_cents === 0
+      : existingSub.status === 'churned' || previousArr === 0;
 
-    // Validate domain event-type semantics so waterfall accounting identity is guaranteed
+    // Validate domain event-type semantics along the ledger timeline so waterfall identity is guaranteed
     if (input.event_type === 'expansion') {
-      if (existingSub.status === 'churned' || previousArr === 0) {
+      if (isChurnedAtPrior) {
         throw new CrmDomainError(
           422,
           'INVALID_REVISION_TRANSITION',
@@ -1505,7 +1926,7 @@ export async function recordSubscriptionRevision(
         );
       }
     } else if (input.event_type === 'contraction') {
-      if (existingSub.status === 'churned' || previousArr === 0) {
+      if (isChurnedAtPrior) {
         throw new CrmDomainError(
           422,
           'INVALID_REVISION_TRANSITION',
@@ -1520,11 +1941,11 @@ export async function recordSubscriptionRevision(
         );
       }
     } else if (input.event_type === 'churn') {
-      if (existingSub.status === 'churned' && previousArr === 0) {
+      if (isChurnedAtPrior) {
         throw new CrmDomainError(409, 'SUBSCRIPTION_ALREADY_CHURNED', 'Subscription is already churned');
       }
     } else if (input.event_type === 'reactivation') {
-      if (existingSub.status !== 'churned' && previousArr > 0) {
+      if (!isChurnedAtPrior) {
         throw new CrmDomainError(
           422,
           'INVALID_REVISION_TRANSITION',
@@ -1539,7 +1960,7 @@ export async function recordSubscriptionRevision(
         );
       }
     } else if (input.event_type === 'renewal') {
-      if (existingSub.status === 'churned' || previousArr === 0) {
+      if (isChurnedAtPrior) {
         throw new CrmDomainError(
           422,
           'INVALID_REVISION_TRANSITION',
@@ -1617,21 +2038,47 @@ export async function recordSubscriptionRevision(
     );
     const revision = mapRevisionRow(revRes.rows[0]!);
 
-    const nextStatus: SubscriptionStatus = input.event_type === 'churn' ? 'churned' : 'active';
-    const nextChurnedOn = input.event_type === 'churn' ? effectiveFrom : null;
-    const nextChurnReason = input.event_type === 'churn' ? (input.churn_reason_code ?? existingSub.churn_reason_code) : null;
-    const nextTermStart =
-      newTermStart ??
-      (input.event_type === 'renewal' || input.event_type === 'reactivation'
-        ? effectiveFrom
-        : existingSub.current_term_start);
-    const nextTermEnd =
-      newTermEnd ??
-      (input.event_type === 'renewal' || input.event_type === 'reactivation'
-        ? computeSubscriptionTermEnd(nextTermStart, existingSub.billing_interval)
-        : existingSub.current_term_end >= nextTermStart
-          ? existingSub.current_term_end
-          : computeSubscriptionTermEnd(nextTermStart, existingSub.billing_interval));
+    const allRevsRes = await client.query<Record<string, unknown>>(
+      `SELECT ${REVISION_SELECT_COLS}
+       FROM public.crm_subscription_revisions r
+       WHERE r.subscription_id = $1::uuid
+       ORDER BY r.revision_num ASC`,
+      [subscriptionId],
+    );
+    const allRevs = allRevsRes.rows.map(mapRevisionRow);
+    const isEffectiveNow = effectiveFrom <= asOfDate;
+    const projected = projectSubscriptionStateAsOf(allRevs, asOfDate, {
+      status: existingSub.status,
+      billing_interval: existingSub.billing_interval,
+      current_arr_cents: existingSub.current_arr_cents,
+      current_mrr_cents: existingSub.current_mrr_cents,
+      seat_count: existingSub.seat_count,
+      churn_reason_code:
+        input.event_type === 'churn'
+          ? (input.churn_reason_code ?? existingSub.churn_reason_code)
+          : isEffectiveNow
+            ? null
+            : existingSub.churn_reason_code,
+    });
+
+    const nextTermStart = isEffectiveNow
+      ? (newTermStart ??
+        (input.event_type === 'renewal' || input.event_type === 'reactivation'
+          ? effectiveFrom
+          : existingSub.current_term_start))
+      : existingSub.current_term_start;
+    const nextTermEnd = isEffectiveNow
+      ? (newTermEnd ??
+        (input.event_type === 'renewal' || input.event_type === 'reactivation'
+          ? computeSubscriptionTermEnd(nextTermStart, existingSub.billing_interval)
+          : existingSub.current_term_end >= nextTermStart
+            ? existingSub.current_term_end
+            : computeSubscriptionTermEnd(nextTermStart, existingSub.billing_interval)))
+      : existingSub.current_term_end;
+    const storedChurnReason =
+      input.event_type === 'churn' && input.churn_reason_code !== undefined
+        ? input.churn_reason_code
+        : projected.churn_reason_code;
 
     const updatedSubRes = await client.query<Record<string, unknown>>(
       `UPDATE public.crm_subscriptions
@@ -1649,20 +2096,34 @@ export async function recordSubscriptionRevision(
        RETURNING ${SUBSCRIPTION_SELECT_COLS.replace(/\bs\./g, '')}`,
       [
         subscriptionId,
-        nextStatus,
-        input.new_arr_cents,
-        input.new_mrr_cents,
-        input.seat_count !== undefined ? input.seat_count : existingSub.seat_count,
+        projected.status,
+        projected.current_arr_cents,
+        projected.current_mrr_cents,
+        projected.seat_count,
         input.source_quote_id ?? null,
         nextTermStart,
         nextTermEnd,
-        nextChurnedOn,
-        nextChurnReason,
+        projected.churned_on,
+        storedChurnReason,
       ],
     );
-    const subscription = mapSubscriptionRow(updatedSubRes.rows[0]!);
+    const updatedSub = mapSubscriptionRow(updatedSubRes.rows[0]!);
+    const subscription: ProjectedSubscriptionRecord = {
+      ...updatedSub,
+      status: projected.status,
+      current_arr_cents: projected.current_arr_cents,
+      current_mrr_cents: projected.current_mrr_cents,
+      seat_count: projected.seat_count,
+      churned_on: projected.churned_on,
+      churn_reason_code: projected.churn_reason_code,
+      scheduled_revision: projected.scheduled_revision,
+    };
 
-    await syncCompanyArrExactIfSingleCurrencyTx(client, existingSub.company_id, existingSub.currency);
+    await syncCompanyArrEffectiveTx(client, existingSub.company_id, {
+      asOfDate,
+      mode: 'exact',
+      subscriptionCurrency: existingSub.currency,
+    });
 
     await client.query(
       `INSERT INTO public.crm_audit_events
@@ -1679,6 +2140,7 @@ export async function recordSubscriptionRevision(
           revision_num: revision.revision_num,
           event_type: revision.event_type,
           effective_from: revision.effective_from,
+          scheduled_future: !isEffectiveNow,
           previous_arr_cents: revision.previous_arr_cents,
           new_arr_cents: revision.new_arr_cents,
           delta_arr_cents: revision.delta_arr_cents,
@@ -1691,6 +2153,8 @@ export async function recordSubscriptionRevision(
     return { subscription, revision, alreadyExisted: false };
   });
 }
+
+export const addSubscriptionRevision = recordSubscriptionRevision;
 
 export async function listSubscriptions(
   pool: Pool,
@@ -1705,6 +2169,7 @@ export async function listSubscriptions(
       ? Math.max(0, Math.min(3650, filter.renewingWithinDays))
       : null;
   const limit = Math.max(1, Math.min(200, Math.trunc(filter.limit ?? 50)));
+  const asOfDate = resolveAsOfDate(filter.asOfDate);
   const dealRowScope = filter.rbacScope?.dealRowScope ?? 'all';
   const companyRowScope = filter.rbacScope?.companyRowScope ?? 'all';
   const scopeActorId = filter.rbacScope?.actorId ?? ctx.actorId;
@@ -1764,36 +2229,67 @@ export async function listSubscriptions(
       )
     `;
 
+    const projectedCte = `
+      WITH projected AS (
+        SELECT
+          ${SUBSCRIPTION_SELECT_COLS},
+          c.name AS company_name,
+          CASE
+            WHEN s.status = 'paused' THEN
+              CASE WHEN eff.event_type = 'churn' THEN 'churned' ELSE 'paused' END
+            WHEN s.status = 'pending' AND s.current_arr_cents > 0 THEN
+              CASE WHEN eff.event_type = 'churn' THEN 'churned' ELSE 'pending' END
+            WHEN eff.id IS NULL THEN
+              CASE WHEN fut.id IS NOT NULL THEN 'pending' ELSE s.status END
+            WHEN eff.event_type = 'churn' THEN 'churned'
+            ELSE 'active'
+          END AS effective_status
+        FROM public.crm_subscriptions s
+        LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
+        LEFT JOIN LATERAL (
+          SELECT r.id, r.event_type
+          FROM public.crm_subscription_revisions r
+          WHERE r.subscription_id = s.id
+            AND r.effective_from <= $9::date
+          ORDER BY r.effective_from DESC, r.revision_num DESC
+          LIMIT 1
+        ) eff ON true
+        LEFT JOIN LATERAL (
+          SELECT r.id
+          FROM public.crm_subscription_revisions r
+          WHERE r.subscription_id = s.id
+            AND r.effective_from > $9::date
+          ORDER BY r.effective_from ASC, r.revision_num ASC
+          LIMIT 1
+        ) fut ON true
+        WHERE ($1::uuid IS NULL OR s.company_id = $1::uuid)
+          AND ($3::text IS NULL OR UPPER(s.currency) = $3::text)
+          ${scopeWhere}
+      )
+    `;
+
     const countRes = await client.query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt
-       FROM public.crm_subscriptions s
-       LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
-       WHERE ($1::uuid IS NULL OR s.company_id = $1::uuid)
-         AND ($2::text IS NULL OR s.status = $2::text)
-         AND ($3::text IS NULL OR UPPER(s.currency) = $3::text)
-         AND ($4::int IS NULL OR (s.status = 'active' AND s.current_term_end <= (CURRENT_DATE + ($4::int * INTERVAL '1 day'))::date))
-         ${scopeWhere}`,
-      [companyId, status, currency, renewingWithinDays, dealRowScope, companyRowScope, scopeActorId, scopeTeamIds],
+      `${projectedCte}
+       SELECT COUNT(*)::text AS cnt
+       FROM projected p
+       WHERE ($2::text IS NULL OR p.effective_status = $2::text)
+         AND ($4::int IS NULL OR (p.effective_status = 'active' AND p.current_term_end::date <= ($9::date + ($4::int * INTERVAL '1 day'))::date))`,
+      [companyId, status, currency, renewingWithinDays, dealRowScope, companyRowScope, scopeActorId, scopeTeamIds, asOfDate],
     );
     const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
 
     const rowsRes = await client.query<Record<string, unknown>>(
-      `SELECT
-         ${SUBSCRIPTION_SELECT_COLS},
-         c.name AS company_name
-       FROM public.crm_subscriptions s
-       LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
-       WHERE ($1::uuid IS NULL OR s.company_id = $1::uuid)
-         AND ($2::text IS NULL OR s.status = $2::text)
-         AND ($3::text IS NULL OR UPPER(s.currency) = $3::text)
-         AND ($4::int IS NULL OR (s.status = 'active' AND s.current_term_end <= (CURRENT_DATE + ($4::int * INTERVAL '1 day'))::date))
-         ${scopeWhere}
+      `${projectedCte}
+       SELECT p.*
+       FROM projected p
+       WHERE ($2::text IS NULL OR p.effective_status = $2::text)
+         AND ($4::int IS NULL OR (p.effective_status = 'active' AND p.current_term_end::date <= ($9::date + ($4::int * INTERVAL '1 day'))::date))
          AND (
-           $9::date IS NULL
-           OR (s.current_term_end, s.id) > ($9::date, $10::uuid)
+           $10::date IS NULL
+           OR (p.current_term_end::date, p.id) > ($10::date, $11::uuid)
          )
-       ORDER BY s.current_term_end ASC, s.id ASC
-       LIMIT $11`,
+       ORDER BY p.current_term_end::date ASC, p.id ASC
+       LIMIT $12`,
       [
         companyId,
         status,
@@ -1803,6 +2299,7 @@ export async function listSubscriptions(
         companyRowScope,
         scopeActorId,
         scopeTeamIds,
+        asOfDate,
         cursorTermEnd,
         cursorId,
         limit + 1,
@@ -1810,16 +2307,45 @@ export async function listSubscriptions(
     );
 
     const hasMore = rowsRes.rows.length > limit;
-    const page = rowsRes.rows.slice(0, limit).map((row) => ({
-      ...mapSubscriptionRow(row),
-      company_name: row.company_name ? String(row.company_name) : null,
-    }));
+    const rawPageRows = rowsRes.rows.slice(0, limit);
+    const pageIds = rawPageRows.map((row) => String(row.id));
+
+    const revisionsBySubId = new Map<string, SubscriptionRevisionRecord[]>();
+    if (pageIds.length > 0) {
+      const revsRes = await client.query<Record<string, unknown>>(
+        `SELECT ${REVISION_SELECT_COLS}
+         FROM public.crm_subscription_revisions r
+         WHERE r.subscription_id = ANY($1::uuid[])
+         ORDER BY r.subscription_id ASC, r.revision_num ASC`,
+        [pageIds],
+      );
+      for (const revRow of revsRes.rows) {
+        const rev = mapRevisionRow(revRow);
+        const list = revisionsBySubId.get(rev.subscription_id) ?? [];
+        list.push(rev);
+        revisionsBySubId.set(rev.subscription_id, list);
+      }
+    }
+
+    const page = rawPageRows.map((row) => {
+      const sub = mapSubscriptionRow(row);
+      const projected = applyProjectedStateToSubscription(
+        sub,
+        revisionsBySubId.get(sub.id) ?? [],
+        asOfDate,
+      );
+      return {
+        ...projected,
+        company_name: row.company_name ? String(row.company_name) : null,
+      };
+    });
     const last = page[page.length - 1];
     const nextCursor = hasMore && last ? `${last.current_term_end}|${last.id}` : null;
 
     return {
       subscriptions: page,
       next_cursor: nextCursor,
+      has_more: hasMore,
       total_count: totalCount,
     };
   });
@@ -1832,6 +2358,7 @@ export async function getSubscriptionWithRevisions(
   opts: GetSubscriptionOptions = {},
 ): Promise<SubscriptionWithRevisionsResult> {
   const subscriptionId = assertUuid(subscriptionIdRaw, 'subscription_id');
+  const asOfDate = resolveAsOfDate(opts.asOfDate);
   return withOrgRead(pool, ctx.orgId, async (client) => {
     const subRes = await client.query<Record<string, unknown>>(
       `SELECT
@@ -1862,15 +2389,23 @@ export async function getSubscriptionWithRevisions(
        ORDER BY r.revision_num ASC`,
       [subscriptionId],
     );
+    const revisions = revRes.rows.map(mapRevisionRow);
+    const projectedSub = applyProjectedStateToSubscription(
+      mapSubscriptionRow(subRow),
+      revisions,
+      asOfDate,
+    );
     return {
       subscription: {
-        ...mapSubscriptionRow(subRow),
+        ...projectedSub,
         company_name: subRow.company_name ? String(subRow.company_name) : null,
       },
-      revisions: revRes.rows.map(mapRevisionRow),
+      revisions,
     };
   });
 }
+
+export const getSubscription = getSubscriptionWithRevisions;
 
 export async function hasCanonicalSubscriptions(pool: Pool, ctx: ActorContext): Promise<boolean> {
   const res = await withOrgReadQuery<{ has_any: boolean }>(
@@ -2165,16 +2700,23 @@ export async function getCanonicalSaasMetrics(
 
   return withOrgRead(pool, ctx.orgId, async (client) => {
     // 1. Per-currency bookings, point-in-time ARR/MRR, waterfall, and exact cohort NDR/GRR (whole-org SQL)
+    // Explicitly excludes paused and manually held pending subscriptions from active paying ARR & customers.
     const perCurrencyRes = await client.query<RawCurrencyMetricsRow>(
-      `WITH start_snap AS (
+      `WITH eligible_subs AS (
+         SELECT s.*
+         FROM public.crm_subscriptions s
+         WHERE s.status <> 'paused'
+           AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
+       ),
+       start_snap AS (
          SELECT DISTINCT ON (r.subscription_id)
            r.subscription_id,
            s.company_id,
            UPPER(s.currency) AS currency,
-           r.new_arr_cents::bigint AS arr_cents,
-           r.new_mrr_cents::bigint AS mrr_cents
+           CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE r.new_arr_cents::bigint END AS arr_cents,
+           CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE r.new_mrr_cents::bigint END AS mrr_cents
          FROM public.crm_subscription_revisions r
-         JOIN public.crm_subscriptions s ON s.id = r.subscription_id
+         JOIN eligible_subs s ON s.id = r.subscription_id
          WHERE r.effective_from <= $1::date
          ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
        ),
@@ -2183,10 +2725,10 @@ export async function getCanonicalSaasMetrics(
            r.subscription_id,
            s.company_id,
            UPPER(s.currency) AS currency,
-           r.new_arr_cents::bigint AS arr_cents,
-           r.new_mrr_cents::bigint AS mrr_cents
+           CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE r.new_arr_cents::bigint END AS arr_cents,
+           CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE r.new_mrr_cents::bigint END AS mrr_cents
          FROM public.crm_subscription_revisions r
-         JOIN public.crm_subscriptions s ON s.id = r.subscription_id
+         JOIN eligible_subs s ON s.id = r.subscription_id
          WHERE r.effective_from <= $2::date
          ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
        ),
@@ -2197,6 +2739,7 @@ export async function getCanonicalSaasMetrics(
            r.event_type,
            r.delta_arr_cents::bigint AS delta_arr_cents
          FROM public.crm_subscription_revisions r
+         JOIN eligible_subs s ON s.id = r.subscription_id
          WHERE r.effective_from > $1::date
            AND r.effective_from <= $2::date
        ),
@@ -2330,7 +2873,7 @@ export async function getCanonicalSaasMetrics(
          UNION
          SELECT currency FROM bookings_by_ccy
          UNION
-         SELECT UPPER(currency) AS currency FROM public.crm_subscriptions WHERE status = 'active'
+         SELECT UPPER(currency) AS currency FROM eligible_subs WHERE status = 'active'
        )
        SELECT
          c.currency,
@@ -2384,6 +2927,8 @@ export async function getCanonicalSaasMetrics(
          LEFT JOIN public.crm_subscription_revisions r1
            ON r1.subscription_id = s.id AND r1.revision_num = 1
          WHERE s.started_on <= $1::date
+           AND s.status <> 'paused'
+           AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
        ),
        cohorts AS (
          SELECT
@@ -2503,7 +3048,7 @@ export async function getCanonicalSaasMetrics(
     );
     const cohorts = assembleCohortRows(cohortRes.rows);
 
-    // 3. Canonical Upcoming Renewals (all active subscriptions renewing within 90 days or overdue)
+    // 3. Canonical Upcoming Renewals (all effectively active paying subscriptions as of renewalsAnchorDate renewing within 90 days or overdue)
     const renewalsRes = await client.query<{
       subscription_id: string;
       company_id: string;
@@ -2520,6 +3065,7 @@ export async function getCanonicalSaasMetrics(
       renewal_date: string;
       auto_renew: boolean;
       days_until_renewal: number;
+      scheduled_churn_on: string | null;
       open_renewal_deal_id: string | null;
       open_renewal_deal_title: string | null;
       open_renewal_stage_slug: string | null;
@@ -2535,18 +3081,36 @@ export async function getCanonicalSaasMetrics(
          s.origin_deal_id,
          UPPER(s.currency) AS currency,
          s.billing_interval,
-         s.current_arr_cents::text AS arr_cents,
-         s.current_mrr_cents::text AS mrr_cents,
+         COALESCE(eff.new_arr_cents, s.current_arr_cents)::text AS arr_cents,
+         COALESCE(eff.new_mrr_cents, s.current_mrr_cents)::text AS mrr_cents,
          s.current_term_start::text AS current_term_start,
          s.current_term_end::text AS renewal_date,
          s.auto_renew,
          (s.current_term_end - $1::date)::int AS days_until_renewal,
+         fut_churn.effective_from::text AS scheduled_churn_on,
          open_ren.deal_id AS open_renewal_deal_id,
          open_ren.deal_title AS open_renewal_deal_title,
          open_ren.stage_slug AS open_renewal_stage_slug,
          c.updated_at AS company_updated_at
        FROM public.crm_subscriptions s
        LEFT JOIN public.crm_companies c ON c.id = s.company_id AND c.archived_at IS NULL
+       LEFT JOIN LATERAL (
+         SELECT r.id, r.event_type, r.new_arr_cents, r.new_mrr_cents
+         FROM public.crm_subscription_revisions r
+         WHERE r.subscription_id = s.id
+           AND r.effective_from <= $1::date
+         ORDER BY r.effective_from DESC, r.revision_num DESC
+         LIMIT 1
+       ) eff ON true
+       LEFT JOIN LATERAL (
+         SELECT r.effective_from
+         FROM public.crm_subscription_revisions r
+         WHERE r.subscription_id = s.id
+           AND r.effective_from > $1::date
+           AND r.event_type = 'churn'
+         ORDER BY r.effective_from ASC, r.revision_num ASC
+         LIMIT 1
+       ) fut_churn ON true
        LEFT JOIN LATERAL (
          SELECT d.id AS deal_id, d.title AS deal_title, d.stage_slug
          FROM public.crm_deals d
@@ -2561,9 +3125,13 @@ export async function getCanonicalSaasMetrics(
          ORDER BY d.close_date ASC NULLS LAST, d.id ASC
          LIMIT 1
        ) open_ren ON true
-       WHERE s.status = 'active'
+       WHERE s.status <> 'paused'
+         AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
+         AND eff.id IS NOT NULL
+         AND eff.event_type <> 'churn'
+         AND eff.new_arr_cents > 0
          AND s.current_term_end <= ($1::date + INTERVAL '90 days')::date
-       ORDER BY s.current_term_end ASC, UPPER(s.currency) ASC, s.current_arr_cents DESC, s.id ASC`,
+       ORDER BY s.current_term_end ASC, UPPER(s.currency) ASC, eff.new_arr_cents DESC, s.id ASC`,
       [renewalsAnchorDate],
     );
 
@@ -2574,6 +3142,7 @@ export async function getCanonicalSaasMetrics(
         daysUntil < 0 ? 'overdue' : daysUntil <= 30 ? '30d' : daysUntil <= 60 ? '60d' : '90d';
       const hasOpenDeal = Boolean(r.open_renewal_deal_id);
       const riskReasons: string[] = [];
+      if (r.scheduled_churn_on) riskReasons.push(`Scheduled churn on ${r.scheduled_churn_on.slice(0, 10)}`);
       if (daysUntil < 0) riskReasons.push(`Renewal date passed ${Math.abs(daysUntil)}d ago`);
       if (!r.auto_renew) riskReasons.push('Auto-renew disabled');
       if (!hasOpenDeal && daysUntil <= 45) riskReasons.push('No open renewal opportunity');
@@ -2592,7 +3161,10 @@ export async function getCanonicalSaasMetrics(
         );
       }
       const riskLevel: CanonicalUpcomingRenewalItem['risk_level'] =
-        daysUntil < 0 || (!hasOpenDeal && daysUntil <= 30) || (!r.auto_renew && daysUntil <= 30)
+        Boolean(r.scheduled_churn_on) ||
+        daysUntil < 0 ||
+        (!hasOpenDeal && daysUntil <= 30) ||
+        (!r.auto_renew && daysUntil <= 30)
           ? 'high'
           : !hasOpenDeal || !r.auto_renew || daysUntil <= 45
             ? 'medium'
@@ -2751,14 +3323,20 @@ export async function getCanonicalSaasMetrics(
              SELECT u.ccy, u.num::numeric AS mult_num, u.den::numeric AS mult_den
              FROM unnest($3::text[], $4::text[], $5::text[]) AS u(ccy, num, den)
            ),
+           eligible_subs AS (
+             SELECT s.*
+             FROM public.crm_subscriptions s
+             WHERE s.status <> 'paused'
+               AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
+           ),
            start_snap AS (
              SELECT DISTINCT ON (r.subscription_id)
                r.subscription_id,
                s.company_id,
-               ROUND((r.new_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint AS arr_cents,
-               ROUND((r.new_mrr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint AS mrr_cents
+               CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE ROUND((r.new_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint END AS arr_cents,
+               CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE ROUND((r.new_mrr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint END AS mrr_cents
              FROM public.crm_subscription_revisions r
-             JOIN public.crm_subscriptions s ON s.id = r.subscription_id
+             JOIN eligible_subs s ON s.id = r.subscription_id
              JOIN fx_tbl fx ON fx.ccy = UPPER(s.currency)
              WHERE r.effective_from <= $1::date
              ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
@@ -2767,10 +3345,10 @@ export async function getCanonicalSaasMetrics(
              SELECT DISTINCT ON (r.subscription_id)
                r.subscription_id,
                s.company_id,
-               ROUND((r.new_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint AS arr_cents,
-               ROUND((r.new_mrr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint AS mrr_cents
+               CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE ROUND((r.new_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint END AS arr_cents,
+               CASE WHEN r.event_type = 'churn' THEN 0::bigint ELSE ROUND((r.new_mrr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint END AS mrr_cents
              FROM public.crm_subscription_revisions r
-             JOIN public.crm_subscriptions s ON s.id = r.subscription_id
+             JOIN eligible_subs s ON s.id = r.subscription_id
              JOIN fx_tbl fx ON fx.ccy = UPPER(s.currency)
              WHERE r.effective_from <= $2::date
              ORDER BY r.subscription_id, r.effective_from DESC, r.revision_num DESC
@@ -2783,6 +3361,7 @@ export async function getCanonicalSaasMetrics(
                  - ROUND((r.previous_arr_cents::numeric * fx.mult_num) / fx.mult_den)::bigint
                )::bigint AS delta_arr_cents
              FROM public.crm_subscription_revisions r
+             JOIN eligible_subs s ON s.id = r.subscription_id
              JOIN fx_tbl fx ON fx.ccy = UPPER(r.currency)
              WHERE r.effective_from > $1::date
                AND r.effective_from <= $2::date
@@ -2911,6 +3490,8 @@ export async function getCanonicalSaasMetrics(
              LEFT JOIN public.crm_subscription_revisions r1
                ON r1.subscription_id = s.id AND r1.revision_num = 1
              WHERE s.started_on <= $1::date
+               AND s.status <> 'paused'
+               AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
            ),
            cohorts AS (
              SELECT
@@ -3262,9 +3843,21 @@ export async function getUncoveredLegacyRenewalData(
        SELECT DISTINCT company_id FROM public.crm_subscriptions
      ),
      canonical_active_companies AS (
-       SELECT DISTINCT company_id
-       FROM public.crm_subscriptions
-       WHERE status = 'active' AND current_arr_cents > 0
+       SELECT DISTINCT s.company_id
+       FROM public.crm_subscriptions s
+       LEFT JOIN LATERAL (
+         SELECT r.id, r.event_type, r.new_arr_cents
+         FROM public.crm_subscription_revisions r
+         WHERE r.subscription_id = s.id
+           AND r.effective_from <= CURRENT_DATE
+         ORDER BY r.effective_from DESC, r.revision_num DESC
+         LIMIT 1
+       ) eff ON true
+       WHERE s.status <> 'paused'
+         AND NOT (s.status = 'pending' AND s.current_arr_cents > 0)
+         AND eff.id IS NOT NULL
+         AND eff.event_type <> 'churn'
+         AND eff.new_arr_cents > 0
      ),
      covered_deal_ids AS (
        SELECT origin_deal_id AS id FROM public.crm_subscriptions WHERE origin_deal_id IS NOT NULL
@@ -3527,6 +4120,10 @@ export class CrmSubscriptionsRepository {
 
   getSubscriptionWithRevisions(ctx: ActorContext, subscriptionId: string, opts?: GetSubscriptionOptions) {
     return getSubscriptionWithRevisions(this.pool, ctx, subscriptionId, opts);
+  }
+
+  syncCompanyArrFromSubscriptions(ctx: ActorContext, companyId: string, opts?: SyncCompanyArrOptions) {
+    return syncCompanyArrFromSubscriptions(this.pool, ctx, companyId, opts);
   }
 
   getCanonicalSaasMetrics(ctx: ActorContext, opts: CanonicalSaasMetricsOptions) {
