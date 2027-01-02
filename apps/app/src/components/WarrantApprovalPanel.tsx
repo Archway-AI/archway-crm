@@ -328,6 +328,11 @@ export function WarrantApprovalPanel({
       : null,
   );
   const [nowMs, setNowMs] = useState<number>(() => initialNowMs ?? Date.now());
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    setHydrated(true);
+  }, []);
 
   const fetchList = async (nextStatus: WarrantFilterStatus = statusFilter) => {
     setLoadingList(true);
@@ -841,6 +846,7 @@ export function WarrantApprovalPanel({
       role="region"
       aria-label="Standalone warrant approvals"
       data-warrant-mode={mode}
+      data-hydrated={hydrated ? 'true' : 'false'}
     >
       <div
         style={{

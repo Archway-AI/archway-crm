@@ -120,8 +120,11 @@ describe('Wave 12 Zod contracts', () => {
     const schema = listAttributesSchemaSchema.parse([
       { slug: 'tier', label: 'Tier', type: 'select', required: true, options: ['A', 'B'] },
       { slug: 'arr_target', label: 'ARR Target', type: 'money', currency: 'EUR' },
+      { slug: 'deal_budget', label: 'Deal Budget', type: 'currency', currency: 'USD' },
+      { slug: 'exec_sponsor', label: 'Exec Sponsor', type: 'checkbox' },
+      { slug: 'tags_multi', label: 'Tags', type: 'multi_select', options: ['Enterprise', 'Warm'] },
     ]);
-    assert.equal(schema.length, 2);
+    assert.equal(schema.length, 5);
 
     // Select without options must fail
     assert.throws(() =>
@@ -140,7 +143,7 @@ describe('Wave 12 Zod contracts', () => {
       description: 'Enterprise target accounts',
       attributes_schema: schema,
     });
-    assert.equal(updateList.attributes_schema.length, 2);
+    assert.equal(updateList.attributes_schema.length, 5);
 
     const patchEntry = patchListEntryValuesRequestSchema.parse({
       entry_values: { tier: 'A' },
@@ -168,7 +171,10 @@ describe('Wave 12 Zod contracts', () => {
     assert.equal(snapshot.status, 'applied');
 
     const undo = undoRecordMergeRequestSchema.parse({ reason: 'Wrong account merged' });
+    assert.equal(undo.force, false);
     assert.equal(undo.force_overwrite_modified, false);
+    const forceUndo = undoRecordMergeRequestSchema.parse({ force: true });
+    assert.equal(forceUndo.force, true);
   });
 
   it('enforces subscription term dates, churn zeroing, ISO-4217 currency, and SaaS cohort shapes', () => {

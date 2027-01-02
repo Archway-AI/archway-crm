@@ -150,7 +150,14 @@ export function crmSearch(
       else if (trimmed && item.onSelect && ('keyboard shortcuts ?').includes(trimmed.toLowerCase()))
         results.push({id:item.id, label:item.label, group:'Do', onSelect:item.onSelect});
     }
-    if (!failed) link('Do','Write an email','/inbox?compose=email',undefined,'compose');
+    if (!failed) {
+      link('Do','Write an email','/inbox?compose=email',undefined,'compose');
+      link('Do','Import / Migrate CRM data','/directory/company?task=import','Multi-entity HubSpot, Salesforce, Folk, Attio & CSV migration','import migrate csv hubspot salesforce attio folk apollo migration');
+      link('Do','Review & merge duplicates','/directory/company?task=duplicates','Side-by-side duplicate merge with 1-click undo','duplicates merge dedupe undo history');
+      link('Do','Test mailbox reply routing','/governance?section=mailboxes&action=test_reply_routing','Verify outbound & inbound reply routing probes','mailbox reply probe routing email sync backfill');
+      link('Do','Manage subscriptions & ARR','/reports?tab=subscriptions','Canonical subscriptions, NDR/GRR & renewals','subscriptions arr mrr ndr grr renewals saas metrics');
+      link('Do','Add list column','/directory/lists?action=add_column','Define per-list typed custom attributes','list column custom attribute schema attio folk');
+    }
     if (!trimmed) {
       link('Do', 'Stages', '/catalog?tab=pipelines', undefined, '', 'CRM settings');
       link('Do', 'Roles', '/catalog?tab=rbac');

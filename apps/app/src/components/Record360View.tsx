@@ -71,6 +71,13 @@ import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConf
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
 import { DealOutcomeButton, DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
 import { SubscriptionsAndNdrPanel } from './SubscriptionsAndNdrPanel';
+import {
+  MultiValueChipEditor,
+  parseEmailsFromRecord,
+  parsePhonesFromRecord,
+  parseTagsFromRecord,
+  type PhoneChipItem,
+} from './MultiValueChipEditor';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -353,6 +360,38 @@ export function Record360View({
   const [proposals, setProposals] = useState<Array<{ headline: string; rationale: string; risk: string }>>([]);
   const [buildingQuote, setBuildingQuote] = useState(false);
   const [linkKind, setLinkKind] = useState('room');
+  const [chipSaving, setChipSaving] = useState(false);
+  const [chipError, setChipError] = useState<string | null>(null);
+
+  const persistChipPatch = async (patch: Record<string, unknown>) => {
+    setChipSaving(true);
+    setChipError(null);
+    try {
+      const res = await fetch(
+        `/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify(patch),
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        record?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok || !json.record) {
+        setChipError(json.error?.message ?? `Could not save update (HTTP ${res.status}).`);
+        return;
+      }
+      setRecord((prev) => ({ ...prev, ...json.record }));
+    } catch (err) {
+      setChipError(err instanceof Error ? err.message : 'Network error saving update.');
+    } finally {
+      setChipSaving(false);
+    }
+  };
   const [sharedPortal, setSharedPortal] = useState<{
     label: string; url: string; copied: boolean; copyFailed?: boolean; quote: boolean; expires?: string; quoteId?: string;
   } | null>(null);
@@ -2035,6 +2074,47 @@ export function Record360View({
                 <dt>May we email?</dt><dd>{consentKey === 'granted' ? <span className="crm-result-ok">Allowed</span> : formatHumanLabel(consentRaw, 'Not known')}</dd>
                 <dt>Came from</dt><dd>{formatHumanLabel(String(record.origin_bucket ?? (record.custom_fields as Record<string,unknown>)?.origin_bucket ?? record.source ?? ''),'Not known')}</dd>
               </dl>
+              <div style={{ display: 'grid', gap: '0.625rem', marginTop: '0.75rem' }}>
+                <MultiValueChipEditor
+                  mode="emails"
+                  label="Emails"
+                  emails={parseEmailsFromRecord(record.primary_email_norm, record.emails_json).emails}
+                  primaryEmail={parseEmailsFromRecord(record.primary_email_norm, record.emails_json).primary}
+                  consentWithdrawn={consentKey === 'withdrawn'}
+                  disabled={chipSaving}
+                  error={chipError}
+                  onChange={({ primaryEmail, emails }) => {
+                    void persistChipPatch({
+                      primary_email_norm: primaryEmail,
+                      emails_json: emails,
+                    });
+                  }}
+                />
+                <MultiValueChipEditor
+                  mode="phones"
+                  label="Phones"
+                  phones={parsePhonesFromRecord(record.phones_json, personPhoneValue)}
+                  disabled={chipSaving}
+                  onChange={(nextPhones: PhoneChipItem[]) => {
+                    void persistChipPatch({ phones_json: nextPhones });
+                  }}
+                />
+                <MultiValueChipEditor
+                  mode="tags"
+                  label="Tags"
+                  tags={parseTagsFromRecord(record.custom_fields)}
+                  disabled={chipSaving}
+                  onChange={(nextTags) => {
+                    const prevCf =
+                      record.custom_fields && typeof record.custom_fields === 'object' && !Array.isArray(record.custom_fields)
+                        ? (record.custom_fields as Record<string, unknown>)
+                        : {};
+                    void persistChipPatch({
+                      custom_fields: { ...prevCf, tags: nextTags },
+                    });
+                  }}
+                />
+              </div>
             </section>
             <section className="crm-card">
               <div className="crm-section-head"><h2>How warm</h2>
@@ -2078,6 +2158,26 @@ export function Record360View({
                     </div>
                   ))}
               </dl>
+              {slug !== 'person' && !isCustom && (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <MultiValueChipEditor
+                    mode="tags"
+                    label="Tags"
+                    tags={parseTagsFromRecord(record.custom_fields)}
+                    disabled={chipSaving}
+                    error={chipError}
+                    onChange={(nextTags) => {
+                      const prevCf =
+                        record.custom_fields && typeof record.custom_fields === 'object' && !Array.isArray(record.custom_fields)
+                          ? (record.custom_fields as Record<string, unknown>)
+                          : {};
+                      void persistChipPatch({
+                        custom_fields: { ...prevCf, tags: nextTags },
+                      });
+                    }}
+                  />
+                </div>
+              )}
               <Disclosure summary="For developers">Record ID · {recordId}</Disclosure>
             </section>
           )}

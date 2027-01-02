@@ -6,9 +6,10 @@ import { DirectoryTask } from './DirectoryTask';
 import { CrmSelect } from './CrmSelect';
 import { useDraftNavigation } from '@/lib/draft-navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, History, RotateCcw } from 'lucide-react';
 import { formatCurrencyCents, formatShortDate, formatHumanLabel, recordOwnerLabel } from '@/lib/format';
 import { Disclosure, Button, EmptyState, DataTable, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@archwayai/ui/ui';
+import { executeUndoMerge } from './MergeHistoryDrawer';
 
 export interface DuplicateCandidatePair {
   object_slug: string;
@@ -67,11 +68,15 @@ export function DuplicateMergeDialog({
   objectSlug,
   onClose,
   onMerged,
+  onUndone,
+  onOpenHistory,
 }: {
   open: boolean;
   objectSlug: string;
   onClose: () => void;
-  onMerged: (winnerId: string, loserId: string, winningFields: Record<string, unknown>) => void;
+  onMerged: (winnerId: string, loserId: string, winningFields: Record<string, unknown>, mergeId?: string) => void;
+  onUndone?: (mergeId: string) => void;
+  onOpenHistory?: () => void;
 }) {
   const access = useDirectoryAccess();
   const [candidates, setCandidates] = useState<DuplicateCandidatePair[]>([]);
@@ -83,6 +88,14 @@ export function DuplicateMergeDialog({
   const [reviewMerge, setReviewMerge] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [mergedCount, setMergedCount] = useState(0);
+  const [lastMerge, setLastMerge] = useState<{
+    mergeId: string;
+    winnerLabel: string;
+    loserLabel: string;
+  } | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [undoConflict, setUndoConflict] = useState<string | null>(null);
+  const [undoNotice, setUndoNotice] = useState<string | null>(null);
 
   const fields = objectSlug === 'company' ? COMPANY_FIELDS : PERSON_FIELDS;
 
@@ -115,6 +128,9 @@ export function DuplicateMergeDialog({
   useEffect(() => {
     if (!open) return;
     setMergedCount(0);
+    setLastMerge(null);
+    setUndoConflict(null);
+    setUndoNotice(null);
     void loadCandidates();
   }, [open, loadCandidates]);
 
@@ -178,7 +194,15 @@ export function DuplicateMergeDialog({
           ...(Object.keys(winningFields).length > 0 ? { winning_fields: winningFields } : {}),
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; winnerId?: string; loserId?: string; redirectRecorded?: boolean; error?: { message?: string } };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        merge_id?: string;
+        undoable?: boolean;
+        winnerId?: string;
+        loserId?: string;
+        redirectRecorded?: boolean;
+        error?: { message?: string };
+      };
       if (!res.ok || !json.ok || json.winnerId !== winnerId || json.loserId !== loserId || !json.redirectRecorded) {
         setErrorMsg(json.error?.message ?? `Merge failed (${res.status}).`);
         return;
@@ -187,9 +211,19 @@ export function DuplicateMergeDialog({
       const displayFields = 'owner_id' in winningFields
         ? { ...winningFields, owner_name: loserRec.owner_name ?? null }
         : winningFields;
-      onMerged(winnerId, loserId, displayFields);
+      const mergeId = typeof json.merge_id === 'string' ? json.merge_id : undefined;
+      onMerged(winnerId, loserId, displayFields, mergeId);
       setReviewMerge(false);
       setMergedCount((c) => c + 1);
+      setUndoConflict(null);
+      setUndoNotice(null);
+      if (mergeId) {
+        setLastMerge({
+          mergeId,
+          winnerLabel: recordLabel(objectSlug, winnerRec),
+          loserLabel: recordLabel(objectSlug, loserRec),
+        });
+      }
       setChanged(false);
       setCandidates(prev => prev.filter(pair => String(pair.winner.id) !== loserId && String(pair.loser.id) !== loserId)
         .map(pair => ({
@@ -229,13 +263,113 @@ export function DuplicateMergeDialog({
     setSelectedIdx(idx);
     setSwapped(false);
   }
+  const handleQuickUndo = async (force = false) => {
+    if (!lastMerge || undoBusy) return;
+    setUndoBusy(true);
+    setErrorMsg(null);
+    if (!force) setUndoConflict(null);
+    const out = await executeUndoMerge(lastMerge.mergeId, { force });
+    setUndoBusy(false);
+    if (out.conflict) {
+      setUndoConflict(
+        out.error ?? 'Kept record was modified after the merge. Use Force undo to restore both records.',
+      );
+      return;
+    }
+    if (!out.ok) {
+      setErrorMsg(out.error ?? 'Could not undo merge.');
+      return;
+    }
+    const undoneId = lastMerge.mergeId;
+    setLastMerge(null);
+    setUndoConflict(null);
+    setUndoNotice('Merge undone. Both records were restored while preserving withdrawn consent and suppressions.');
+    onUndone?.(undoneId);
+    void loadCandidates();
+  };
+
   return (
     <DirectoryTask objectSlug={objectSlug} title={'Possible duplicates'} busy={merging} onClose={close}
-      actions={<Button variant="secondary" onClick={() => { if (leave()) void loadCandidates(); }} disabled={merging || loading}>Look again</Button>}>
+      actions={
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+          {onOpenHistory && (
+            <Button variant="secondary" onClick={onOpenHistory} disabled={merging}>
+              <History size={13} /> Merge history
+            </Button>
+          )}
+          <Button variant="secondary" onClick={() => { if (leave()) void loadCandidates(); }} disabled={merging || loading}>Look again</Button>
+        </div>
+      }>
         <span className="crm-dim">The one you keep gets the history and links of both. The other record is archived.</span>
         <div style={{ display: 'grid', gap: '0.875rem', gridTemplateColumns: 'minmax(0,1fr)' }}>
-          {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
-          {mergedCount > 0 && (
+          {errorMsg && <div className="crm-gate-callout" role="alert">{errorMsg}</div>}
+          {undoNotice && (
+            <div
+              className="crm-subtle-banner"
+              role="status"
+              style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+            >
+              {undoNotice}
+            </div>
+          )}
+          {lastMerge && (
+            <div
+              className="crm-subtle-banner"
+              role="status"
+              style={{
+                backgroundColor: 'var(--ds-success-soft)',
+                color: 'var(--ds-success)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                <CheckCircle2 size={14} /> Merged — {lastMerge.loserLabel} into {lastMerge.winnerLabel}.
+              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={undoBusy}
+                  onClick={() => void handleQuickUndo(false)}
+                >
+                  <RotateCcw size={13} /> {undoBusy ? 'Undoing…' : 'Undo'}
+                </Button>
+                {onOpenHistory && (
+                  <Button type="button" variant="ghost" size="sm" onClick={onOpenHistory}>
+                    History
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+          {undoConflict && lastMerge && (
+            <div className="crm-gate-callout" role="alert" style={{ display: 'grid', gap: '0.5rem' }}>
+              <span>{undoConflict}</span>
+              <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>
+                Withdrawn email consent and email suppressions are preserved on undo.
+              </span>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  disabled={undoBusy}
+                  onClick={() => void handleQuickUndo(true)}
+                >
+                  {undoBusy ? 'Forcing undo…' : 'Force undo'}
+                </Button>
+                <Button type="button" variant="secondary" size="sm" onClick={() => setUndoConflict(null)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+          {mergedCount > 0 && !lastMerge && (
             <div
               className="crm-subtle-banner"
               style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
@@ -357,7 +491,7 @@ export function DuplicateMergeDialog({
                       </button>
           )}
           <div style={{ display: 'flex', alignItems: 'center', flexWrap:'wrap', gap: '0.5rem' }}>
-            <span className="text-[13px] text-ds-muted">This merge cannot be undone.</span>
+            <span className="text-[13px] text-ds-muted">Reversible merge with 1-click undo snapshot.</span>
             <button type="button" className="crm-btn crm-btn-sm" onClick={skipPair} disabled={merging || loading}>
               {activePair ? 'Not now' : 'Close'}
             </button>
@@ -383,7 +517,7 @@ export function DuplicateMergeDialog({
             {access.recovery}
             <DialogTitle> {winnerRec && loserRec ? `Merge ${recordLabel(objectSlug, loserRec)} into ${recordLabel(objectSlug, winnerRec)}?` : 'Merge these records?'}</DialogTitle>
             <DialogDescription>
-              {winnerRec ? recordLabel(objectSlug, winnerRec) : 'The record you keep'} keeps the history and links. The other record is archived. This merge cannot be undone.
+              {winnerRec ? recordLabel(objectSlug, winnerRec) : 'The record you keep'} keeps the history and links. The other record is archived, and a full snapshot is saved so you can undo this merge in one click.
             </DialogDescription>
             {matchEvidence}
             {winnerRec && loserRec && <dl className="crm-plain-facts">
