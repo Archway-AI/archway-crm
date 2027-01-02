@@ -11,11 +11,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   assertSafePrebuiltWasmUrl,
+  DEFAULT_STABLE_WASM_RELEASE_TAG,
   ensureKernelWasm,
   getCargoBuildArgs,
   getLatestRustInputMtimeMs,
   inspectWasmArtifact,
   parseSha256Sums,
+  resolvePrebuiltWasmUrls,
 } from '../scripts/build.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -507,5 +509,46 @@ describe('packages/kernel-wasm/scripts/build.mjs', () => {
     assert.equal(assertSafePrebuiltWasmUrl('http://127.0.0.1:8080/crm_kernel.wasm').hostname, '127.0.0.1');
     assert.equal(assertSafePrebuiltWasmUrl('http://localhost:8080/crm_kernel.wasm').hostname, 'localhost');
     assert.equal(assertSafePrebuiltWasmUrl('http://[::1]:8080/crm_kernel.wasm').hostname, '[::1]');
+  });
+
+  it('defaults prebuilt WASM release URL to latest published stable tag (v2.6.1) and honors CRM_WASM_RELEASE_TAG / ARCHWAY_RELEASE_TAG overrides', () => {
+    // Default without env overrides must pin to the published stable release tag, not untagged candidate package.json version
+    const def = resolvePrebuiltWasmUrls({ env: {} });
+    assert.equal(def.releaseTag, DEFAULT_STABLE_WASM_RELEASE_TAG);
+    assert.equal(def.releaseTag, 'v2.6.1');
+    assert.equal(
+      def.wasmUrl,
+      'https://github.com/Archway-AI/archway-crm/releases/download/v2.6.1/crm_kernel.wasm',
+    );
+    assert.equal(
+      def.checksumsUrl,
+      'https://github.com/Archway-AI/archway-crm/releases/download/v2.6.1/SHA256SUMS.txt',
+    );
+
+    // ARCHWAY_RELEASE_TAG allows opting into release candidate v2.7.0 (with or without leading v)
+    const viaArchwayTag = resolvePrebuiltWasmUrls({ env: { ARCHWAY_RELEASE_TAG: '2.7.0' } });
+    assert.equal(viaArchwayTag.releaseTag, 'v2.7.0');
+    assert.equal(
+      viaArchwayTag.wasmUrl,
+      'https://github.com/Archway-AI/archway-crm/releases/download/v2.7.0/crm_kernel.wasm',
+    );
+
+    // CRM_WASM_RELEASE_TAG takes precedence over ARCHWAY_RELEASE_TAG
+    const viaWasmTag = resolvePrebuiltWasmUrls({
+      env: { ARCHWAY_RELEASE_TAG: 'v2.7.0', CRM_WASM_RELEASE_TAG: 'v2.7.1-rc1' },
+    });
+    assert.equal(viaWasmTag.releaseTag, 'v2.7.1-rc1');
+    assert.equal(
+      viaWasmTag.wasmUrl,
+      'https://github.com/Archway-AI/archway-crm/releases/download/v2.7.1-rc1/crm_kernel.wasm',
+    );
+
+    // Reject path traversal or invalid release tags
+    for (const badTag of ['../evil', 'v2.7.0/extra', 'v2.7.0?x=1']) {
+      assert.throws(
+        () => resolvePrebuiltWasmUrls({ env: { CRM_WASM_RELEASE_TAG: badTag } }),
+        /Invalid CRM_WASM_RELEASE_TAG/,
+      );
+    }
   });
 });

@@ -5,11 +5,11 @@
 #
 # GHCR prerequisite:
 #   Pulling requires `ghcr.io/archway-ai/crm-{api,worker,app,portals}` to be published
-#   for the selected `CRM_IMAGE_TAG` and set to Public on GHCR (or authenticated via
-#   `docker login ghcr.io`). Defaults to `CRM_IMAGE_TAG=2.7.0` (unprefixed SemVer,
-#   matching .github/workflows/release-images.yml and docs/LAUNCH-KIT.md); override
-#   `CRM_IMAGE_TAG` if pinning another published tag (for example `2.7`, `latest`, or
-#   `sha-<short>`).
+#   for the selected `CRM_IMAGE_TAG` (or `ARCHWAY_IMAGE_TAG`) and set to Public on GHCR
+#   (or authenticated via `docker login ghcr.io`). Defaults to `2.6.1`, the latest
+#   published stable release (unprefixed SemVer matching .github/workflows/release-images.yml).
+#   Override `CRM_IMAGE_TAG` or `ARCHWAY_IMAGE_TAG` to test a release candidate or
+#   another published tag (for example `CRM_IMAGE_TAG=2.7.0`, `latest`, or `sha-<short>`).
 #
 # Password format requirement for manual `.env` files:
 #   `POSTGRES_ADMIN_PASSWORD` and `CRM_APP_PASSWORD` are interpolated into PostgreSQL
@@ -68,7 +68,7 @@ services:
   # (NOSUPERUSER NOBYPASSRLS), then idempotently initializes the starter schema and
   # default sales pipeline (or seeds b2b-core demo records when CRM_SEED_DEMO_RECORDS=1).
   db-init:
-    image: ghcr.io/archway-ai/crm-api:${CRM_IMAGE_TAG:-2.7.0}
+    image: ghcr.io/archway-ai/crm-api:${CRM_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-2.6.1}}
     restart: "no"
     depends_on:
       postgres:
@@ -102,7 +102,7 @@ services:
       disable: true
 
   crm-api:
-    image: ghcr.io/archway-ai/crm-api:${CRM_IMAGE_TAG:-2.7.0}
+    image: ghcr.io/archway-ai/crm-api:${CRM_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-2.6.1}}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -171,7 +171,7 @@ services:
       - "127.0.0.1:4201:4201"
 
   crm-worker:
-    image: ghcr.io/archway-ai/crm-worker:${CRM_IMAGE_TAG:-2.7.0}
+    image: ghcr.io/archway-ai/crm-worker:${CRM_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-2.6.1}}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -226,7 +226,7 @@ services:
       CRM_SLACK_WEBHOOK_URL: ${CRM_SLACK_WEBHOOK_URL:-}
 
   crm-app:
-    image: ghcr.io/archway-ai/crm-app:${CRM_IMAGE_TAG:-2.7.0}
+    image: ghcr.io/archway-ai/crm-app:${CRM_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-2.6.1}}
     restart: unless-stopped
     depends_on:
       crm-api:
@@ -251,7 +251,7 @@ services:
       - "127.0.0.1:3020:3020"
 
   crm-portals:
-    image: ghcr.io/archway-ai/crm-portals:${CRM_IMAGE_TAG:-2.7.0}
+    image: ghcr.io/archway-ai/crm-portals:${CRM_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-2.6.1}}
     restart: unless-stopped
     depends_on:
       crm-api:

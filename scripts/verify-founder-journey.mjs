@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Production-backed 68-Journey Founder Acceptance Suite for Archway CRM.
+ * Production-backed 74-Journey Founder Acceptance Suite for Archway CRM.
  *
- * Runs all 68 founder & production-readiness journeys (1-12 core day-one flows,
+ * Runs all 74 founder & production-readiness journeys (1-12 core day-one flows,
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
  * in Journey 26 covering 11/11 core tables, 28-33 Astra Round 3 P0 & Section 5
  * hardening proofs, 34-38 Astra Round 4 P0 & Section 5 hardening proofs,
@@ -36,7 +36,13 @@
  * explicit zero-inferred row accounting + chunk integrity/chunk_limit resume/Folk
  * list dry-run/staged CSV purge, effective-dated subscription rollover + single
  * canonical model + 51-row pagination, and historical mailbox recency + M365 410
- * recovery & bounded backfill isolation)
+ * recovery & bounded backfill isolation, and 69-74 Astra Round 11 Wave 15A-15B
+ * adversarial state-transition proofs covering SES ambiguous delivery uncertain
+ * reconciliation, Migration v2 state-machine immutability/locking, task source
+ * identity + historical timestamps + byte-bounded chunking, contact email-identity
+ * rollback + sticky consent, commercial deal-merge safety + concurrent quote
+ * acceptance + custom-record index sync, and Gmail mid-page backfill budget +
+ * multi-subscription Customer-Cohort NRR vs Subscription Retention)
  * against real PostgreSQL 18
  * (least-privilege NOSUPERUSER
  * NOBYPASSRLS role, FORCE ROW LEVEL SECURITY) through live loopback HTTP TCP
@@ -79,8 +85,15 @@ import { fileURLToPath } from 'node:url';
 import {
   calculateQuotePricing,
   classifyIncumbentStage,
+  DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+  MAX_MIGRATION_V2_CHUNK_CSV_BYTES,
+  migrationV2ChunkUploadSchema,
+  migrationV2CommitResponseSchema,
+  migrationV2PlanResponseSchema,
+  migrationV2RollbackResponseSchema,
   parseCanonicalMoney,
   parseCsvRecords,
+  splitCsvIntoChunks,
 } from '../packages/contracts/dist/index.js';
 import {
   applyCrmMigrations,
@@ -95,6 +108,7 @@ import {
   createSubscription,
   CrmBuyerEffectOutboxRepository,
   CrmEnterpriseRepository,
+  CrmMailboxBackfillRepository,
   CrmPhase2Repository,
   CrmRepository,
   CrmRestIdempotencyRepository,
@@ -116,6 +130,7 @@ import {
   loadApolloEnrichTargets,
   markOutboundMailIntentAccepted,
   mergeApolloEnrichmentResults,
+  mergeRecordsReversible,
   projectSubscriptionStateAsOf,
   reconcileDueSubscriptionsAndCompanyArr,
   reconsentEmailSuppression,
@@ -123,7 +138,9 @@ import {
   recordSubscriptionRevision,
   repairDealIntegrity,
   reserveMailboxDailySendSlot,
+  resolvePeopleByEmailIdentitiesTx,
   syncCompanyArrFromSubscriptions,
+  undoRecordMerge,
   upsertApolloSearchProspects,
   withOrgRead,
   withOrgReadQuery,
@@ -15418,6 +15435,1001 @@ async function main() {
       assert.equal(Number(bfRowAfter.pages_processed), 2);
 
       return 'historical recency exact (2025-01-02 untouched, 2027-01-01 preserved, failed ignored, replay converged), M365 410 deferred cadence->recovered, backfill yielded at 2000ms budget';
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 69: Wave 15B (P0-1) Outbound SES Ambiguous Failure -> 409
+    // EMAIL_DELIVERY_UNCERTAIN Across Restart -> Operator release-for-retry
+    // -------------------------------------------------------------------------
+    await runJourney(69, 'Wave 15B P0-1 SES ambiguous failure -> 409 EMAIL_DELIVERY_UNCERTAIN across restart -> release-for-retry', async () => {
+      const j69Org = `org_j69_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j69Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j69Repo = new CrmRepository(appPool);
+
+      let transportCalls = 0;
+      let transportMode = 'lost_response';
+      const sesTransport = {
+        provider: 'ses',
+        supportsProviderIdempotency: false,
+        async send(msg) {
+          transportCalls += 1;
+          if (transportMode === 'lost_response') {
+            throw new Error('socket hang up after SES accepted compose request');
+          }
+          return {
+            provider: 'ses',
+            messageId: `ses_j69_${transportCalls}_${String(msg.idempotencyKey ?? 'k').slice(0, 8)}`,
+            replyTo: msg.replyTo ?? null,
+          };
+        },
+      };
+
+      const startSesServer = () =>
+        startLoopbackAppServer(
+          createCrmApp({
+            ...appConfigBase,
+            repo: j69Repo,
+            mail: sesTransport,
+            mailFrom: 'sales@j69-ses.example',
+            replyToDomain: 'inbound.j69-ses.example',
+          }).app,
+        );
+
+      let srv1 = await startSesServer();
+      let srv2 = null;
+      activeExtraServers.add(srv1);
+
+      try {
+        const http1 = createHttpCaller(srv1.baseUrl);
+        const person = (
+          await http1('POST', '/v1/objects/person/records', {
+            orgId: j69Org,
+            body: { first_name: 'Elena', last_name: 'Vance', primary_email_norm: 'elena@j69-buyer.example' },
+          })
+        ).json.record;
+        const composePath = `/v1/objects/person/records/${person.id}/compose-email`;
+        const emailBody = {
+          to_email: 'elena@j69-buyer.example',
+          subject: 'MSA Final Draft',
+          text: 'Sharing final agreement for review.',
+        };
+
+        // 1. Initial ambiguous SES lost-response failure transitions intent to delivery_uncertain
+        const idemKey = `idem-j69-ses-${randomUUID()}`;
+        const intentKey = `compose:${idemKey}`;
+        const res1 = await http1('POST', composePath, {
+          orgId: j69Org,
+          body: emailBody,
+          extraHeaders: { 'idempotency-key': idemKey },
+        });
+        assert.equal(res1.status, 502);
+        assert.equal(res1.json.error.code, 'EMAIL_DELIVERY_UNCERTAIN');
+        assert.equal(transportCalls, 1);
+
+        const intentAfterFail = await getOutboundMailIntent({ pool: appPool, orgId: j69Org }, intentKey);
+        assert.equal(intentAfterFail?.state, 'delivery_uncertain');
+
+        // 2. Same-process retry with identical Idempotency-Key -> 409 EMAIL_DELIVERY_UNCERTAIN, transportCalls stays 1
+        transportMode = 'ok';
+        const res2 = await http1('POST', composePath, {
+          orgId: j69Org,
+          body: emailBody,
+          extraHeaders: { 'idempotency-key': idemKey },
+        });
+        assert.equal(res2.status, 409);
+        assert.equal(res2.json.error.code, 'EMAIL_DELIVERY_UNCERTAIN');
+        assert.equal(res2.json.error.details.intent_key, intentKey);
+        assert.equal(transportCalls, 1);
+
+        // 3. Simulated restart (stop srv1, boot fresh srv2) -> STILL 409 EMAIL_DELIVERY_UNCERTAIN, transportCalls stays 1
+        await srv1.close();
+        activeExtraServers.delete(srv1);
+        srv1 = null;
+
+        srv2 = await startSesServer();
+        activeExtraServers.add(srv2);
+        const http2 = createHttpCaller(srv2.baseUrl);
+
+        const res3 = await http2('POST', composePath, {
+          orgId: j69Org,
+          body: emailBody,
+          extraHeaders: { 'idempotency-key': idemKey },
+        });
+        assert.equal(res3.status, 409);
+        assert.equal(res3.json.error.code, 'EMAIL_DELIVERY_UNCERTAIN');
+        assert.equal(transportCalls, 1);
+
+        // 4. Surfaces in GET /v1/ops/delivery-health
+        const health = await http2('GET', '/v1/ops/delivery-health', { orgId: j69Org });
+        assert.equal(health.status, 200);
+        assert.equal(health.json.summary.uncertain_outbound_mail_intents_count, 1);
+        assert.ok(health.json.uncertain_outbound_mail_intents.some((i) => i.intent_key === intentKey));
+
+        // 5. Operator release-for-retry unlocks retry cleanly -> subsequent retry dispatches once
+        const release = await http2(
+          'POST',
+          `/v1/ops/delivery-health/outbound-mail/${encodeURIComponent(intentKey)}/release-for-retry`,
+          { orgId: j69Org, body: { reason: 'Verified in SES logs that send did not deliver' } },
+        );
+        assert.equal(release.status, 200, JSON.stringify(release.json));
+        assert.equal(release.json.intent.state, 'failed');
+
+        const retryOk = await http2('POST', composePath, {
+          orgId: j69Org,
+          body: emailBody,
+          extraHeaders: { 'idempotency-key': idemKey },
+        });
+        assert.equal(retryOk.status, 201, JSON.stringify(retryOk.json));
+        assert.equal(transportCalls, 2);
+
+        return 'SES lost-response->502/delivery_uncertain, same+restart retries->409 EMAIL_DELIVERY_UNCERTAIN (transportCalls=1), delivery-health surfaced, release-for-retry->201 dispatch (transportCalls=2)';
+      } finally {
+        if (srv1) {
+          await srv1.close();
+          activeExtraServers.delete(srv1);
+        }
+        if (srv2) {
+          await srv2.close();
+          activeExtraServers.delete(srv2);
+        }
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 70: Wave 15A (P0-2) Migration v2 State-Machine Adversarial
+    // Sequence (3 Chunks, Immutable Committed Chunk, Partial Replan, Locked Job)
+    // -------------------------------------------------------------------------
+    await runJourney(70, 'Wave 15A P0-2 Migration v2 state-machine adversarial sequence (3 chunks, immutability, partial replan, locked job)', async () => {
+      const j70Org = `org_j70_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j70Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j70Repo = new CrmRepository(appPool);
+      const j70Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j70Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j70Srv);
+      const j70Http = createHttpCaller(j70Srv.baseUrl);
+
+      const stageJ70Chunk = (jobId, entityType, chunkIndex, csv, extra = {}) =>
+        j70Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, {
+          orgId: j70Org,
+          body: {
+            entity_type: entityType,
+            chunk_index: chunkIndex,
+            file_sha256: createHash('sha256').update(csv, 'utf8').digest('hex'),
+            row_start: extra.row_start ?? chunkIndex,
+            row_count: Math.max(0, csv.trim().split('\n').length - 1),
+            total_chunks: extra.total_chunks ?? 3,
+            expected_rows: extra.expected_rows ?? 3,
+            payload_csv: csv,
+          },
+        });
+
+      try {
+        const jobId = (
+          await j70Http('POST', '/v1/migrations/jobs', {
+            orgId: j70Org,
+            body: { source: 'hubspot', options: { dedupe_strategy: 'update' } },
+          })
+        ).json.job.id;
+
+        const c0Csv = 'Record ID,Name,Domain\nj70_c0,Chunk0 Corp,j70-c0.example\n';
+        const c1Csv = 'Record ID,Name,Domain\nj70_c1,Chunk1 Corp,j70-c1.example\n';
+        const c2Csv = 'Record ID,Name,Domain\nj70_c2,Chunk2 Corp,j70-c2.example\n';
+
+        assert.equal((await stageJ70Chunk(jobId, 'company', 0, c0Csv)).status, 201);
+        assert.equal((await stageJ70Chunk(jobId, 'company', 1, c1Csv)).status, 201);
+        assert.equal((await stageJ70Chunk(jobId, 'company', 2, c2Csv)).status, 201);
+
+        const initialPlan = await j70Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j70Org, body: {} });
+        assert.equal(initialPlan.status, 200);
+        const parsedPlan = migrationV2PlanResponseSchema.parse(initialPlan.json.plan);
+        assert.equal(parsedPlan.staged_chunks, 3);
+        assert.equal(parsedPlan.would_create.company, 3);
+
+        // Commit chunk 0 only -> partial
+        const commit0 = await j70Http('POST', `/v1/migrations/jobs/${jobId}/commit`, {
+          orgId: j70Org,
+          body: { chunk_limit: 1, expected_plan_sha256: parsedPlan.plan_sha256 },
+        });
+        assert.equal(commit0.status, 200, JSON.stringify(commit0.json));
+        const parsedCommit0 = migrationV2CommitResponseSchema.parse({
+          job: commit0.json.job,
+          reconciliation: commit0.json.reconciliation,
+          committed_chunks: commit0.json.committed_chunks,
+          remaining_chunks: commit0.json.remaining_chunks,
+        });
+        assert.equal(parsedCommit0.job.status, 'partial');
+        assert.equal(parsedCommit0.committed_chunks, 1);
+        assert.equal(parsedCommit0.remaining_chunks, 2);
+        assert.equal(parsedCommit0.reconciliation.totals_by_entity.company.unaccounted, 0);
+
+        // Identical chunk 0 replay returns committed receipt idempotently
+        const replay0 = await stageJ70Chunk(jobId, 'company', 0, c0Csv);
+        assert.equal(replay0.status, 201);
+        assert.equal(replay0.json.chunk.status, 'committed');
+        assert.ok(replay0.json.chunk.committed_at);
+        assert.equal(replay0.json.job.status, 'partial');
+
+        // Modified chunk 0 rejects with 409 COMMITTED_CHUNK_IMMUTABLE
+        const mutated0 = await stageJ70Chunk(
+          jobId,
+          'company',
+          0,
+          'Record ID,Name,Domain\nj70_c0,MUTATED Corp,j70-c0.example\n',
+        );
+        assert.equal(mutated0.status, 409);
+        assert.equal(mutated0.json.error.code, 'COMMITTED_CHUNK_IMMUTABLE');
+
+        // Replanning remaining pending chunks preserves status = 'partial'
+        const replanPending = await j70Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j70Org, body: {} });
+        assert.equal(replanPending.status, 200, JSON.stringify(replanPending.json));
+        const parsedReplan = migrationV2PlanResponseSchema.parse(replanPending.json.plan);
+        assert.equal(parsedReplan.status, 'partial');
+        assert.equal(parsedReplan.staged_chunks, 2);
+        assert.equal(parsedReplan.would_create.company, 2);
+
+        // Rollback from partial succeeds cleanly
+        const rollback = await j70Http('POST', `/v1/migrations/jobs/${jobId}/rollback`, {
+          orgId: j70Org,
+          body: { reason: 'Abort partial adversarial sequence' },
+        });
+        assert.equal(rollback.status, 200, JSON.stringify(rollback.json));
+        const parsedRb = migrationV2RollbackResponseSchema.parse(rollback.json.rollback);
+        assert.equal(parsedRb.status, 'rolled_back');
+        assert.equal(parsedRb.reverted_created, 1);
+
+        // Calling /plan on rolled_back job rejects 409 MIGRATION_JOB_LOCKED
+        const planLocked = await j70Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j70Org, body: {} });
+        assert.equal(planLocked.status, 409, JSON.stringify(planLocked.json));
+        assert.equal(planLocked.json.error.code, 'MIGRATION_JOB_LOCKED');
+
+        // Reconciliation reports 0 unaccounted rows
+        const rec = await j70Http('GET', `/v1/migrations/jobs/${jobId}/reconciliation`, { orgId: j70Org });
+        assert.equal(rec.status, 200);
+        const totalUnaccounted = Object.values(rec.json.reconciliation.totals_by_entity ?? {}).reduce(
+          (sum, row) => sum + Number(row?.unaccounted ?? 0),
+          0,
+        );
+        assert.equal(totalUnaccounted, 0);
+
+        return '3 chunks -> commit 0 (partial) -> identical replay idempotent -> modified 409 COMMITTED_CHUNK_IMMUTABLE -> replan stayed partial -> rollback -> /plan 409 MIGRATION_JOB_LOCKED, 0 unaccounted';
+      } finally {
+        await j70Srv.close();
+        activeExtraServers.delete(j70Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 71: Wave 15A (P0-3 + P1-5) Task Source-Identity Parity,
+    // Historical Timestamps, Descriptions & Byte-Aware Chunking (500 x 9k)
+    // -------------------------------------------------------------------------
+    await runJourney(71, 'Wave 15A P0-3+P1-5 task source-identity parity, historical timestamps & 500x9k byte-aware chunking', async () => {
+      const j71Org = `org_j71_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j71Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j71Repo = new CrmRepository(appPool);
+      const j71Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j71Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j71Srv);
+      const j71Http = createHttpCaller(j71Srv.baseUrl);
+
+      const stageJ71Chunk = (jobId, entityType, chunkIndex, csv, extra = {}) =>
+        j71Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, {
+          orgId: j71Org,
+          body: {
+            entity_type: entityType,
+            chunk_index: chunkIndex,
+            file_sha256: createHash('sha256').update(csv, 'utf8').digest('hex'),
+            row_start: extra.row_start ?? 0,
+            row_count: extra.row_count ?? Math.max(0, csv.trim().split('\n').length - 1),
+            ...(extra.total_chunks !== undefined ? { total_chunks: extra.total_chunks } : {}),
+            ...(extra.expected_rows !== undefined ? { expected_rows: extra.expected_rows } : {}),
+            payload_csv: csv,
+          },
+        });
+
+      try {
+        const co = (
+          await j71Http('POST', '/v1/objects/company/records', {
+            orgId: j71Org,
+            body: { name: 'Task Parity J71 Co', domain_norm: 'j71-parity.example' },
+          })
+        ).json.record;
+        const person = (
+          await j71Http('POST', '/v1/objects/person/records', {
+            orgId: j71Org,
+            body: {
+              first_name: 'Nora',
+              last_name: 'J71',
+              primary_email_norm: 'nora@j71-parity.example',
+              company_id: co.id,
+            },
+          })
+        ).json.record;
+
+        // 1. Two HubSpot tasks with distinct IDs, same title/contact/timestamp (06/16/2026 15:45), no due_at, rich descriptions
+        const tasksCsv = [
+          'hs_task_id,hs_engagement_type,hs_task_subject,hs_task_body,hs_timestamp,contact_email,company_domain',
+          'j71_task_1,TASK,Follow up on MSA,Send redlined MSA section 4,06/16/2026 15:45,nora@j71-parity.example,j71-parity.example',
+          'j71_task_2,TASK,Follow up on MSA,Confirm security questionnaire signoff,06/16/2026 15:45,nora@j71-parity.example,j71-parity.example',
+        ].join('\n');
+
+        const taskJob1 = (
+          await j71Http('POST', '/v1/migrations/jobs', {
+            orgId: j71Org,
+            body: { source: 'hubspot', options: { date_format: 'auto' } },
+          })
+        ).json.job.id;
+        assert.equal((await stageJ71Chunk(taskJob1, 'activity', 0, tasksCsv)).status, 201);
+
+        const taskPlan1 = await j71Http('POST', `/v1/migrations/jobs/${taskJob1}/plan`, { orgId: j71Org, body: {} });
+        assert.equal(taskPlan1.status, 200);
+        assert.equal(taskPlan1.json.plan.would_create.task, 2);
+
+        const taskCommit1 = await j71Http('POST', `/v1/migrations/jobs/${taskJob1}/commit`, {
+          orgId: j71Org,
+          body: { expected_plan_sha256: taskPlan1.json.plan.plan_sha256 },
+        });
+        assert.equal(taskCommit1.status, 200);
+        assert.equal(taskCommit1.json.reconciliation.totals_by_entity.task.created, 2);
+
+        await withOrgRead(appPool, j71Org, async (client) => {
+          const rows = (
+            await client.query(
+              `SELECT title, description, due_at::text, occurred_at::text
+               FROM public.crm_tasks WHERE record_id = $1::uuid ORDER BY description ASC`,
+              [person.id],
+            )
+          ).rows;
+          assert.equal(rows.length, 2);
+          assert.equal(rows[0].description, 'Confirm security questionnaire signoff');
+          assert.equal(rows[1].description, 'Send redlined MSA section 4');
+          for (const tk of rows) {
+            assert.equal(tk.due_at, null);
+            assert.equal(new Date(tk.occurred_at).toISOString(), '2026-06-16T15:45:00.000Z');
+          }
+        });
+
+        // 2. Reimport with hs_timestamp and no due_at -> 0 duplicates (keyed + unkeyed)
+        const taskJob2 = (
+          await j71Http('POST', '/v1/migrations/jobs', {
+            orgId: j71Org,
+            body: { source: 'hubspot', options: { date_format: 'auto' } },
+          })
+        ).json.job.id;
+        assert.equal((await stageJ71Chunk(taskJob2, 'activity', 0, tasksCsv)).status, 201);
+        const taskCommit2 = await j71Http('POST', `/v1/migrations/jobs/${taskJob2}/commit`, { orgId: j71Org, body: {} });
+        assert.equal(taskCommit2.status, 200);
+        assert.equal(taskCommit2.json.reconciliation.totals_by_entity.task.created, 0);
+        assert.equal(taskCommit2.json.reconciliation.totals_by_entity.task.skipped, 2);
+
+        const unkeyedCsv = [
+          'hs_engagement_type,hs_task_subject,hs_task_body,hs_timestamp,contact_email',
+          'TASK,Quarterly check-in call,Review adoption scorecard,06/17/2026 10:30,nora@j71-parity.example',
+        ].join('\n');
+        for (const expectedCreated of [1, 0]) {
+          const uj = (
+            await j71Http('POST', '/v1/migrations/jobs', {
+              orgId: j71Org,
+              body: { source: 'hubspot', options: { date_format: 'auto' } },
+            })
+          ).json.job.id;
+          assert.equal((await stageJ71Chunk(uj, 'activity', 0, unkeyedCsv)).status, 201);
+          const uc = await j71Http('POST', `/v1/migrations/jobs/${uj}/commit`, { orgId: j71Org, body: {} });
+          assert.equal(uc.status, 200);
+          assert.equal(uc.json.reconciliation.totals_by_entity.task.created, expectedCreated);
+        }
+
+        // 3. 500 x 9,000-char notes (~4.5 MB) split into valid < 4 MiB byte-bounded chunks -> commit all 500 cleanly
+        const noteBody = 'N'.repeat(9_000);
+        const noteLines = ['hs_object_id,hs_engagement_type,hs_timestamp,hs_note_body,company_domain'];
+        for (let i = 1; i <= 500; i += 1) {
+          noteLines.push(`j71_note_${i},NOTE,2026-06-16T12:00:00Z,"${noteBody}",j71-parity.example`);
+        }
+        const bigNotesCsv = `${noteLines.join('\n')}\n`;
+        const encoder = new TextEncoder();
+        assert.ok(encoder.encode(bigNotesCsv).byteLength > MAX_MIGRATION_V2_CHUNK_CSV_BYTES);
+
+        const chunks = splitCsvIntoChunks(bigNotesCsv, {
+          maxRowsPerChunk: 500,
+          maxBytesPerChunk: DEFAULT_MIGRATION_V2_CHUNK_MAX_BYTES,
+        });
+        assert.ok(chunks.length >= 2);
+        for (const ch of chunks) {
+          assert.ok(encoder.encode(ch.csvText).byteLength < MAX_MIGRATION_V2_CHUNK_CSV_BYTES);
+        }
+
+        const bigJobId = (
+          await j71Http('POST', '/v1/migrations/jobs', { orgId: j71Org, body: { source: 'hubspot' } })
+        ).json.job.id;
+        for (const ch of chunks) {
+          const payload = migrationV2ChunkUploadSchema.parse({
+            entity_type: 'activity',
+            chunk_index: ch.chunkIndex,
+            file_sha256: createHash('sha256').update(ch.csvText, 'utf8').digest('hex'),
+            row_start: ch.rowStart,
+            row_count: ch.rowCount,
+            total_chunks: chunks.length,
+            expected_rows: 500,
+            payload_csv: ch.csvText,
+          });
+          const res = await j71Http('POST', `/v1/migrations/jobs/${bigJobId}/chunks`, { orgId: j71Org, body: payload });
+          assert.equal(res.status, 201, JSON.stringify(res.json));
+        }
+
+        const bigPlan = await j71Http('POST', `/v1/migrations/jobs/${bigJobId}/plan`, { orgId: j71Org, body: {} });
+        assert.equal(bigPlan.status, 200);
+        assert.equal(bigPlan.json.plan.would_create.activity, 500);
+
+        const bigCommit = await j71Http('POST', `/v1/migrations/jobs/${bigJobId}/commit`, {
+          orgId: j71Org,
+          body: { expected_plan_sha256: bigPlan.json.plan.plan_sha256 },
+        });
+        assert.equal(bigCommit.status, 200, JSON.stringify(bigCommit.json));
+        assert.equal(bigCommit.json.reconciliation.totals_by_entity.activity.created, 500);
+        assert.equal(bigCommit.json.reconciliation.balanced, true);
+
+        return `2 distinct-ID tasks plan=2/commit=2, 0 duplicates on keyed+unkeyed reimport, 2026-06-16T15:45:00.000Z+description exact, 500x9k notes split into ${chunks.length} <4MiB chunks (500 created)`;
+      } finally {
+        await j71Srv.close();
+        activeExtraServers.delete(j71Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 72: Wave 15A (P0-4) Contact Email-Identity Rollback, Sticky
+    // Consent & Intervening Manual Identity Edit 409 ROLLBACK_CONFLICT
+    // -------------------------------------------------------------------------
+    await runJourney(72, 'Wave 15A P0-4 contact email-identity rollback, sticky consent & manual edit 409 ROLLBACK_CONFLICT', async () => {
+      const j72Org = `org_j72_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j72Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j72Repo = new CrmRepository(appPool);
+      const j72Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j72Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j72Srv);
+      const j72Http = createHttpCaller(j72Srv.baseUrl);
+
+      const stageJ72Chunk = (jobId, csv) =>
+        j72Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, {
+          orgId: j72Org,
+          body: {
+            entity_type: 'person',
+            chunk_index: 0,
+            file_sha256: createHash('sha256').update(csv, 'utf8').digest('hex'),
+            row_start: 0,
+            row_count: Math.max(0, csv.trim().split('\n').length - 1),
+            payload_csv: csv,
+          },
+        });
+
+      try {
+        const alice = (
+          await j72Http('POST', '/v1/objects/person/records', {
+            orgId: j72Org,
+            body: {
+              first_name: 'Alice',
+              last_name: 'Original',
+              primary_email_norm: 'alice-j72@acme.example',
+              consent_state: 'unknown',
+            },
+          })
+        ).json.record;
+
+        await withOrgTx(appPool, j72Org, async (client) => {
+          await client.query(
+            `UPDATE public.crm_people
+             SET custom_fields = jsonb_set(COALESCE(custom_fields, '{}'::jsonb), '{external_refs}', '{"hubspot_id":"hs_alice_j72"}'::jsonb)
+             WHERE id = $1::uuid`,
+            [alice.id],
+          );
+          await client.query(
+            `INSERT INTO public.crm_contact_email_identities (org_id, person_id, email_norm, is_primary, source)
+             VALUES ($1, $2::uuid, 'alice-j72@acme.example', true, 'crm')
+             ON CONFLICT (org_id, person_id, email_norm) DO UPDATE SET is_primary = true`,
+            [j72Org, alice.id],
+          );
+        });
+
+        // 1. Import Bob's alias onto Alice AND withdraw consent
+        const job1 = (
+          await j72Http('POST', '/v1/migrations/jobs', { orgId: j72Org, body: { source: 'hubspot' } })
+        ).json.job.id;
+        const csv1 = [
+          'Record ID,First Name,Last Name,Email,Additional email addresses,Opted Out of Email',
+          'hs_alice_j72,Alice,Original,alice-j72@acme.example,bob-j72@acme.example,true',
+        ].join('\n');
+        assert.equal((await stageJ72Chunk(job1, csv1)).status, 201);
+        assert.equal((await j72Http('POST', `/v1/migrations/jobs/${job1}/commit`, { orgId: j72Org, body: {} })).status, 200);
+
+        // 2. Rollback removes Bob's alias from Alice's crm_contact_email_identities while keeping consent_state='withdrawn' sticky
+        const rb1 = await j72Http('POST', `/v1/migrations/jobs/${job1}/rollback`, {
+          orgId: j72Org,
+          body: { reason: 'Revert mistaken Bob alias' },
+        });
+        assert.equal(rb1.status, 200, JSON.stringify(rb1.json));
+        assert.equal(rb1.json.rollback.status, 'rolled_back');
+
+        await withOrgRead(appPool, j72Org, async (client) => {
+          const resolved = await resolvePeopleByEmailIdentitiesTx(client, j72Org, [
+            'alice-j72@acme.example',
+            'bob-j72@acme.example',
+          ]);
+          assert.equal(resolved.get('alice-j72@acme.example')?.personId, alice.id);
+          assert.equal(resolved.get('bob-j72@acme.example')?.status, 'unresolved');
+
+          const aliceConsent = (
+            await client.query(`SELECT consent_state FROM public.crm_people WHERE id = $1::uuid`, [alice.id])
+          ).rows[0].consent_state;
+          assert.equal(aliceConsent, 'withdrawn');
+
+          const sups = (
+            await client.query(
+              `SELECT email_norm FROM public.crm_email_suppressions WHERE email_norm IN ('alice-j72@acme.example', 'bob-j72@acme.example') AND status = 'suppressed'`,
+            )
+          ).rows;
+          assert.equal(sups.length, 2);
+        });
+
+        // 3. Intervening manual edit to crm_contact_email_identities triggers 409 ROLLBACK_CONFLICT
+        const job2 = (
+          await j72Http('POST', '/v1/migrations/jobs', { orgId: j72Org, body: { source: 'hubspot' } })
+        ).json.job.id;
+        const csv2 = [
+          'Record ID,First Name,Last Name,Email,Additional email addresses',
+          'hs_alice_j72,Alice,Original,alice-j72@acme.example,temp-j72@acme.example',
+        ].join('\n');
+        assert.equal((await stageJ72Chunk(job2, csv2)).status, 201);
+        assert.equal((await j72Http('POST', `/v1/migrations/jobs/${job2}/commit`, { orgId: j72Org, body: {} })).status, 200);
+
+        await withOrgTx(appPool, j72Org, async (client) => {
+          await client.query(
+            `INSERT INTO public.crm_contact_email_identities (org_id, person_id, email_norm, is_primary, source)
+             VALUES ($1, $2::uuid, 'alice-manual-j72@acme.example', false, 'manual_operator')`,
+            [j72Org, alice.id],
+          );
+        });
+
+        const rbConflict = await j72Http('POST', `/v1/migrations/jobs/${job2}/rollback`, { orgId: j72Org, body: {} });
+        assert.equal(rbConflict.status, 409, JSON.stringify(rbConflict.json));
+        assert.equal(rbConflict.json.error.code, 'ROLLBACK_CONFLICT');
+        assert.ok(
+          rbConflict.json.error.details.conflicts.some(
+            (c) => c.record_id === alice.id && c.dependent_table === 'crm_contact_email_identities',
+          ),
+        );
+
+        return 'Bob alias removed on rollback, sticky consent_state=withdrawn + 2 suppressions preserved, intervening manual identity edit -> 409 ROLLBACK_CONFLICT';
+      } finally {
+        await j72Srv.close();
+        activeExtraServers.delete(j72Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 73: Wave 15B (P0-5) Commercial Deal-Merge Safety, Concurrent
+    // Quote Acceptance Race & Custom-Record Merge/Undo Field Index Sync
+    // -------------------------------------------------------------------------
+    await runJourney(73, 'Wave 15B P0-5 commercial deal-merge safety, concurrent quote acceptance & custom-record index sync', async () => {
+      const j73Org = `org_j73_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j73Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j73Repo = new CrmRepository(appPool);
+      const j73Phase2 = new CrmPhase2Repository(appPool, j73Repo);
+      const j73Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j73Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j73Srv);
+      const j73Http = createHttpCaller(j73Srv.baseUrl);
+      const j73Actor = { orgId: j73Org, actorId: 'founder_j73', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+
+      try {
+        const company = await j73Repo.createRecord(j73Actor, 'company', {
+          name: 'Commercial Guard J73 Corp',
+          domain_norm: 'commguard-j73.example',
+        });
+        const dealWinner = await j73Repo.createRecord(j73Actor, 'deal', {
+          title: 'Survivor Deal J73',
+          company_id: company.id,
+          amount_cents: 100_000,
+          currency: 'USD',
+        });
+        const dealSentQuote = await j73Repo.createRecord(j73Actor, 'deal', {
+          title: 'Sent Quote Deal J73',
+          company_id: company.id,
+          amount_cents: 250_000,
+          currency: 'USD',
+        });
+        const dealPendingQuote = await j73Repo.createRecord(j73Actor, 'deal', {
+          title: 'Pending Quote Deal J73',
+          company_id: company.id,
+          amount_cents: 150_000,
+          currency: 'USD',
+        });
+
+        const { quote: sentQuote } = await j73Repo.createQuote(j73Actor, String(dealSentQuote.id), {
+          title: 'Enterprise Order J73',
+          currency: 'USD',
+          recipient_email: 'buyer@commguard-j73.example',
+          line_items: [{ name: 'Platform Annual', quantity: 1, unit_price_cents: 250_000, billing_interval: 'annual' }],
+        });
+        await j73Repo.markQuoteIssued(j73Actor, String(sentQuote.id), {
+          ledgerActionId: `act_j73_${randomUUID().slice(0, 8)}`,
+          ledgerReceiptId: `rcpt_j73_${randomUUID().slice(0, 8)}`,
+          providerMessageId: `msg_j73_${randomUUID().slice(0, 8)}`,
+          deliveryStatus: 'provider_accepted',
+          provider: 'resend',
+          recipientEmail: 'buyer@commguard-j73.example',
+        });
+
+        const { quote: pendingQuote } = await j73Repo.createQuote(j73Actor, String(dealPendingQuote.id), {
+          title: 'Pending Ledger Quote J73',
+          currency: 'USD',
+          recipient_email: 'approvals@commguard-j73.example',
+          line_items: [{ name: 'Pro Pack', quantity: 1, unit_price_cents: 150_000, billing_interval: 'annual' }],
+        });
+        await j73Repo.markQuotePendingApproval(j73Actor, String(pendingQuote.id), {
+          ledgerActionId: `act_j73_pend_${randomUUID().slice(0, 8)}`,
+          approvalUrl: 'https://ledger.archway.example/approvals/j73',
+        });
+
+        // 1. Both pending_approval and sent quotes reject deal merge with 409 MERGE_COMMERCIAL_DEPENDENCY
+        for (const loserId of [String(dealPendingQuote.id), String(dealSentQuote.id)]) {
+          await assert.rejects(
+            () =>
+              mergeRecordsReversible(appPool, j73Actor, {
+                objectSlug: 'deal',
+                winnerId: String(dealWinner.id),
+                loserId,
+                reason: 'Attempted unsafe commercial merge',
+              }),
+            (err) => err.status === 409 && err.code === 'MERGE_COMMERCIAL_DEPENDENCY',
+          );
+        }
+
+        // 2. Concurrent two-connection race between deal merge and public quote acceptance -> single consistent winner, zero archived deal won
+        const rawPortalToken = `pt1.${j73Org}.${randomBytes(12).toString('hex')}.${randomBytes(8).toString('hex')}`;
+        const tokenSha = createHash('sha256').update(rawPortalToken).digest('hex');
+        await j73Phase2.createPortalToken(j73Actor, {
+          kind: 'quote_room',
+          target_object_slug: 'quote',
+          target_record_id: String(sentQuote.id),
+          tokenSha256: tokenSha,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          config: {},
+        });
+
+        const [mergeRace, acceptRace] = await Promise.allSettled([
+          mergeRecordsReversible(appPool, j73Actor, {
+            objectSlug: 'deal',
+            winnerId: String(dealWinner.id),
+            loserId: String(dealSentQuote.id),
+            reason: 'Concurrent race against public quote accept',
+          }),
+          j73Phase2.acceptPublicQuote(j73Org, tokenSha, {
+            signer_name: 'Buyer CFO',
+            signer_email: 'cfo@commguard-j73.example',
+            mark_deal_won: true,
+          }),
+        ]);
+        assert.equal(mergeRace.status, 'rejected');
+        assert.equal(mergeRace.reason.code, 'MERGE_COMMERCIAL_DEPENDENCY');
+        assert.equal(acceptRace.status, 'fulfilled');
+        assert.equal(acceptRace.value.dealTransitionedToWon, true);
+
+        const afterAccept = (
+          await withOrgReadQuery(appPool, j73Org, `SELECT status, archived_at FROM public.crm_deals WHERE id = $1::uuid`, [
+            dealSentQuote.id,
+          ])
+        ).rows[0];
+        assert.equal(afterAccept.status, 'won');
+        assert.equal(afterAccept.archived_at, null);
+
+        // Accepted quote + linked materialized subscription STILL rejects merge with 409 MERGE_COMMERCIAL_DEPENDENCY
+        await assert.rejects(
+          () =>
+            mergeRecordsReversible(appPool, j73Actor, {
+              objectSlug: 'deal',
+              winnerId: String(dealWinner.id),
+              loserId: String(dealSentQuote.id),
+              reason: 'Post-accept merge attempt',
+            }),
+          (err) =>
+            err.status === 409 &&
+            err.code === 'MERGE_COMMERCIAL_DEPENDENCY' &&
+            err.details.blocking_subscription_ids.length >= 1,
+        );
+
+        // 3. Custom-record merge & undo keep crm_field_index synchronized
+        const basePack = JSON.parse(readFileSync(new URL('../packs/b2b-core.crm.json', import.meta.url), 'utf8'));
+        const customPack = {
+          ...basePack,
+          resources: {
+            ...basePack.resources,
+            objects: [
+              ...basePack.resources.objects,
+              {
+                slug: 'asset',
+                singular_name: 'Asset',
+                plural_name: 'Assets',
+                kind: 'custom',
+                fields: [
+                  { slug: 'serial_tag', label: 'Serial Tag', field_type: 'text', is_indexed: true, is_unique: false },
+                  { slug: 'asset_code', label: 'Asset Code', field_type: 'text', is_indexed: true, is_unique: true },
+                ],
+              },
+            ],
+          },
+        };
+        const cfgPut = await j73Http('PUT', '/v1/config', {
+          orgId: j73Org,
+          body: { pack: customPack, dryRun: false },
+        });
+        assert.equal(cfgPut.status, 200, JSON.stringify(cfgPut.json));
+
+        const assetWin = await j73Repo.createRecord(j73Actor, 'asset', {
+          display_name: 'Asset Winner J73',
+          values_json: { serial_tag: 'TAG-WIN-J73', asset_code: 'CODE-WIN-J73' },
+        });
+        const assetLose = await j73Repo.createRecord(j73Actor, 'asset', {
+          display_name: 'Asset Loser J73',
+          values_json: { serial_tag: 'TAG-LOSE-J73', asset_code: 'CODE-LOSE-J73' },
+        });
+        const customMerged = await mergeRecordsReversible(appPool, j73Actor, {
+          objectSlug: 'asset',
+          winnerId: String(assetWin.id),
+          loserId: String(assetLose.id),
+          reason: 'Consolidate asset taking loser tag',
+          winningFields: { values_json: { serial_tag: 'TAG-LOSE-J73', asset_code: 'CODE-LOSE-J73' } },
+        });
+
+        const qMerged = await j73Repo.queryRecords(j73Actor, 'asset', {
+          filter: { op: 'eq', field: 'serial_tag', value: 'TAG-LOSE-J73' },
+        });
+        assert.deepEqual(qMerged.rows.map((r) => String(r.id)), [String(assetWin.id)]);
+
+        await undoRecordMerge(appPool, j73Actor, customMerged.merge_id, { reason: 'Undo custom merge J73' });
+        const qWinUndo = await j73Repo.queryRecords(j73Actor, 'asset', {
+          filter: { op: 'eq', field: 'serial_tag', value: 'TAG-WIN-J73' },
+        });
+        const qLoseUndo = await j73Repo.queryRecords(j73Actor, 'asset', {
+          filter: { op: 'eq', field: 'serial_tag', value: 'TAG-LOSE-J73' },
+        });
+        assert.deepEqual(qWinUndo.rows.map((r) => String(r.id)), [String(assetWin.id)]);
+        assert.deepEqual(qLoseUndo.rows.map((r) => String(r.id)), [String(assetLose.id)]);
+
+        return 'pending/sent/accepted+sub deal merges->409 MERGE_COMMERCIAL_DEPENDENCY, concurrent race single winner (archived_at=null, status=won), custom merge+undo synced crm_field_index';
+      } finally {
+        await j73Srv.close();
+        activeExtraServers.delete(j73Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 74: Wave 15B (P1-4 + P1-7) Mailbox Backfill Mid-Page Deadline &
+    // Multi-Subscription Customer-Cohort NRR vs Subscription Retention
+    // -------------------------------------------------------------------------
+    await runJourney(74, 'Wave 15B P1-4+P1-7 Gmail mid-page backfill budget & multi-sub Customer-Cohort NRR vs Subscription Retention', async () => {
+      const j74Org = `org_j74_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j74Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j74Repo = new CrmRepository(appPool);
+      const j74Phase2 = new CrmPhase2Repository(appPool, j74Repo);
+      const j74BackfillRepo = new CrmMailboxBackfillRepository(appPool);
+      const j74Actor = { orgId: j74Org, actorId: 'founder_j74', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+
+      // 1. P1-4: 100 ID-only Gmail messages under 2,000 ms budget stops on deadline with budget_exceeded: true,
+      // persists pending_message_ids without advancing pageToken, completes across ticks with 0 duplicates
+      const mb = await j74Phase2.createMailbox(j74Actor, {
+        provider: 'gmail',
+        email_address: 'rep@j74-backfill.example',
+        connect_binding_ref: 'connect:google/j74',
+        privacy_tier: 'subject_and_metadata',
+      });
+      await j74BackfillRepo.startBackfillJob(j74Actor, {
+        mailboxId: String(mb.id),
+        windowDays: 90,
+        anchorAt: '2027-01-01T00:00:00.000Z',
+        maxMessages: 500,
+      });
+
+      const allIds = Array.from({ length: 100 }, (_, i) => `j74_gm_${String(i + 1).padStart(3, '0')}`);
+      let fakeNowMs = 0;
+      let batchCounter = 0;
+      let listCalls = 0;
+      const gmailFetch = async (url) => {
+        const s = String(url);
+        if (s.includes('/users/me/messages?')) {
+          listCalls += 1;
+          return new Response(JSON.stringify({ nextPageToken: null, messages: allIds.map((id) => ({ id })) }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        const m = /\/users\/me\/messages\/([^?]+)/.exec(s);
+        if (m) {
+          const msgId = decodeURIComponent(m[1]);
+          batchCounter += 1;
+          if (batchCounter === 5) {
+            fakeNowMs += 500;
+            batchCounter = 0;
+          }
+          return new Response(
+            JSON.stringify({
+              id: msgId,
+              threadId: `thr_${msgId}`,
+              internalDate: String(Date.parse('2026-11-20T10:00:00.000Z')),
+              labelIds: ['INBOX'],
+              payload: {
+                headers: [
+                  { name: 'From', value: 'prospect@j74-buyer.example' },
+                  { name: 'To', value: 'rep@j74-backfill.example' },
+                  { name: 'Subject', value: `J74 Backfill ${msgId}` },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      };
+
+      const workerDeps = { pool: appPool, phase2: j74Phase2, resolveConnectToken: async () => 'tok_j74_gmail' };
+      const tick1 = await runOrgMailboxBackfillTick(workerDeps, j74Org, {
+        mailboxId: String(mb.id),
+        maxPagesPerTick: 5,
+        maxMessagesPerTick: 250,
+        maxTickDurationMs: 2_000,
+        monotonicNowMs: () => fakeNowMs,
+        fetchImpl: gmailFetch,
+      });
+      assert.equal(tick1.budget_exceeded, true);
+      assert.equal(tick1.messagesImported, 20);
+      assert.equal(tick1.job.status, 'queued');
+      assert.equal(tick1.job.checkpoint_json.pageToken, null);
+      assert.equal(tick1.job.checkpoint_json.pending_message_ids.length, 80);
+
+      let ticks = 1;
+      let latestJob = tick1.job;
+      while (latestJob.status !== 'completed' && ticks < 10) {
+        ticks += 1;
+        const nextTick = await runOrgMailboxBackfillTick(workerDeps, j74Org, {
+          mailboxId: String(mb.id),
+          maxPagesPerTick: 5,
+          maxMessagesPerTick: 250,
+          maxTickDurationMs: 2_000,
+          monotonicNowMs: () => fakeNowMs,
+          fetchImpl: gmailFetch,
+        });
+        latestJob = nextTick.job;
+      }
+      assert.equal(ticks, 5);
+      assert.equal(latestJob.status, 'completed');
+      assert.equal(latestJob.messages_imported, 100);
+      assert.equal(latestJob.messages_deduped, 0);
+      assert.equal(listCalls, 1);
+      assert.deepEqual(latestJob.checkpoint_json.pending_message_ids, []);
+
+      // 2. P1-7: Jan $100/mo Core + Feb $50/mo Add-on + Mar Add-on churn ->
+      // 150% Jan customer NRR in Feb, 100% subscription retention, null customer NRR on zero-new-customer Feb cohort,
+      // and exact non-overlapping org ARR across cohorts!
+      const compJan = await j74Repo.createRecord(j74Actor, 'company', {
+        name: 'Jan Cohort J74 Co',
+        currency: 'USD',
+      });
+      await createSubscription(
+        appPool,
+        j74Actor,
+        {
+          company_id: String(compJan.id),
+          plan_name: 'Core Plan',
+          currency: 'USD',
+          billing_interval: 'monthly',
+          status: 'active',
+          current_arr_cents: 120_000,
+          current_mrr_cents: 10_000,
+          started_on: '2026-01-01',
+          current_term_start: '2026-01-01',
+          current_term_end: '2027-01-01',
+          auto_renew: true,
+          custom_fields: {},
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2026-01-01' },
+      );
+      const addon = await createSubscription(
+        appPool,
+        j74Actor,
+        {
+          company_id: String(compJan.id),
+          plan_name: 'Feb Add-on',
+          currency: 'USD',
+          billing_interval: 'monthly',
+          status: 'active',
+          current_arr_cents: 60_000,
+          current_mrr_cents: 5_000,
+          started_on: '2026-02-01',
+          current_term_start: '2026-02-01',
+          current_term_end: '2027-02-01',
+          auto_renew: true,
+          custom_fields: {},
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2026-02-01' },
+      );
+      await recordSubscriptionRevision(
+        appPool,
+        j74Actor,
+        String(addon.subscription.id),
+        {
+          event_type: 'churn',
+          effective_from: '2026-03-01',
+          currency: 'USD',
+          new_arr_cents: 0,
+          new_mrr_cents: 0,
+          one_time_cents: 0,
+          line_items_snapshot: [],
+        },
+        { asOfDate: '2026-03-01' },
+      );
+
+      // As of Feb 2026: Jan customer cohort = 150% NRR, 100% subscription retention, org ARR = $180k
+      const metricsFeb = await getCanonicalSaasMetrics(appPool, j74Actor, {
+        startDate: '2026-01-01',
+        endDate: '2026-02-28',
+        cohortGrain: 'month',
+        targetCurrency: 'USD',
+      });
+      assert.equal(metricsFeb.by_currency[0].active_arr_cents, 180_000);
+      assert.equal(metricsFeb.by_currency[0].customer_cohort_nrr_pct, 150);
+      assert.equal(metricsFeb.by_currency[0].subscription_cohort_retention_pct, 100);
+      const febAtFeb = metricsFeb.cohorts.find((c) => c.cohort_period === '2026-02');
+      assert.equal(febAtFeb.starting_customers, 0);
+      assert.equal(febAtFeb.customer_cohort_nrr_pct, null);
+      assert.equal(
+        metricsFeb.cohorts.reduce((acc, c) => acc + c.current_arr_cents, 0),
+        180_000,
+        'Cohort ARR sum in Feb must match exact org ARR ($180k, zero double counting)',
+      );
+
+      // As of Mar 2026 (after Add-on churn): Jan period[1] = 150% NRR, period[2] = 100% NRR, Feb cohort customer NRR = null, org ARR = $120k
+      const metricsMar = await getCanonicalSaasMetrics(appPool, j74Actor, {
+        startDate: '2026-01-01',
+        endDate: '2026-03-31',
+        cohortGrain: 'month',
+        targetCurrency: 'USD',
+      });
+      assert.equal(metricsMar.by_currency[0].active_arr_cents, 120_000);
+      for (const cohortList of [metricsMar.cohorts, metricsMar.consolidated_cohorts]) {
+        const jan = cohortList.find((c) => c.cohort_period === '2026-01');
+        const feb = cohortList.find((c) => c.cohort_period === '2026-02');
+        assert.equal(jan.periods[1].customer_cohort_nrr_pct, 150);
+        assert.equal(jan.periods[1].subscription_cohort_retention_pct, 100);
+        assert.equal(jan.periods[2].customer_cohort_nrr_pct, 100);
+        assert.equal(feb.starting_customers, 0);
+        assert.equal(feb.customer_cohort_nrr_pct, null);
+        assert.equal(feb.subscription_cohort_retention_pct, 0);
+        assert.equal(
+          cohortList.reduce((acc, c) => acc + c.current_arr_cents, 0),
+          120_000,
+        );
+      }
+
+      return '100-msg Gmail backfill stopped at 2000ms (pending=80, pageToken=null) & completed in 5 ticks (0 dupes); Jan cohort 150% customer NRR vs 100% sub retention, Feb null customer NRR, exact non-overlapping ARR';
     });
 
     await events.settleHooks();

@@ -19,7 +19,7 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: ./deploy/single-host/up.sh [--prebuilt] [--seed]"
       echo "Generates deploy/.env if absent, migrates Postgres 18 as crm_admin to provision least-privilege crm_app, bootstraps the default empty B2B workspace pipeline (or adds sample records with --seed), and starts the CRM stack."
-      echo "Pass --prebuilt to pull prebuilt GHCR images via docker-compose.prebuilt.yml (pull + up --no-build; requires published public or authenticated GHCR images for CRM_IMAGE_TAG) instead of building locally."
+      echo "Pass --prebuilt to pull prebuilt GHCR images via docker-compose.prebuilt.yml (pull + up --no-build; defaults to latest published stable tag 2.6.1; override via CRM_IMAGE_TAG, ARCHWAY_IMAGE_TAG, or ARCHWAY_RELEASE_TAG for release candidates such as 2.7.0) instead of building locally."
       exit 0
       ;;
     *)
@@ -91,10 +91,13 @@ fi
 ORG_ID="${ARCHWAY_CRM_ORG_ID:-org_demo}"
 
 if [[ "${PREBUILT}" -eq 1 ]]; then
-  echo "Pulling prebuilt GHCR images via ${COMPOSE_DISPLAY}..."
+  RESOLVED_IMAGE_TAG="${CRM_IMAGE_TAG:-${ARCHWAY_IMAGE_TAG:-${ARCHWAY_RELEASE_TAG:-2.6.1}}}"
+  RESOLVED_IMAGE_TAG="${RESOLVED_IMAGE_TAG#v}"
+  export CRM_IMAGE_TAG="${RESOLVED_IMAGE_TAG}"
+  echo "Pulling prebuilt GHCR images (tag: ${CRM_IMAGE_TAG}) via ${COMPOSE_DISPLAY}..."
   docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" pull
 
-  echo "Starting Postgres 18, db-init, crm-api, crm-worker, crm-app, and crm-portals (prebuilt)..."
+  echo "Starting Postgres 18, db-init, crm-api, crm-worker, crm-app, and crm-portals (prebuilt tag: ${CRM_IMAGE_TAG})..."
   CRM_SEED_DEMO_RECORDS="${SEED_DEMO}" docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --no-build --wait
 else
   echo "Starting Postgres 18 and waiting for healthy status..."
