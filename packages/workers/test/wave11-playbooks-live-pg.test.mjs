@@ -50,7 +50,12 @@ describe('Wave 11 evaluateAndRunPlaybooks O(1) claim/finalize & fault isolation 
     url.pathname = `/${scratch}`;
     adminPool = createCrmPool(url.toString());
     adminPool.on('error', () => {});
-    await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    try {
+      await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    } finally {
+      await adminPool.end().catch(() => {});
+      adminPool = null;
+    }
 
     url.username = scratch;
     url.password = appPassword;
@@ -62,11 +67,11 @@ describe('Wave 11 evaluateAndRunPlaybooks O(1) claim/finalize & fault isolation 
   });
 
   after(async () => {
-    await appPool?.end();
-    await adminPool?.end();
-    await serverPool?.query(`DROP DATABASE IF EXISTS ${scratch}`);
+    await appPool?.end().catch(() => {});
+    await adminPool?.end().catch(() => {});
+    await serverPool?.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
     await serverPool?.query(`DROP ROLE IF EXISTS ${scratch}`);
-    await serverPool?.end();
+    await serverPool?.end().catch(() => {});
   });
 
   it('claims, runs, and finalizes multiple playbooks in batch even when one playbook throws, and retries only failed runs', async () => {

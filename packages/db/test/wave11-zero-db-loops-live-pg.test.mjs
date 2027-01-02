@@ -106,7 +106,12 @@ describe('Wave 11 Zero N+1 DB Loops (Live Postgres 18 + FORCE RLS)', () => {
     url.pathname = `/${scratch}`;
     adminPool = createCrmPool(url.toString());
     adminPool.on('error', () => {});
-    await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    try {
+      await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
+    } finally {
+      await adminPool.end().catch(() => {});
+      adminPool = null;
+    }
 
     url.username = scratch;
     url.password = appPassword;
@@ -122,11 +127,11 @@ describe('Wave 11 Zero N+1 DB Loops (Live Postgres 18 + FORCE RLS)', () => {
   });
 
   after(async () => {
-    await appPool?.end();
-    await adminPool?.end();
-    await serverPool?.query(`DROP DATABASE IF EXISTS ${scratch}`);
+    await appPool?.end().catch(() => {});
+    await adminPool?.end().catch(() => {});
+    await serverPool?.query(`DROP DATABASE IF EXISTS ${scratch} WITH (FORCE)`);
     await serverPool?.query(`DROP ROLE IF EXISTS ${scratch}`);
-    await serverPool?.end();
+    await serverPool?.end().catch(() => {});
   });
 
   it('applyConfigPack batches all 8 tables in O(1) queries and deduplicates duplicate stage slugs without SQLSTATE 21000', async () => {
@@ -424,6 +429,117 @@ describe('Wave 11 Zero N+1 DB Loops (Live Postgres 18 + FORCE RLS)', () => {
     assert.deepEqual(badObjJob.error_summary_json.map((e) => e.code), ['OBJECT_NOT_FOUND', 'OBJECT_NOT_FOUND']);
   });
 
+  it('bisectChunkTx 1-row partial updates omitting already-stored required custom fields succeed on both company and custom objects (matching 2-row CSV behavior)', async () => {
+    const reqPack = {
+      schema: 'archway.crm.config.v1',
+      schema_version: '1',
+      pack_slug: 'w11_required_partial_pack',
+      resources: {
+        objects: [
+          {
+            slug: 'company',
+            singular_name: 'Company',
+            plural_name: 'Companies',
+            kind: 'standard',
+            fields: [
+              { slug: 'account_tier', label: 'Account Tier', field_type: 'text', is_required: true, is_unique: false, is_indexed: false, pii_class: 'none' },
+            ],
+            validation_rules: [],
+          },
+          {
+            slug: 'w11_req_asset',
+            singular_name: 'Required Asset',
+            plural_name: 'Required Assets',
+            kind: 'custom',
+            fields: [
+              { slug: 'asset_code', label: 'Asset Code', field_type: 'text', is_required: true, is_unique: true, is_indexed: true, pii_class: 'none' },
+              { slug: 'owner_region', label: 'Owner Region', field_type: 'text', is_required: true, is_unique: false, is_indexed: false, pii_class: 'none' },
+            ],
+            validation_rules: [],
+          },
+        ],
+        relations: [],
+        pipelines: [],
+        views: [],
+        lists: [],
+        teams: [],
+        mail_transports: [],
+      },
+    };
+    const applied = await repo.applyConfigPack(ctxB, reqPack, { dryRun: false });
+    assert.equal(applied.applied, true);
+
+    // 1. Company with is_required: true custom field (`account_tier`)
+    const seedCos = await repo.createBulkIngestJob(ctxB, 'company', 'domain_norm', [
+      { domain_norm: 'req1.w11.test', name: 'Req Co 1', custom_fields: { account_tier: 'enterprise' } },
+      { domain_norm: 'req2.w11.test', name: 'Req Co 2', custom_fields: { account_tier: 'mid_market' } },
+    ]);
+    assert.equal(Number(seedCos.processed_rows), 2);
+    assert.equal(Number(seedCos.failed_rows), 0);
+
+    // 1-row partial update omitting account_tier MUST fall back to upsertByUniqueFieldTx and succeed
+    const oneRowCoUpdate = await repo.createBulkIngestJob(ctxB, 'company', 'domain_norm', [
+      { domain_norm: 'req1.w11.test', name: 'Req Co 1 Patched' },
+    ]);
+    assert.equal(Number(oneRowCoUpdate.processed_rows), 1);
+    assert.equal(Number(oneRowCoUpdate.failed_rows), 0);
+    assert.equal(oneRowCoUpdate.rowDispositions[0]?.disposition, 'updated');
+    const co1 = (await repo.getRecord(ctxB, 'company', oneRowCoUpdate.rowDispositions[0].recordId)).record;
+    assert.equal(co1.name, 'Req Co 1 Patched');
+    assert.equal(co1.custom_fields?.account_tier, 'enterprise');
+
+    // Matches 2-row CSV partial update behavior
+    const twoRowCoUpdate = await repo.createBulkIngestJob(ctxB, 'company', 'domain_norm', [
+      { domain_norm: 'req1.w11.test', industry: 'SaaS' },
+      { domain_norm: 'req2.w11.test', industry: 'Fintech' },
+    ]);
+    assert.equal(Number(twoRowCoUpdate.processed_rows), 2);
+    assert.equal(Number(twoRowCoUpdate.failed_rows), 0);
+
+    // A 1-row NEW company missing the required custom field must still fail validation
+    const missingReqCo = await repo.createBulkIngestJob(ctxB, 'company', 'domain_norm', [
+      { domain_norm: 'req-missing.w11.test', name: 'Missing Required Field' },
+    ]);
+    assert.equal(Number(missingReqCo.processed_rows), 0);
+    assert.equal(Number(missingReqCo.failed_rows), 1);
+    assert.equal(missingReqCo.error_summary_json[0]?.code, 'VALIDATION_OR_STAGE_GATE_FAILED');
+
+    // 2. Custom object with is_required: true custom field (`owner_region`)
+    const seedCustom = await repo.createBulkIngestJob(ctxB, 'w11_req_asset', 'asset_code', [
+      { asset_code: 'REQ-1', owner_region: 'NA', display_name: 'Req Asset 1' },
+      { asset_code: 'REQ-2', owner_region: 'EMEA', display_name: 'Req Asset 2' },
+    ]);
+    assert.equal(Number(seedCustom.processed_rows), 2);
+    assert.equal(Number(seedCustom.failed_rows), 0);
+
+    // 1-row partial update omitting owner_region MUST fall back to upsertByUniqueFieldTx and succeed
+    const oneRowCustomUpdate = await repo.createBulkIngestJob(ctxB, 'w11_req_asset', 'asset_code', [
+      { asset_code: 'REQ-1', display_name: 'Req Asset 1 Patched' },
+    ]);
+    assert.equal(Number(oneRowCustomUpdate.processed_rows), 1);
+    assert.equal(Number(oneRowCustomUpdate.failed_rows), 0);
+    assert.equal(oneRowCustomUpdate.rowDispositions[0]?.disposition, 'updated');
+    const asset1 = (await repo.getRecord(ctxB, 'w11_req_asset', oneRowCustomUpdate.rowDispositions[0].recordId)).record;
+    assert.equal(asset1.display_name, 'Req Asset 1 Patched');
+    assert.equal(asset1.values_json?.owner_region, 'NA');
+
+    // Matches 2-row CSV partial update behavior
+    const twoRowCustomUpdate = await repo.createBulkIngestJob(ctxB, 'w11_req_asset', 'asset_code', [
+      { asset_code: 'REQ-1', display_name: 'Req Asset 1 Twice' },
+      { asset_code: 'REQ-2', display_name: 'Req Asset 2 Twice' },
+    ]);
+    assert.equal(Number(twoRowCustomUpdate.processed_rows), 2);
+    assert.equal(Number(twoRowCustomUpdate.failed_rows), 0);
+
+    // A 1-row NEW custom record missing owner_region must still fail validation
+    const missingReqCustom = await repo.createBulkIngestJob(ctxB, 'w11_req_asset', 'asset_code', [
+      { asset_code: 'REQ-MISSING', display_name: 'Missing Required Region' },
+    ]);
+    assert.equal(Number(missingReqCustom.processed_rows), 0);
+    assert.equal(Number(missingReqCustom.failed_rows), 1);
+    assert.equal(missingReqCustom.error_summary_json[0]?.code, 'VALIDATION_OR_STAGE_GATE_FAILED');
+  });
+
   it('dispatchWebhookEvent & killAllAgents batch in O(1) queries with exact delivery and audit semantics', async () => {
     const masterSecret = 'w11-webhook-master-secret-test-2027';
     const subConfigs = [
@@ -685,8 +801,8 @@ describe('Wave 11 Zero N+1 DB Loops (Live Postgres 18 + FORCE RLS)', () => {
       const recordedRes = await migAdminPool.query(`SELECT COUNT(*)::int AS cnt FROM public.crm_schema_migrations`);
       assert.equal(recordedRes.rows[0].cnt, allFiles.length);
     } finally {
-      await migAdminPool?.end();
-      await serverPool.query(`DROP DATABASE IF EXISTS ${migScratch}`);
+      await migAdminPool?.end().catch(() => {});
+      await serverPool.query(`DROP DATABASE IF EXISTS ${migScratch} WITH (FORCE)`);
     }
   });
 });

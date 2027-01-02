@@ -4967,15 +4967,29 @@ export class CrmRepository {
   ): Promise<void> {
     if (entries.length === 0) return;
     const sp = `${savepointPrefix}_${counter.next++}`;
+    const isFallbackLeaf = depth > 0 && entries.length === 1;
+    let result: TResult;
     try {
       await client.query(`SAVEPOINT ${sp}`);
-      const result = await runBatch(entries, depth > 0 && entries.length === 1);
+      result = await runBatch(entries, isFallbackLeaf);
       await client.query(`RELEASE SAVEPOINT ${sp}`);
-      onSuccess(entries, result);
     } catch (err) {
       await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
       await client.query(`RELEASE SAVEPOINT ${sp}`);
       if (entries.length === 1) {
+        if (!isFallbackLeaf) {
+          await this.bisectChunkTx(
+            client,
+            savepointPrefix,
+            entries,
+            runBatch,
+            onSuccess,
+            onSingleFailure,
+            counter,
+            depth + 1,
+          );
+          return;
+        }
         onSingleFailure(entries[0]!, err);
         return;
       }
@@ -5000,7 +5014,9 @@ export class CrmRepository {
         counter,
         depth + 1,
       );
+      return;
     }
+    onSuccess(entries, result);
   }
 
   /**
