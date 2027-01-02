@@ -10,7 +10,11 @@ import {
   type MergeSnapshotStatus,
 } from '@archwayai/crm-contracts';
 import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
-import { CrmDomainError, type ActorContext } from './repository.js';
+import {
+  CrmDomainError,
+  preserveImmutableOriginInCustomFields,
+  type ActorContext,
+} from './repository.js';
 import { loadObjectMeta } from './schema-meta.js';
 import {
   extractPersonEmailIdentities,
@@ -102,6 +106,8 @@ export interface UndoRecordMergeOptions {
   force?: boolean;
   reason?: string;
   warrantActionId?: string | null;
+  warrantInputDigest?: string | null;
+  assertWinnerInScope?: (winnerNow: Record<string, unknown>) => void;
 }
 
 export interface UndoRecordMergeResult {
@@ -217,6 +223,7 @@ interface RepointedManifest {
   added_winner_email_identities: string[];
   deleted_field_unique_rows: ArchivedFieldUnique[];
   _undo_warrant_action_id?: string | null;
+  _undo_warrant_input_digest?: string | null;
   _undo_reason?: string | null;
   _undo_result?: UndoRecordMergeResult;
 }
@@ -691,7 +698,9 @@ async function queryHydratedListEntriesTx(
       }
       params.push(attrDef.slug);
       const sortAttrParam = `$${params.length}`;
-      if (attrDef.type === 'number' || attrDef.type === 'currency' || attrDef.type === 'money') {
+      if (attrDef.type === 'currency' || attrDef.type === 'money') {
+        orderBySql = `(CASE WHEN jsonb_typeof(e.entry_values_json -> ${sortAttrParam}) = 'object' AND ((e.entry_values_json -> ${sortAttrParam}) ->> 'amount_cents') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (((e.entry_values_json -> ${sortAttrParam}) ->> 'amount_cents')::numeric / 100.0) WHEN (e.entry_values_json ->> ${sortAttrParam}) ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (e.entry_values_json ->> ${sortAttrParam})::numeric ELSE NULL END) ${dirSql} NULLS LAST, e.created_at DESC`;
+      } else if (attrDef.type === 'number') {
         orderBySql = `(CASE WHEN (e.entry_values_json ->> ${sortAttrParam}) ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (e.entry_values_json ->> ${sortAttrParam})::numeric ELSE NULL END) ${dirSql} NULLS LAST, e.created_at DESC`;
       } else {
         orderBySql = `LOWER(e.entry_values_json ->> ${sortAttrParam}) ${dirSql} NULLS LAST, e.created_at DESC`;
@@ -776,6 +785,29 @@ async function queryHydratedListEntriesTx(
   return res.rows.map((r) => hydrateListEntryRow(r, targetSlug));
 }
 
+export function activeListEntryExistsSql(listAlias = 'l', entryAlias = 'e'): string {
+  return `(
+    (${listAlias}.target_object_slug = 'person' AND EXISTS (
+      SELECT 1 FROM public.crm_people p
+      WHERE p.org_id = ${entryAlias}.org_id AND p.id = ${entryAlias}.record_id AND p.archived_at IS NULL
+    ))
+    OR (${listAlias}.target_object_slug = 'company' AND EXISTS (
+      SELECT 1 FROM public.crm_companies c
+      WHERE c.org_id = ${entryAlias}.org_id AND c.id = ${entryAlias}.record_id AND c.archived_at IS NULL
+    ))
+    OR (${listAlias}.target_object_slug = 'deal' AND EXISTS (
+      SELECT 1 FROM public.crm_deals d
+      WHERE d.org_id = ${entryAlias}.org_id AND d.id = ${entryAlias}.record_id AND d.archived_at IS NULL
+    ))
+    OR (${listAlias}.target_object_slug NOT IN ('person', 'company', 'deal') AND EXISTS (
+      SELECT 1 FROM public.crm_custom_records cr
+      JOIN public.crm_object_definitions od
+        ON od.org_id = cr.org_id AND od.id = cr.object_id AND od.slug = ${listAlias}.target_object_slug
+      WHERE cr.org_id = ${entryAlias}.org_id AND cr.id = ${entryAlias}.record_id AND cr.archived_at IS NULL
+    ))
+  )`;
+}
+
 export async function getListWithSchema(
   pool: Pool,
   ctx: ActorContext,
@@ -787,7 +819,7 @@ export async function getListWithSchema(
     ctx.orgId,
     `SELECT l.id, l.org_id, l.slug, l.name, l.description, l.target_object_slug,
             l.attributes_schema_json, l.created_at, l.updated_at,
-            COUNT(e.id)::int AS entry_count
+            COUNT(e.id) FILTER (WHERE ${activeListEntryExistsSql('l', 'e')})::int AS entry_count
      FROM public.crm_lists l
      LEFT JOIN public.crm_list_entries e ON e.org_id = l.org_id AND e.list_id = l.id
      WHERE l.slug = $1
@@ -848,7 +880,10 @@ export async function updateListSchema(
       [existing.id, nextName, nextDescription, JSON.stringify(parsed.data.attributes_schema)],
     );
     const countRes = await client.query<{ entry_count: number }>(
-      `SELECT COUNT(*)::int AS entry_count FROM public.crm_list_entries WHERE list_id = $1`,
+      `SELECT COUNT(e.id) FILTER (WHERE ${activeListEntryExistsSql('l', 'e')})::int AS entry_count
+       FROM public.crm_lists l
+       LEFT JOIN public.crm_list_entries e ON e.org_id = l.org_id AND e.list_id = l.id
+       WHERE l.id = $1`,
       [existing.id],
     );
 
@@ -895,7 +930,8 @@ export async function patchListEntryValues(
     const listRes = await client.query<Record<string, unknown>>(
       `SELECT l.id, l.org_id, l.slug, l.name, l.description, l.target_object_slug,
               l.attributes_schema_json, l.created_at, l.updated_at,
-              (SELECT COUNT(*)::int FROM public.crm_list_entries ce WHERE ce.list_id = l.id) AS entry_count
+              (SELECT COUNT(*)::int FROM public.crm_list_entries ce
+               WHERE ce.org_id = l.org_id AND ce.list_id = l.id AND ${activeListEntryExistsSql('l', 'ce')}) AS entry_count
        FROM public.crm_lists l
        WHERE l.slug = $1`,
       [listSlug.trim()],
@@ -984,7 +1020,8 @@ export async function getHydratedListEntries(
     const listRes = await client.query<Record<string, unknown>>(
       `SELECT l.id, l.org_id, l.slug, l.name, l.description, l.target_object_slug,
               l.attributes_schema_json, l.created_at, l.updated_at,
-              (SELECT COUNT(*)::int FROM public.crm_list_entries ce WHERE ce.list_id = l.id) AS entry_count
+              (SELECT COUNT(*)::int FROM public.crm_list_entries ce
+               WHERE ce.org_id = l.org_id AND ce.list_id = l.id AND ${activeListEntryExistsSql('l', 'ce')}) AS entry_count
        FROM public.crm_lists l
        WHERE l.slug = $1`,
       [listSlug.trim()],
@@ -1032,18 +1069,26 @@ function mergePhonesJson(winnerRaw: unknown, loserRaw: unknown): unknown[] {
   return out;
 }
 
-function deriveRecordLabel(objectSlug: string, row: Record<string, unknown>, fallbackId: string): string {
+export function deriveRecordLabel(
+  objectSlug: string,
+  row: Record<string, unknown>,
+  fallbackId: string,
+): string {
+  const safeFallback = `Record ${fallbackId.slice(0, 8)}`;
+  const nonEmpty = (val: unknown): string | null =>
+    typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+
   if (objectSlug === 'company') {
-    return String(row.name ?? row.domain_norm ?? fallbackId);
+    return nonEmpty(row.name) ?? nonEmpty(row.domain_norm) ?? safeFallback;
   }
   if (objectSlug === 'person') {
-    const full = `${String(row.first_name ?? '')} ${String(row.last_name ?? '')}`.trim();
-    return full || String(row.primary_email_norm ?? fallbackId);
+    const full = [nonEmpty(row.first_name), nonEmpty(row.last_name)].filter(Boolean).join(' ').trim();
+    return full || nonEmpty(row.primary_email_norm) || safeFallback;
   }
   if (objectSlug === 'deal') {
-    return String(row.title ?? fallbackId);
+    return nonEmpty(row.title) ?? safeFallback;
   }
-  return String(row.display_name ?? fallbackId);
+  return nonEmpty(row.display_name) ?? safeFallback;
 }
 
 function hydrateMergeSnapshotRow(row: Record<string, unknown>): MergeSnapshotRecord {
@@ -1453,12 +1498,29 @@ export async function mergeRecordsReversible(
           ? 'withdrawn'
           : requestedConsent;
 
-      if (stickyPersonConsent === 'withdrawn' && allCombinedEmails.length > 0) {
-        await suppressAllPersonEmailsTx(client, ctx.orgId, [winnerId, loserId], {
-          reason: 'consent_withdrawn',
-          provenance: 'record_merge',
-          extraEmails: allCombinedEmails,
-        });
+      if (stickyPersonConsent === 'withdrawn') {
+        if (allCombinedEmails.length > 0) {
+          await suppressAllPersonEmailsTx(client, ctx.orgId, [winnerId, loserId], {
+            reason: 'consent_withdrawn',
+            provenance: 'record_merge',
+            extraEmails: allCombinedEmails,
+          });
+        }
+        await client.query(
+          `UPDATE public.crm_agent_proposals
+           SET status = 'expired', updated_at = now()
+           WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+             AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')`,
+          [ctx.orgId, [winnerId, loserId]],
+        );
+        await client.query(
+          `UPDATE public.crm_cadence_runs
+           SET status = 'stopped_consent',
+               stopped_reason = 'record_merge_consent_withdrawn',
+               updated_at = now()
+           WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+          [[winnerId, loserId]],
+        );
       }
     }
 
@@ -1519,7 +1581,8 @@ export async function mergeRecordsReversible(
           if (key === 'domain_norm') boundVal = normalizeDomain(rawVal);
           if (key === 'primary_email_norm') boundVal = normalizeEmail(rawVal);
           if (key === 'custom_fields') {
-            vals.push(JSON.stringify(rawVal ?? {}));
+            const preservedCf = preserveImmutableOriginInCustomFields(winnerRow.custom_fields, rawVal ?? {});
+            vals.push(JSON.stringify(preservedCf));
             sets.push(`custom_fields = $${vals.length}::jsonb`);
           } else {
             vals.push(boundVal);
@@ -1692,6 +1755,40 @@ export async function mergeRecordsReversible(
   });
 }
 
+export async function getMergeSurvivorRow(
+  pool: Pool,
+  ctx: ActorContext,
+  objectSlug: string,
+  recordId: string,
+): Promise<Record<string, unknown> | null> {
+  if (!UUID_RE.test(recordId)) {
+    throw new CrmDomainError(422, 'INVALID_REQUEST', `Invalid record_id UUID '${recordId}'`);
+  }
+  const stdTable = resolveStandardTable(objectSlug);
+  if (stdTable) {
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      pool,
+      ctx.orgId,
+      `SELECT id, owner_id, team_id, visibility_scope, archived_at
+       FROM public.${stdTable}
+       WHERE id = $1`,
+      [recordId],
+    );
+    return res.rows[0] ?? null;
+  }
+  const res = await withOrgReadQuery<Record<string, unknown>>(
+    pool,
+    ctx.orgId,
+    `SELECT cr.id, cr.owner_id, cr.team_id, cr.visibility_scope, cr.archived_at
+     FROM public.crm_custom_records cr
+     JOIN public.crm_object_definitions od
+       ON od.org_id = cr.org_id AND od.id = cr.object_id AND od.slug = $1
+     WHERE cr.id = $2`,
+    [objectSlug, recordId],
+  );
+  return res.rows[0] ?? null;
+}
+
 export async function getMergeSnapshotById(
   pool: Pool,
   ctx: ActorContext,
@@ -1771,6 +1868,7 @@ export async function undoRecordMerge(
   }
   const force = Boolean(opts.force);
   const warrantActionId = opts.warrantActionId?.trim() || null;
+  const warrantInputDigest = opts.warrantInputDigest?.trim() || null;
 
   return withOrgTx(pool, ctx.orgId, async (client) => {
     // 1. Lock snapshot FOR UPDATE
@@ -1788,7 +1886,16 @@ export async function undoRecordMerge(
 
     const repointed = (snapRow.repointed_json ?? {}) as Partial<RepointedManifest>;
     if (String(snapRow.status) === 'undone') {
-      if (warrantActionId && repointed._undo_warrant_action_id === warrantActionId && repointed._undo_result) {
+      const digestMatches =
+        !warrantInputDigest ||
+        !repointed._undo_warrant_input_digest ||
+        repointed._undo_warrant_input_digest === warrantInputDigest;
+      if (
+        warrantActionId &&
+        repointed._undo_warrant_action_id === warrantActionId &&
+        digestMatches &&
+        repointed._undo_result
+      ) {
         return { ...repointed._undo_result, already_undone: true };
       }
       throw new CrmDomainError(
@@ -1831,7 +1938,7 @@ export async function undoRecordMerge(
       lockedRows = res.rows;
     } else if (meta.kind === 'custom' && meta.objectId) {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT *, (updated_at > $2::timestamptz) AS modified_after_merge
+        `SELECT *, (updated_at > $3::timestamptz) AS modified_after_merge
          FROM public.crm_custom_records
          WHERE object_id = $1 AND id = ANY($2::uuid[])
          ORDER BY id ASC
@@ -1851,6 +1958,24 @@ export async function undoRecordMerge(
         'MERGE_UNDO_CONFLICT',
         'Cannot undo merge because winner or loser record no longer exists',
         { merge_id: mergeId, winner_id: winnerId, loser_id: loserId },
+      );
+    }
+
+    opts.assertWinnerInScope?.(winnerNow);
+
+    if (winnerNow.archived_at != null) {
+      throw new CrmDomainError(
+        409,
+        'MERGE_UNDO_CONFLICT',
+        'Cannot undo merge because the survivor record was subsequently archived or merged into another record. Undo the later merge or restore the survivor first.',
+        {
+          merge_id: mergeId,
+          object_slug: objectSlug,
+          winner_id: winnerId,
+          loser_id: loserId,
+          winner_archived_at: toIsoString(winnerNow.archived_at),
+          force_blocked: true,
+        },
       );
     }
 
@@ -1953,6 +2078,7 @@ export async function undoRecordMerge(
             : String(winnerBefore.consent_state ?? 'unknown');
 
         const restoredLoserConsent =
+          String(winnerNow.consent_state ?? '') === 'withdrawn' ||
           String(loserNow.consent_state ?? '') === 'withdrawn' ||
           String(loserBefore.consent_state ?? '') === 'withdrawn' ||
           loserHasSuppressed
@@ -2018,6 +2144,38 @@ export async function undoRecordMerge(
             JSON.stringify(loserBefore.custom_fields ?? {}),
           ],
         );
+
+        const withdrawnRestoredIds: string[] = [];
+        if (restoredWinnerConsent === 'withdrawn') withdrawnRestoredIds.push(winnerId);
+        if (restoredLoserConsent === 'withdrawn') withdrawnRestoredIds.push(loserId);
+        if (withdrawnRestoredIds.length > 0) {
+          const withdrawnEmails = [
+            ...(restoredWinnerConsent === 'withdrawn' ? winnerBeforeEmails : []),
+            ...(restoredLoserConsent === 'withdrawn' ? loserBeforeEmails : []),
+          ];
+          if (withdrawnEmails.length > 0) {
+            await suppressAllPersonEmailsTx(client, ctx.orgId, withdrawnRestoredIds, {
+              reason: 'consent_withdrawn',
+              provenance: 'record_merge_undo',
+              extraEmails: withdrawnEmails,
+            });
+          }
+          await client.query(
+            `UPDATE public.crm_agent_proposals
+             SET status = 'expired', updated_at = now()
+             WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+               AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')`,
+            [ctx.orgId, withdrawnRestoredIds],
+          );
+          await client.query(
+            `UPDATE public.crm_cadence_runs
+             SET status = 'stopped_consent',
+                 stopped_reason = 'record_merge_consent_withdrawn',
+                 updated_at = now()
+             WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+            [withdrawnRestoredIds],
+          );
+        }
       } else if (objectSlug === 'deal') {
         await client.query(
           `UPDATE public.crm_deals
@@ -2423,6 +2581,7 @@ export async function undoRecordMerge(
         ctx.actorId,
         JSON.stringify({
           _undo_warrant_action_id: warrantActionId,
+          _undo_warrant_input_digest: warrantInputDigest,
           _undo_reason: opts.reason ?? null,
           _undo_result: result,
         }),

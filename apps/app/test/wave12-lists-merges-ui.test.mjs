@@ -19,8 +19,17 @@ const {
   ListEntriesGrid,
   formatAttributeCellValue,
   formatRelationshipRecency,
+  initialListCellDraft,
+  isInteractiveOrTypingElement,
+  parseListCellDraft,
   patchListEntryCell,
+  shouldIgnoreListGridKeydown,
 } = require('../src/components/ListEntriesGrid.tsx');
+
+const {
+  RecentMergeUndoBanner,
+  consumeAddColumnQueryAction,
+} = require('../src/components/DirectoryView.tsx');
 
 const {
   MultiValueChipEditor,
@@ -388,5 +397,146 @@ describe('Wave 12C UI: ListAttributeEditorDrawer, ListEntriesGrid, MultiValueChi
       if (prevAllowLocal === undefined) delete process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL;
       else process.env.ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL = prevAllowLocal;
     }
+  });
+
+  it('B6 & P3: ListEntriesGrid guards modal dialogs and interactive targets from keyboard hijacking and validates numeric cell drafts without NaN->null wiping', () => {
+    const plainCell = { tagName: 'TD', isContentEditable: false, closest: () => null };
+    const buttonEl = { tagName: 'BUTTON', isContentEditable: false, closest: () => ({}) };
+    const linkEl = { tagName: 'A', isContentEditable: false, closest: () => ({}) };
+    const insideCombobox = {
+      tagName: 'SPAN',
+      isContentEditable: false,
+      closest: (sel) => (sel.includes('[role="combobox"]') ? {} : null),
+    };
+    const insideMenuitem = {
+      tagName: 'SPAN',
+      isContentEditable: false,
+      closest: (sel) => (sel.includes('[role="menuitem"]') ? {} : null),
+    };
+    const contentEditableEl = { tagName: 'DIV', isContentEditable: true, closest: () => ({}) };
+
+    // Modal open -> ignores EVERY shortcut including Enter, j, k, o, Escape
+    for (const key of ['j', 'k', 'ArrowDown', 'ArrowUp', 'o', 'Enter', 'Escape']) {
+      assert.equal(
+        shouldIgnoreListGridKeydown({ key, target: plainCell }, { modalOpen: true, isEditing: false }),
+        true,
+        `Expected key '${key}' to be ignored when a modal dialog is open`,
+      );
+    }
+
+    // Interactive/typing elements -> ignored for Enter, Space, o, j, k
+    for (const target of [buttonEl, linkEl, insideCombobox, insideMenuitem, contentEditableEl]) {
+      assert.equal(isInteractiveOrTypingElement(target), true);
+      for (const key of ['Enter', ' ', 'o', 'j', 'k']) {
+        assert.equal(
+          shouldIgnoreListGridKeydown({ key, target }, { modalOpen: false, isEditing: false }),
+          true,
+          `Expected key '${key}' to be ignored on interactive element`,
+        );
+      }
+    }
+
+    // Space is never hijacked even on a plain table cell; j/k/o/Enter work on plain cells when no modal is open
+    assert.equal(
+      shouldIgnoreListGridKeydown({ key: ' ', target: plainCell }, { modalOpen: false, isEditing: false }),
+      true,
+    );
+    for (const key of ['j', 'k', 'o', 'Enter']) {
+      assert.equal(
+        shouldIgnoreListGridKeydown({ key, target: plainCell }, { modalOpen: false, isEditing: false }),
+        false,
+        `Expected key '${key}' to be handled on non-interactive cell when no modal is open`,
+      );
+    }
+
+    // P3: Numeric/currency validation rejects non-numeric strings instead of coercing NaN -> null
+    const rankAttr = { slug: 'rank', label: 'Rank', type: 'number', required: false };
+    const budgetAttr = { slug: 'budget', label: 'Budget', type: 'currency', required: false, currency: 'USD' };
+    for (const bad of ['abc', '12px', 'NaN', 'Infinity', '1e3']) {
+      const r1 = parseListCellDraft(rankAttr, bad);
+      assert.equal(r1.ok, false, `Expected '${bad}' to fail numeric validation`);
+      assert.match(r1.error, /valid number/);
+      const r2 = parseListCellDraft(budgetAttr, bad);
+      assert.equal(r2.ok, false, `Expected '${bad}' to fail currency validation`);
+    }
+    assert.deepEqual(parseListCellDraft(rankAttr, ''), { ok: true, value: null });
+    assert.deepEqual(parseListCellDraft(rankAttr, '42.5'), { ok: true, value: 42.5 });
+    assert.deepEqual(parseListCellDraft(budgetAttr, '1500'), { ok: true, value: 1500 });
+    assert.equal(initialListCellDraft(budgetAttr, { amount_cents: 12345, currency: 'USD' }), '123.45');
+  });
+
+  it('B6 & P2: Cmd+K ?action=add_column is consumed once without reopening after save, and RecentMergeUndoBanner renders role="alert" error styling when error is set', () => {
+    // 1. First navigation to /directory/lists?list=target_accounts&action=add_column opens drawer once and strips action param
+    const first = consumeAddColumnQueryAction({
+      activeSlug: 'lists',
+      activeListSlug: 'target_accounts',
+      queryString: 'list=target_accounts&action=add_column',
+      lastConsumedKey: null,
+    });
+    assert.equal(first.shouldOpen, true);
+    assert.equal(first.nextConsumedKey, 'target_accounts:add_column');
+    assert.equal(first.replaceHref, '/directory/lists?list=target_accounts');
+
+    // 2. Saving columns updates activeList while params might not have flushed yet -> MUST NOT reopen drawer!
+    const afterSaveSameParams = consumeAddColumnQueryAction({
+      activeSlug: 'lists',
+      activeListSlug: 'target_accounts',
+      queryString: 'list=target_accounts&action=add_column',
+      lastConsumedKey: first.nextConsumedKey,
+    });
+    assert.equal(afterSaveSameParams.shouldOpen, false);
+    assert.equal(afterSaveSameParams.replaceHref, null);
+
+    // 3. Once URL clears action param, ref resets so future Cmd+K trigger can open the drawer again
+    const afterClear = consumeAddColumnQueryAction({
+      activeSlug: 'lists',
+      activeListSlug: 'target_accounts',
+      queryString: 'list=target_accounts',
+      lastConsumedKey: first.nextConsumedKey,
+    });
+    assert.equal(afterClear.shouldOpen, false);
+    assert.equal(afterClear.nextConsumedKey, null);
+
+    const reTriggered = consumeAddColumnQueryAction({
+      activeSlug: 'lists',
+      activeListSlug: 'target_accounts',
+      queryString: 'list=target_accounts&action=add_column',
+      lastConsumedKey: afterClear.nextConsumedKey,
+    });
+    assert.equal(reTriggered.shouldOpen, true);
+
+    // P2: RecentMergeUndoBanner success vs error semantics & styling
+    const okHtml = renderToStaticMarkup(
+      createElement(RecentMergeUndoBanner, {
+        banner: { mergeId: 'm1', busy: false, error: null, conflict: false },
+        onUndo: () => {},
+        onOpenHistory: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    assert.match(okHtml, /role="status"/);
+    assert.match(okHtml, /crm-subtle-banner/);
+    assert.match(okHtml, /var\(--ds-success-soft\)/);
+    assert.match(okHtml, /Undo merge/);
+
+    const errHtml = renderToStaticMarkup(
+      createElement(RecentMergeUndoBanner, {
+        banner: {
+          mergeId: 'm1',
+          busy: false,
+          error: 'Winner modified after merge. Click Force undo to restore both records.',
+          conflict: true,
+        },
+        onUndo: () => {},
+        onOpenHistory: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    assert.match(errHtml, /role="alert"/);
+    assert.match(errHtml, /crm-gate-callout/);
+    assert.doesNotMatch(errHtml, /role="status"/);
+    assert.doesNotMatch(errHtml, /var\(--ds-success-soft\)/);
+    assert.match(errHtml, /Winner modified after merge/);
+    assert.match(errHtml, /Force undo/);
   });
 });

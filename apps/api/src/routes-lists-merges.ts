@@ -6,6 +6,7 @@ import {
   getObjectRule,
   matchesRowScope,
   patchListEntryValuesRequestSchema,
+  RbacDeniedError,
   undoRecordMergeRequestSchema,
   updateListSchemaRequestSchema,
   type EffectiveRolePolicy,
@@ -14,9 +15,11 @@ import {
 import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
   CrmDomainError,
+  deriveRecordLabel,
   getHydratedListEntries,
   getListWithSchema,
   getMergeSnapshotById,
+  getMergeSurvivorRow,
   listMergeSnapshots,
   patchListEntryValues,
   undoRecordMerge,
@@ -44,13 +47,14 @@ export interface ListsAndMergesRoutesDeps {
   resolveActorPolicy: (actor: ActorContext) => Promise<EffectiveRolePolicy>;
 }
 
-interface VerifiedWarrant {
+export interface VerifiedMergeWarrant {
   actionId: string;
   warrantToken: string;
+  inputDigest: string;
 }
 
-type WarrantGateOutcome =
-  | { allowed: true; warrant: VerifiedWarrant }
+export type MergeWarrantGateOutcome =
+  | { allowed: true; warrant: VerifiedMergeWarrant }
   | { allowed: false; response: Response };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -75,16 +79,6 @@ const ENTRY_ENVELOPE_KEYS = [
 
 function isAgentActor(actor: ActorContext): boolean {
   return actor.actorKind === 'agent' || Boolean(actor.agentPrincipal);
-}
-
-function extractWarrantToken(
-  bodyToken: string | undefined,
-  headerToken: string | undefined,
-): string | undefined {
-  const raw = bodyToken ?? headerToken;
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function assertUuidParam(raw: string, label: string): string {
@@ -121,22 +115,264 @@ function maskHydratedListEntry(
   policy: EffectiveRolePolicy,
   targetObjectSlug: string,
 ): Record<string, unknown> {
+  const hidden = new Set(getObjectRule(policy, targetObjectSlug).hidden_fields);
+  const hideRelScore = hidden.has('relationship_score') || hidden.has('score');
   const masked = applyReadFieldMask(entry, policy, targetObjectSlug);
+  if (hideRelScore) {
+    delete masked.relationship_score;
+    delete masked.score;
+    delete masked.relationship_tier;
+    delete masked.tier;
+  }
   for (const key of ENTRY_ENVELOPE_KEYS) {
-    if (key in entry) {
-      masked[key] = entry[key];
+    if (!(key in entry)) continue;
+    if (hidden.has(key)) continue;
+    if (
+      hideRelScore &&
+      (key === 'relationship_score' ||
+        key === 'score' ||
+        key === 'relationship_tier' ||
+        key === 'tier')
+    ) {
+      continue;
     }
+    masked[key] = entry[key];
   }
   return masked;
 }
 
-function buildMergeUndoWarrantIdempotencyKey(
+function sanitizeRepointedJson(
+  repointedJson: Record<string, unknown>,
+  policy: EffectiveRolePolicy,
+  objectSlug: string,
+): Record<string, unknown> {
+  const hidden = new Set(getObjectRule(policy, objectSlug).hidden_fields);
+  if (hidden.size === 0) return repointedJson;
+
+  const out: Record<string, unknown> = { ...repointedJson };
+  if (
+    objectSlug === 'person' &&
+    (hidden.has('primary_email_norm') || hidden.has('emails_json'))
+  ) {
+    if (Array.isArray(out.moved_email_identities)) {
+      out.moved_email_identities = out.moved_email_identities.map((item) =>
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? { ...(item as Record<string, unknown>), email_norm: '[redacted]' }
+          : '[redacted]',
+      );
+    }
+    if (Array.isArray(out.deleted_duplicate_email_identities)) {
+      out.deleted_duplicate_email_identities = out.deleted_duplicate_email_identities.map((item) =>
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? { ...(item as Record<string, unknown>), email_norm: '[redacted]' }
+          : '[redacted]',
+      );
+    }
+    if (Array.isArray(out.added_winner_email_identities)) {
+      out.added_winner_email_identities = out.added_winner_email_identities.map(() => '[redacted]');
+    }
+  }
+
+  if (Array.isArray(out.deleted_field_unique_rows)) {
+    out.deleted_field_unique_rows = out.deleted_field_unique_rows.map((item) =>
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? { ...(item as Record<string, unknown>), norm_value: '[redacted]' }
+        : '[redacted]',
+    );
+  }
+
+  return out;
+}
+
+function buildMergeWarrantIdempotencyKey(
+  prefix: string,
   orgId: string,
+  action: string,
   target: string,
   input: Record<string, unknown>,
 ): string {
-  const digest = sha256Hex(JSON.stringify({ orgId, action: 'crm.record.merge_undo', target, input })).slice(0, 24);
-  return `crm_w12c_merge_undo_${digest}`;
+  const digest = sha256Hex(JSON.stringify({ orgId, action, target, input })).slice(0, 24);
+  return `${prefix}_${digest}`;
+}
+
+export async function enforceRecordMergeAgentWarrant(
+  c: ApiContext,
+  actor: ActorContext,
+  deps: {
+    ledger?: ActionLedgerPort;
+    isLocalLedger?: boolean;
+    events: EventEmitterPort;
+  },
+  spec: {
+    action: 'crm.merge_records' | 'crm.record.merge_undo';
+    target: string;
+    warrantToken: unknown;
+    rawWarrantTokenProvided?: boolean;
+    input: Record<string, unknown>;
+    details: Record<string, unknown>;
+    message: string;
+    idempotencyPrefix: string;
+    onConsumedWarrantReplay?: (actionId: string, inputDigest: string) => Response | null;
+  },
+): Promise<MergeWarrantGateOutcome> {
+  const { ledger, isLocalLedger, events } = deps;
+  const binding = buildWarrantBinding({
+    action: spec.action,
+    target: spec.target,
+    subject: `org:${actor.orgId}`,
+    input: spec.input,
+  });
+
+  if (spec.rawWarrantTokenProvided || spec.warrantToken !== undefined) {
+    if (typeof spec.warrantToken !== 'string' || !spec.warrantToken.trim()) {
+      throw new CrmDomainError(403, 'INVALID_WARRANT', 'Approval warrant token must be a non-empty string', {
+        ...spec.details,
+        action: spec.action,
+      });
+    }
+    const token = spec.warrantToken.trim();
+    if (!ledger) {
+      throw new CrmDomainError(
+        403,
+        'APPROVAL_REQUIRED',
+        'Archway Action Ledger must be configured to verify approval warrants for agent record merges',
+        { ...spec.details, action: spec.action, ledger_configured: false, requires_warrant: true },
+      );
+    }
+    const verified = await ledger.verifyWarrant(token, binding.action, {
+      target: binding.target,
+      subject: binding.subject,
+      inputDigest: binding.inputDigest,
+    });
+    if (!verified.valid || !verified.actionId) {
+      if (
+        verified.actionId &&
+        verified.reason === 'Warrant already consumed' &&
+        spec.onConsumedWarrantReplay
+      ) {
+        const replayRes = spec.onConsumedWarrantReplay(verified.actionId, binding.inputDigest);
+        if (replayRes) {
+          return { allowed: false, response: replayRes };
+        }
+      }
+      throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? spec.message, {
+        ...spec.details,
+        action: spec.action,
+        reason: verified.reason ?? 'invalid_warrant',
+      });
+    }
+    return {
+      allowed: true,
+      warrant: { actionId: verified.actionId, warrantToken: token, inputDigest: binding.inputDigest },
+    };
+  }
+
+  if (!ledger) {
+    throw new CrmDomainError(403, 'APPROVAL_REQUIRED', spec.message, {
+      ...spec.details,
+      action: spec.action,
+      ledger_configured: false,
+      requires_warrant: true,
+    });
+  }
+
+  const proposal = await ledger.propose({
+    action: binding.action,
+    target: binding.target,
+    subject: binding.subject,
+    input: binding.input,
+    risk: 'high',
+    idempotencyKey: buildMergeWarrantIdempotencyKey(
+      spec.idempotencyPrefix,
+      actor.orgId,
+      binding.action,
+      binding.target,
+      binding.input,
+    ),
+  });
+
+  if (proposal.status === 'denied') {
+    throw new CrmDomainError(
+      403,
+      'ACTION_DENIED',
+      proposal.reason || `Action '${spec.action}' denied by Action Ledger`,
+      { ...spec.details, action: spec.action, actionId: proposal.actionId },
+    );
+  }
+
+  if (proposal.status === 'pending_approval') {
+    await events.emit(actor.orgId, 'crm_approval_requested', {
+      kind: spec.action,
+      target: binding.target,
+      action_id: proposal.actionId,
+      approval_url: proposal.approvalUrl,
+      occurred_at: new Date().toISOString(),
+    });
+    return {
+      allowed: false,
+      response: c.json(
+        {
+          ok: false,
+          governed: 'pending_approval' as const,
+          actionId: proposal.actionId,
+          approvalUrl: proposal.approvalUrl,
+          error: {
+            code: 'APPROVAL_REQUIRED',
+            message: spec.message,
+            details: {
+              ...spec.details,
+              action: spec.action,
+              governed: 'pending_approval',
+              actionId: proposal.actionId,
+              approvalUrl: proposal.approvalUrl,
+              requires_warrant: true,
+            },
+          },
+        },
+        403,
+      ),
+    };
+  }
+
+  if (!proposal.warrantToken || !proposal.actionId) {
+    throw new CrmDomainError(403, 'APPROVAL_REQUIRED', spec.message, {
+      ...spec.details,
+      action: spec.action,
+      requires_warrant: true,
+    });
+  }
+
+  if (isLocalLedger) {
+    const verified = await ledger.verifyWarrant(proposal.warrantToken, binding.action, {
+      target: binding.target,
+      subject: binding.subject,
+      inputDigest: binding.inputDigest,
+    });
+    if (!verified.valid || !verified.actionId) {
+      throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? spec.message, {
+        ...spec.details,
+        action: spec.action,
+        reason: verified.reason ?? 'invalid_warrant',
+      });
+    }
+    return {
+      allowed: true,
+      warrant: {
+        actionId: verified.actionId,
+        warrantToken: proposal.warrantToken,
+        inputDigest: binding.inputDigest,
+      },
+    };
+  }
+
+  return {
+    allowed: true,
+    warrant: {
+      actionId: proposal.actionId,
+      warrantToken: proposal.warrantToken,
+      inputDigest: binding.inputDigest,
+    },
+  };
 }
 
 export function registerListsAndMergesRoutes(
@@ -144,153 +380,6 @@ export function registerListsAndMergesRoutes(
   deps: ListsAndMergesRoutesDeps,
 ): void {
   const { pool, repo, events, ledger, isLocalLedger, resolveActorPolicy } = deps;
-
-  const enforceMergeUndoAgentWarrant = async (
-    c: ApiContext,
-    actor: ActorContext,
-    spec: {
-      mergeId: string;
-      warrantToken: string | undefined;
-      input: Record<string, unknown>;
-      details: Record<string, unknown>;
-    },
-  ): Promise<WarrantGateOutcome> => {
-    const action = 'crm.record.merge_undo';
-    const target = `merge:${spec.mergeId}`;
-    const binding = buildWarrantBinding({
-      action,
-      target,
-      subject: `org:${actor.orgId}`,
-      input: spec.input,
-    });
-    const message = `Agent undo of record merge '${spec.mergeId}' requires a pre-verified Action Ledger war_v1 warrant`;
-
-    if (spec.warrantToken) {
-      if (!spec.warrantToken.startsWith('war_v1')) {
-        throw new CrmDomainError(403, 'INVALID_WARRANT', 'Merge undo warrant must be a valid war_v1 token', {
-          ...spec.details,
-          action,
-        });
-      }
-      if (!ledger) {
-        throw new CrmDomainError(
-          403,
-          'APPROVAL_REQUIRED',
-          'Archway Action Ledger must be configured to verify approval warrants for agent merge undo',
-          { ...spec.details, action, ledger_configured: false, requires_warrant: true },
-        );
-      }
-      const verified = await ledger.verifyWarrant(spec.warrantToken, binding.action, {
-        target: binding.target,
-        subject: binding.subject,
-        inputDigest: binding.inputDigest,
-      });
-      if (!verified.valid || !verified.actionId) {
-        throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? message, {
-          ...spec.details,
-          action,
-          reason: verified.reason ?? 'invalid_warrant',
-        });
-      }
-      return {
-        allowed: true,
-        warrant: { actionId: verified.actionId, warrantToken: spec.warrantToken },
-      };
-    }
-
-    if (!ledger) {
-      throw new CrmDomainError(403, 'APPROVAL_REQUIRED', message, {
-        ...spec.details,
-        action,
-        ledger_configured: false,
-        requires_warrant: true,
-      });
-    }
-
-    const proposal = await ledger.propose({
-      action: binding.action,
-      target: binding.target,
-      subject: binding.subject,
-      input: binding.input,
-      risk: 'high',
-      idempotencyKey: buildMergeUndoWarrantIdempotencyKey(actor.orgId, binding.target, binding.input),
-    });
-
-    if (proposal.status === 'denied') {
-      throw new CrmDomainError(
-        403,
-        'ACTION_DENIED',
-        proposal.reason || `Action '${action}' denied by Action Ledger`,
-        { ...spec.details, action, actionId: proposal.actionId },
-      );
-    }
-
-    if (proposal.status === 'pending_approval') {
-      await events.emit(actor.orgId, 'crm_approval_requested', {
-        kind: action,
-        target: binding.target,
-        action_id: proposal.actionId,
-        approval_url: proposal.approvalUrl,
-        occurred_at: new Date().toISOString(),
-      });
-      return {
-        allowed: false,
-        response: c.json(
-          {
-            ok: false,
-            governed: 'pending_approval' as const,
-            actionId: proposal.actionId,
-            approvalUrl: proposal.approvalUrl,
-            error: {
-              code: 'APPROVAL_REQUIRED',
-              message,
-              details: {
-                ...spec.details,
-                action,
-                governed: 'pending_approval',
-                actionId: proposal.actionId,
-                approvalUrl: proposal.approvalUrl,
-                requires_warrant: true,
-              },
-            },
-          },
-          403,
-        ),
-      };
-    }
-
-    if (!proposal.warrantToken || !proposal.actionId) {
-      throw new CrmDomainError(403, 'APPROVAL_REQUIRED', message, {
-        ...spec.details,
-        action,
-        requires_warrant: true,
-      });
-    }
-
-    if (isLocalLedger) {
-      const verified = await ledger.verifyWarrant(proposal.warrantToken, binding.action, {
-        target: binding.target,
-        subject: binding.subject,
-        inputDigest: binding.inputDigest,
-      });
-      if (!verified.valid || !verified.actionId) {
-        throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? message, {
-          ...spec.details,
-          action,
-          reason: verified.reason ?? 'invalid_warrant',
-        });
-      }
-      return {
-        allowed: true,
-        warrant: { actionId: verified.actionId, warrantToken: proposal.warrantToken },
-      };
-    }
-
-    return {
-      allowed: true,
-      warrant: { actionId: proposal.actionId, warrantToken: proposal.warrantToken },
-    };
-  };
 
   // =========================================================================
   // 1. GET /v1/lists/:slug — List metadata + typed attributes_schema
@@ -367,16 +456,36 @@ export function registerListsAndMergesRoutes(
       sortDir = qSortDir;
     }
 
+    const existingList = await getListWithSchema(pool, actor, slug);
+    const policy = await resolveActorPolicy(actor);
+    const targetSlug = existingList.target_object_slug;
+    assertObjectAccess(policy, targetSlug, 'read');
+
+    if (qSortBy && !qSortBy.startsWith('attr:')) {
+      const hidden = new Set(getObjectRule(policy, targetSlug).hidden_fields);
+      if (hidden.size > 0) {
+        const probed: string[] = [];
+        if (hidden.has(qSortBy)) probed.push(qSortBy);
+        if (qSortBy === 'score' && hidden.has('relationship_score')) probed.push('relationship_score');
+        if (qSortBy === 'relationship_score' && hidden.has('score')) probed.push('score');
+        if (qSortBy === 'company_name' && hidden.has('company_id')) probed.push('company_id');
+        if (probed.length > 0) {
+          const uniqueProbed = Array.from(new Set(probed));
+          throw new RbacDeniedError(
+            'RBAC_FIELD_FORBIDDEN',
+            `Role policy hides fields: ${uniqueProbed.join(', ')}`,
+            uniqueProbed,
+          );
+        }
+      }
+    }
+
     const out = await getHydratedListEntries(pool, actor, slug, {
       sort_by: qSortBy,
       sort_dir: sortDir,
       filter_attr: qFilterAttr,
       filter_value: qFilterValue !== undefined ? qFilterValue : undefined,
     });
-
-    const policy = await resolveActorPolicy(actor);
-    const targetSlug = out.list.target_object_slug;
-    assertObjectAccess(policy, targetSlug, 'read');
 
     const visibleEntries = out.entries
       .filter((entry) => matchesRowScope(entry, policy, targetSlug, actor.actorId, actor.teamIds ?? []))
@@ -485,7 +594,6 @@ export function registerListsAndMergesRoutes(
 
     const merges = rawMerges
       .filter((m) => {
-        if (actor.role === 'admin') return true;
         const rule = getObjectRule(policy, m.object_slug);
         if (!rule.object_access.read) return false;
         if (rule.row_scope === 'all') return true;
@@ -494,11 +602,18 @@ export function registerListsAndMergesRoutes(
           matchesRowScope(m.loser_before_json, policy, m.object_slug, actor.actorId, actor.teamIds ?? [])
         );
       })
-      .map((m) => ({
-        ...m,
-        winner_before_json: applyReadFieldMask(m.winner_before_json, policy, m.object_slug),
-        loser_before_json: applyReadFieldMask(m.loser_before_json, policy, m.object_slug),
-      }));
+      .map((m) => {
+        const maskedWinner = applyReadFieldMask(m.winner_before_json, policy, m.object_slug);
+        const maskedLoser = applyReadFieldMask(m.loser_before_json, policy, m.object_slug);
+        return {
+          ...m,
+          winner_label: deriveRecordLabel(m.object_slug, maskedWinner, m.winner_id),
+          loser_label: deriveRecordLabel(m.object_slug, maskedLoser, m.loser_id),
+          winner_before_json: maskedWinner,
+          loser_before_json: maskedLoser,
+          repointed_json: sanitizeRepointedJson(m.repointed_json, policy, m.object_slug),
+        };
+      });
 
     c.header('cache-control', 'no-store');
     return c.json({ ok: true, merges });
@@ -530,20 +645,22 @@ export function registerListsAndMergesRoutes(
     assertObjectAccess(policy, snapshot.object_slug, 'update');
     assertObjectAccess(policy, snapshot.object_slug, 'delete');
 
-    if (getObjectRule(policy, snapshot.object_slug).row_scope !== 'all') {
+    const rule = getObjectRule(policy, snapshot.object_slug);
+    const teamMemberIds = actor.teamIds ?? [];
+    if (rule.row_scope !== 'all') {
       const canWinner = matchesRowScope(
         snapshot.winner_before_json,
         policy,
         snapshot.object_slug,
         actor.actorId,
-        actor.teamIds ?? [],
+        teamMemberIds,
       );
       const canLoser = matchesRowScope(
         snapshot.loser_before_json,
         policy,
         snapshot.object_slug,
         actor.actorId,
-        actor.teamIds ?? [],
+        teamMemberIds,
       );
       if (!canWinner || !canLoser) {
         throw new CrmDomainError(
@@ -552,34 +669,74 @@ export function registerListsAndMergesRoutes(
           `Role policy restricts undoing merge '${mergeId}' on '${snapshot.object_slug}'`,
         );
       }
+
+      const currentWinner = await getMergeSurvivorRow(
+        pool,
+        actor,
+        snapshot.object_slug,
+        snapshot.winner_id,
+      );
+      if (
+        !currentWinner ||
+        !matchesRowScope(currentWinner, policy, snapshot.object_slug, actor.actorId, teamMemberIds)
+      ) {
+        throw new RbacDeniedError(
+          'RBAC_OBJECT_FORBIDDEN',
+          `Role policy restricts undoing merge '${mergeId}' because survivor '${snapshot.winner_id}' is outside your row scope`,
+        );
+      }
     }
 
     const effectiveForce = Boolean(parsed.data.force || parsed.data.force_overwrite_modified);
-    let verifiedWarrant: VerifiedWarrant | null = null;
+    let verifiedWarrant: VerifiedMergeWarrant | null = null;
 
     if (isAgentActor(actor)) {
-      const warrantToken = extractWarrantToken(
-        parsed.data.warrant_token,
-        c.req.header('x-archway-warrant'),
+      const headerRaw = c.req.header('x-archway-warrant');
+      const rawToken = parsed.data.warrant_token ?? headerRaw;
+      const gate = await enforceRecordMergeAgentWarrant(
+        c,
+        actor,
+        { ledger, isLocalLedger, events },
+        {
+          action: 'crm.record.merge_undo',
+          target: `merge:${mergeId}`,
+          warrantToken: rawToken,
+          rawWarrantTokenProvided: parsed.data.warrant_token !== undefined || headerRaw !== undefined,
+          input: {
+            merge_id: mergeId,
+            object_slug: snapshot.object_slug,
+            winner_id: snapshot.winner_id,
+            loser_id: snapshot.loser_id,
+            force: effectiveForce,
+            reason: parsed.data.reason ?? null,
+          },
+          details: {
+            merge_id: mergeId,
+            object_slug: snapshot.object_slug,
+            winner_id: snapshot.winner_id,
+            loser_id: snapshot.loser_id,
+          },
+          message: `Agent undo of record merge '${mergeId}' requires a pre-verified Action Ledger warrant`,
+          idempotencyPrefix: 'crm_w12c_merge_undo',
+          onConsumedWarrantReplay: (consumedActionId, inputDigest) => {
+            if (snapshot.status !== 'undone') return null;
+            const rep = snapshot.repointed_json;
+            if (
+              rep._undo_warrant_action_id === consumedActionId &&
+              rep._undo_warrant_input_digest === inputDigest &&
+              rep._undo_result &&
+              typeof rep._undo_result === 'object'
+            ) {
+              return c.json({
+                ok: true,
+                ...(rep._undo_result as Record<string, unknown>),
+                already_undone: true,
+              });
+            }
+            return null;
+          },
+        },
       );
-      const gate = await enforceMergeUndoAgentWarrant(c, actor, {
-        mergeId,
-        warrantToken,
-        input: {
-          merge_id: mergeId,
-          object_slug: snapshot.object_slug,
-          winner_id: snapshot.winner_id,
-          loser_id: snapshot.loser_id,
-          force: effectiveForce,
-          reason: parsed.data.reason ?? null,
-        },
-        details: {
-          merge_id: mergeId,
-          object_slug: snapshot.object_slug,
-          winner_id: snapshot.winner_id,
-          loser_id: snapshot.loser_id,
-        },
-      });
       if (!gate.allowed) return gate.response;
       verifiedWarrant = gate.warrant;
     }
@@ -593,6 +750,18 @@ export function registerListsAndMergesRoutes(
         force: effectiveForce,
         reason: parsed.data.reason,
         warrantActionId: verifiedWarrant?.actionId ?? null,
+        warrantInputDigest: verifiedWarrant?.inputDigest ?? null,
+        assertWinnerInScope:
+          rule.row_scope !== 'all'
+            ? (winnerNow) => {
+                if (!matchesRowScope(winnerNow, policy, snapshot.object_slug, actor.actorId, teamMemberIds)) {
+                  throw new RbacDeniedError(
+                    'RBAC_OBJECT_FORBIDDEN',
+                    `Role policy restricts undoing merge '${mergeId}' because survivor '${snapshot.winner_id}' is outside your row scope`,
+                  );
+                }
+              }
+            : undefined,
       });
 
       if (verifiedWarrant && ledger) {

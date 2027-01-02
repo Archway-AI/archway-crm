@@ -796,6 +796,98 @@ export function classifyBulkBuyerRoomOutcome(input: {
   return { url: null, reason: 'Could not create. Check the record before trying again.' };
 }
 
+export interface RecentMergeBannerState {
+  mergeId: string;
+  busy: boolean;
+  error: string | null;
+  conflict: boolean;
+}
+
+export function consumeAddColumnQueryAction(input: {
+  activeSlug: string;
+  activeListSlug: string | null;
+  queryString: string;
+  lastConsumedKey: string | null;
+}): { shouldOpen: boolean; nextConsumedKey: string | null; replaceHref: string | null } {
+  const sp = new URLSearchParams(input.queryString);
+  if (sp.get('action') !== 'add_column') {
+    return { shouldOpen: false, nextConsumedKey: null, replaceHref: null };
+  }
+  if (input.activeSlug !== 'lists' || !input.activeListSlug) {
+    return { shouldOpen: false, nextConsumedKey: input.lastConsumedKey, replaceHref: null };
+  }
+  const key = `${input.activeListSlug}:add_column`;
+  if (input.lastConsumedKey === key) {
+    return { shouldOpen: false, nextConsumedKey: key, replaceHref: null };
+  }
+  sp.delete('action');
+  const nextQuery = sp.toString();
+  return {
+    shouldOpen: true,
+    nextConsumedKey: key,
+    replaceHref: nextQuery ? `/directory/lists?${nextQuery}` : '/directory/lists',
+  };
+}
+
+export function RecentMergeUndoBanner({
+  banner,
+  onUndo,
+  onOpenHistory,
+  onDismiss,
+}: {
+  banner: RecentMergeBannerState;
+  onUndo: () => void;
+  onOpenHistory: () => void;
+  onDismiss: () => void;
+}) {
+  const hasError = Boolean(banner.error);
+  return (
+    <div
+      className={hasError ? 'crm-gate-callout' : 'crm-subtle-banner'}
+      role={hasError ? 'alert' : 'status'}
+      style={{
+        ...(hasError
+          ? {}
+          : {
+              backgroundColor: 'var(--ds-success-soft)',
+              color: 'var(--ds-success)',
+            }),
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '0.75rem',
+        flexWrap: 'wrap',
+        marginBottom: '0.75rem',
+      }}
+    >
+      <span>
+        {hasError ? banner.error : 'Merged — Undo available.'}
+      </span>
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+        <Button
+          type="button"
+          size="sm"
+          variant={banner.conflict ? 'danger' : 'secondary'}
+          disabled={banner.busy}
+          onClick={onUndo}
+        >
+          {banner.busy
+            ? 'Undoing…'
+            : banner.conflict
+              ? 'Force undo'
+              : 'Undo merge'}
+        </Button>
+        <Button type="button" size="sm" variant="ghost" onClick={onOpenHistory}>
+          Merge history
+        </Button>
+        <Button type="button" size="sm" variant="ghost" aria-label="Dismiss merge undo banner" onClick={onDismiss}>
+          <X size={13} />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function DirectoryView(props: DirectoryProps) {
   const object = props.objects.find(item => item.slug === props.activeSlug);
   const fields = Array.isArray(object?.fields) ? object.fields.map(field => field.slug).sort() : [];
@@ -927,12 +1019,8 @@ function Directory({
   const [createListOpen, setCreateListOpen] = useState(false);
   const [listAttrEditorOpen, setListAttrEditorOpen] = useState(false);
   const [mergeHistoryOpen, setMergeHistoryOpen] = useState(false);
-  const [recentMergeBanner, setRecentMergeBanner] = useState<{
-    mergeId: string;
-    busy: boolean;
-    error: string | null;
-    conflict: boolean;
-  } | null>(null);
+  const [recentMergeBanner, setRecentMergeBanner] = useState<RecentMergeBannerState | null>(null);
+  const consumedAddColumnActionRef = useRef<string | null>(null);
   const [newListName, setNewListName] = useState('');
   const [newListTarget, setNewListTarget] = useState('company');
   const [creatingList, setCreatingList] = useState(false);
@@ -2766,10 +2854,20 @@ function Directory({
     return Array.isArray(raw) ? (raw as ListAttributeDefinition[]) : [];
   }, [activeList]);
   useEffect(() => {
-    if (activeSlug === 'lists' && activeList && params.get('action') === 'add_column') {
+    const outcome = consumeAddColumnQueryAction({
+      activeSlug,
+      activeListSlug: activeList ? selectedListSlug : null,
+      queryString: params.toString(),
+      lastConsumedKey: consumedAddColumnActionRef.current,
+    });
+    consumedAddColumnActionRef.current = outcome.nextConsumedKey;
+    if (outcome.shouldOpen) {
       setListAttrEditorOpen(true);
+      if (outcome.replaceHref) {
+        router.replace(outcome.replaceHref, { scroll: false });
+      }
     }
-  }, [activeSlug, activeList, params]);
+  }, [activeSlug, activeList, selectedListSlug, params, router]);
   const [members, setMembers] = useState<CuratedListEntry[] | string | null>(null);
   useEffect(() => {
     setRemoval(null);
@@ -4308,72 +4406,40 @@ function Directory({
 
 
       {recentMergeBanner && activeSlug !== 'lists' && (
-        <div
-          className="crm-subtle-banner"
-          role="status"
-          style={{
-            backgroundColor: 'var(--ds-success-soft)',
-            color: 'var(--ds-success)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            flexWrap: 'wrap',
-            marginBottom: '0.75rem',
+        <RecentMergeUndoBanner
+          banner={recentMergeBanner}
+          onOpenHistory={() => setMergeHistoryOpen(true)}
+          onDismiss={() => setRecentMergeBanner(null)}
+          onUndo={async () => {
+            const mergeId = recentMergeBanner.mergeId;
+            const force = recentMergeBanner.conflict;
+            setRecentMergeBanner((prev) => (prev ? { ...prev, busy: true, error: null } : null));
+            const out = await executeUndoMerge(mergeId, { force });
+            if (out.conflict) {
+              setRecentMergeBanner({
+                mergeId,
+                busy: false,
+                conflict: true,
+                error:
+                  out.error ??
+                  'Winner modified after merge. Click Force undo to restore both records (suppressions preserved).',
+              });
+              return;
+            }
+            if (!out.ok) {
+              setRecentMergeBanner({
+                mergeId,
+                busy: false,
+                conflict: false,
+                error: out.error ?? 'Could not undo merge.',
+              });
+              return;
+            }
+            setRecentMergeBanner(null);
+            setBulkNotice('Merge undone and both records restored.');
+            void runQuery(filterAst);
           }}
-        >
-          <span>
-            Merged — Undo available.
-            {recentMergeBanner.error ? ` ${recentMergeBanner.error}` : ''}
-          </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Button
-              type="button"
-              size="sm"
-              variant={recentMergeBanner.conflict ? 'danger' : 'secondary'}
-              disabled={recentMergeBanner.busy}
-              onClick={async () => {
-                const mergeId = recentMergeBanner.mergeId;
-                const force = recentMergeBanner.conflict;
-                setRecentMergeBanner((prev) => (prev ? { ...prev, busy: true, error: null } : null));
-                const out = await executeUndoMerge(mergeId, { force });
-                if (out.conflict) {
-                  setRecentMergeBanner({
-                    mergeId,
-                    busy: false,
-                    conflict: true,
-                    error: out.error ?? 'Winner modified after merge. Click Force undo to restore both records (suppressions preserved).',
-                  });
-                  return;
-                }
-                if (!out.ok) {
-                  setRecentMergeBanner({
-                    mergeId,
-                    busy: false,
-                    conflict: false,
-                    error: out.error ?? 'Could not undo merge.',
-                  });
-                  return;
-                }
-                setRecentMergeBanner(null);
-                setBulkNotice('Merge undone and both records restored.');
-                void runQuery(filterAst);
-              }}
-            >
-              {recentMergeBanner.busy
-                ? 'Undoing…'
-                : recentMergeBanner.conflict
-                  ? 'Force undo'
-                  : 'Undo merge'}
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setMergeHistoryOpen(true)}>
-              Merge history
-            </Button>
-            <Button type="button" size="sm" variant="ghost" aria-label="Dismiss merge undo banner" onClick={() => setRecentMergeBanner(null)}>
-              <X size={13} />
-            </Button>
-          </div>
-        </div>
+        />
       )}
 
       <MergeHistoryDrawer

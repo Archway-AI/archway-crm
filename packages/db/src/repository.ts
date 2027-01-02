@@ -51,6 +51,7 @@ import {
   syncContactEmailIdentitiesTx,
 } from './suppressions.js';
 import {
+  activeListEntryExistsSql,
   getHydratedListEntries,
   mergeRecordsReversible,
   type ListEntriesQueryOptions,
@@ -8536,7 +8537,7 @@ export class CrmRepository {
       const res = await client.query<Record<string, unknown>>(
         `SELECT l.id, l.slug, l.name, l.description, l.target_object_slug,
                 l.attributes_schema_json, l.created_at, l.updated_at,
-                COUNT(e.id)::int AS entry_count
+                COUNT(e.id) FILTER (WHERE ${activeListEntryExistsSql('l', 'e')})::int AS entry_count
          FROM public.crm_lists l
          LEFT JOIN public.crm_list_entries e ON e.org_id = l.org_id AND e.list_id = l.id
          GROUP BY l.id

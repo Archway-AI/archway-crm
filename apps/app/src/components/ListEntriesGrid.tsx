@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ListAttributeDefinition } from '@archwayai/crm-contracts';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { hasOpenModalDialog } from '@/lib/power-user';
 import { Plus, X } from 'lucide-react';
 import { Button } from '@archwayai/ui/ui';
 import { CrmSelect } from './CrmSelect';
@@ -24,13 +25,96 @@ export interface HydratedListGridEntry {
   response_rate_bps?: number | null;
 }
 
-function isTypingElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+const INTERACTIVE_OR_TYPING_SELECTOR =
+  'a, button, [role="button"], [role="combobox"], [role="menuitem"], input, textarea, select, [contenteditable], [contenteditable="true"]';
+const STRICT_NUMERIC_DRAFT_RE = /^-?\d+(?:\.\d+)?$/;
+
+export function isInteractiveOrTypingElement(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = (el.tagName ?? '').toUpperCase();
+  if (
+    tag === 'A' ||
+    tag === 'BUTTON' ||
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    el.isContentEditable
+  ) {
     return true;
   }
-  return Boolean(target.closest('[contenteditable="true"]'));
+  if (typeof el.closest === 'function') {
+    return Boolean(el.closest(INTERACTIVE_OR_TYPING_SELECTOR));
+  }
+  return false;
+}
+
+export function shouldIgnoreListGridKeydown(
+  event: {
+    key: string;
+    defaultPrevented?: boolean;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    target: EventTarget | null;
+  },
+  opts: { modalOpen: boolean; isEditing: boolean },
+): boolean {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return true;
+  if (opts.modalOpen) return true;
+  if (opts.isEditing) return event.key !== 'Escape';
+  if (event.key === ' ') return true;
+  if (isInteractiveOrTypingElement(event.target)) return true;
+  return false;
+}
+
+export function initialListCellDraft(attr: ListAttributeDefinition, curVal: unknown): unknown {
+  if (attr.type === 'multi_select') {
+    return Array.isArray(curVal) ? [...curVal] : [];
+  }
+  if (attr.type === 'checkbox' || attr.type === 'boolean') {
+    return Boolean(curVal);
+  }
+  if (
+    (attr.type === 'currency' || attr.type === 'money') &&
+    curVal &&
+    typeof curVal === 'object' &&
+    'amount_cents' in curVal
+  ) {
+    const cents = Number((curVal as { amount_cents: unknown }).amount_cents);
+    return Number.isFinite(cents) ? String(cents / 100) : '';
+  }
+  return curVal == null ? '' : String(curVal);
+}
+
+export function parseListCellDraft(
+  attr: ListAttributeDefinition,
+  rawDraft: unknown,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  if (attr.type === 'number' || attr.type === 'currency' || attr.type === 'money') {
+    const str = String(rawDraft ?? '').trim();
+    if (str === '') return { ok: true, value: null };
+    if (!STRICT_NUMERIC_DRAFT_RE.test(str)) {
+      return { ok: false, error: `${attr.label} must be a valid number.` };
+    }
+    const num = Number(str);
+    if (!Number.isFinite(num)) {
+      return { ok: false, error: `${attr.label} must be a finite number.` };
+    }
+    return { ok: true, value: num };
+  }
+  if (attr.type === 'checkbox' || attr.type === 'boolean') {
+    return { ok: true, value: Boolean(rawDraft) };
+  }
+  if (attr.type === 'multi_select') {
+    return { ok: true, value: Array.isArray(rawDraft) ? rawDraft : [] };
+  }
+  const str = String(rawDraft ?? '').trim();
+  return { ok: true, value: str === '' ? null : str };
 }
 
 export function formatRelationshipRecency(
@@ -194,7 +278,14 @@ export function ListEntriesGrid({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const s = stateRef.current;
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (
+        shouldIgnoreListGridKeydown(event, {
+          modalOpen: hasOpenModalDialog(),
+          isEditing: Boolean(s.editing),
+        })
+      ) {
+        return;
+      }
       if (s.editing) {
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -203,7 +294,6 @@ export function ListEntriesGrid({
         }
         return;
       }
-      if (isTypingElement(event.target)) return;
       if (s.entries.length === 0) return;
 
       const key = event.key;
@@ -248,16 +338,7 @@ export function ListEntriesGrid({
         setEditing({
           recordId: focusedEntry.record_id,
           attrSlug: attr.slug,
-          draft:
-            attr.type === 'multi_select'
-              ? Array.isArray(curVal)
-                ? [...curVal]
-                : []
-              : attr.type === 'checkbox' || attr.type === 'boolean'
-                ? Boolean(curVal)
-                : curVal == null
-                  ? ''
-                  : String(curVal),
+          draft: initialListCellDraft(attr, curVal),
         });
       }
     };
@@ -271,18 +352,12 @@ export function ListEntriesGrid({
     rawDraft: unknown,
   ) => {
     if (savingCell || disabled) return;
-    let payloadValue: unknown = rawDraft;
-    if (attr.type === 'number' || attr.type === 'currency' || attr.type === 'money') {
-      const str = String(rawDraft ?? '').trim();
-      payloadValue = str === '' ? null : Number(str);
-    } else if (attr.type === 'checkbox' || attr.type === 'boolean') {
-      payloadValue = Boolean(rawDraft);
-    } else if (attr.type === 'multi_select') {
-      payloadValue = Array.isArray(rawDraft) ? rawDraft : [];
-    } else {
-      const str = String(rawDraft ?? '').trim();
-      payloadValue = str === '' ? null : str;
+    const parsedDraft = parseListCellDraft(attr, rawDraft);
+    if (!parsedDraft.ok) {
+      setSaveError(parsedDraft.error);
+      return;
     }
+    const payloadValue = parsedDraft.value;
 
     setSavingCell(true);
     setSaveError(null);
@@ -550,16 +625,7 @@ export function ListEntriesGrid({
                             setEditing({
                               recordId: entry.record_id,
                               attrSlug: attr.slug,
-                              draft:
-                                attr.type === 'multi_select'
-                                  ? Array.isArray(rawVal)
-                                    ? [...rawVal]
-                                    : []
-                                  : attr.type === 'checkbox' || attr.type === 'boolean'
-                                    ? Boolean(rawVal)
-                                    : rawVal == null
-                                      ? ''
-                                      : String(rawVal),
+                              draft: initialListCellDraft(attr, rawVal),
                             });
                           }}
                         >
@@ -578,16 +644,7 @@ export function ListEntriesGrid({
                                 setEditing({
                                   recordId: entry.record_id,
                                   attrSlug: attr.slug,
-                                  draft:
-                                    attr.type === 'multi_select'
-                                      ? Array.isArray(rawVal)
-                                        ? [...rawVal]
-                                        : []
-                                      : attr.type === 'checkbox' || attr.type === 'boolean'
-                                        ? Boolean(rawVal)
-                                        : rawVal == null
-                                          ? ''
-                                          : String(rawVal),
+                                  draft: initialListCellDraft(attr, rawVal),
                                 });
                               }}
                             >
