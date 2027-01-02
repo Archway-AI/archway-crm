@@ -1233,5 +1233,358 @@ describe(
         assert.equal(supps.length, 2, 'Both HubSpot opted-out and Apollo bounced suppressions MUST survive rollback');
       });
     });
+
+    it('P0-5 regression: partial job replan updates reconciliation.plan_sha256 for commit, staging a new chunk clears plan_sha256 and refreshes unconfirmed_chunks, and planned created activity/task/list_entry + duplicate_in_batch rows emit record_id=null', async () => {
+      // --- Part A: Partial commit -> replan -> commit({ expected_plan_sha256: reconciliation.plan_sha256 })
+      //             AND partial commit -> stage new chunk -> reconciliation.plan_sha256 === null + refreshed chunk counters ---
+      const partialJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'hubspot', options: { date_format: 'iso', dedupe_strategy: 'update' } }),
+        })
+      ).json.job.id;
+
+      const coCsv0 = [
+        'Record ID,Name,Domain',
+        'p05_reg_co_1,Partial Replan Co,partial-replan.example',
+      ].join('\n');
+      const peCsv0 = [
+        'Record ID,First Name,Last Name,Email',
+        'p05_reg_pe_1,ChunkZero,Person,chunk0@partial-replan.example',
+      ].join('\n');
+      const peCsv1 = [
+        'Record ID,First Name,Last Name,Email',
+        'p05_reg_pe_2,ChunkOne,Person,chunk1@partial-replan.example',
+      ].join('\n');
+      const peCsv2 = [
+        'Record ID,First Name,Last Name,Email',
+        'p05_reg_pe_3,ChunkTwo,Person,chunk2@partial-replan.example',
+      ].join('\n');
+
+      for (const [entityType, chunkIndex, rowStart, csv] of [
+        ['company', 0, 0, coCsv0],
+        ['person', 0, 0, peCsv0],
+        ['person', 1, 1, peCsv1],
+      ]) {
+        const st = await apiJson(`/v1/migrations/jobs/${partialJobId}/chunks`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            entity_type: entityType,
+            chunk_index: chunkIndex,
+            file_sha256: sha256Hex(csv),
+            row_start: rowStart,
+            row_count: 1,
+            payload_csv: csv,
+          }),
+        });
+        assert.equal(st.status, 201, JSON.stringify(st.json));
+      }
+
+      const initialPlan = (
+        await apiJson(`/v1/migrations/jobs/${partialJobId}/plan`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({}),
+        })
+      ).json.plan;
+      assert.ok(initialPlan.plan_sha256);
+
+      // Partial commit chunk 0 (company[0]) -> person[0] and person[1] remain staged
+      const partialCommit1 = await apiJson(`/v1/migrations/jobs/${partialJobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ chunk_limit: 1, expected_plan_sha256: initialPlan.plan_sha256 }),
+      });
+      assert.equal(partialCommit1.status, 200, JSON.stringify(partialCommit1.json));
+      assert.equal(partialCommit1.json.job.status, 'partial');
+      assert.equal(partialCommit1.json.remaining_chunks, 2);
+
+      // Re-plan chunk 1 & 2 (person[0], person[1]) while job is partial
+      const replan1 = (
+        await apiJson(`/v1/migrations/jobs/${partialJobId}/plan`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({}),
+        })
+      ).json.plan;
+      assert.notEqual(replan1.plan_sha256, initialPlan.plan_sha256);
+
+      const recAfterReplan = migrationV2ReconciliationSchema.parse(
+        (await apiJson(`/v1/migrations/jobs/${partialJobId}/reconciliation`, { headers: adminHeaders })).json
+          .reconciliation,
+      );
+      assert.equal(recAfterReplan.plan_sha256, replan1.plan_sha256, 'GET /reconciliation MUST return fresh replan plan_sha256');
+      assert.equal(recAfterReplan.unconfirmed_chunks, 2);
+      assert.equal(recAfterReplan.remaining_chunks, 2);
+
+      // Commit 1 more chunk using reconciliation.plan_sha256 directly -> MUST succeed (not 409 PLAN_HASH_MISMATCH)
+      const partialCommit2 = await apiJson(`/v1/migrations/jobs/${partialJobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ chunk_limit: 1, expected_plan_sha256: recAfterReplan.plan_sha256 }),
+      });
+      assert.equal(partialCommit2.status, 200, JSON.stringify(partialCommit2.json));
+      assert.equal(partialCommit2.json.job.status, 'partial');
+      assert.equal(partialCommit2.json.remaining_chunks, 1);
+
+      // Stage brand-new chunk person[2] while partial -> MUST clear reconciliation.plan_sha256 to null and update unconfirmed_chunks to 2!
+      const stageNewChunk = await apiJson(`/v1/migrations/jobs/${partialJobId}/chunks`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          entity_type: 'person',
+          chunk_index: 2,
+          file_sha256: sha256Hex(peCsv2),
+          row_start: 2,
+          row_count: 1,
+          payload_csv: peCsv2,
+        }),
+      });
+      assert.equal(stageNewChunk.status, 201, JSON.stringify(stageNewChunk.json));
+
+      const recAfterNewChunk = migrationV2ReconciliationSchema.parse(
+        (await apiJson(`/v1/migrations/jobs/${partialJobId}/reconciliation`, { headers: adminHeaders })).json
+          .reconciliation,
+      );
+      assert.equal(recAfterNewChunk.plan_sha256, null, 'Staging a new chunk on a partial job MUST clear plan_sha256 to null');
+      assert.equal(recAfterNewChunk.unconfirmed_chunks, 2, 'unconfirmed_chunks MUST reflect newly staged chunk');
+      assert.equal(recAfterNewChunk.remaining_chunks, 2, 'remaining_chunks MUST reflect newly staged chunk');
+      assert.equal(
+        recAfterNewChunk.items?.filter((i) => i.commit_status === 'pending').length ?? 0,
+        0,
+        'Stale pending planned rows MUST be cleared until re-planned',
+      );
+
+      // Re-plan again -> reconciliation.plan_sha256 matches new plan and final commit succeeds with it
+      const replan2 = (
+        await apiJson(`/v1/migrations/jobs/${partialJobId}/plan`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({}),
+        })
+      ).json.plan;
+      const recAfterReplan2 = migrationV2ReconciliationSchema.parse(
+        (await apiJson(`/v1/migrations/jobs/${partialJobId}/reconciliation`, { headers: adminHeaders })).json
+          .reconciliation,
+      );
+      assert.equal(recAfterReplan2.plan_sha256, replan2.plan_sha256);
+      assert.equal(recAfterReplan2.unconfirmed_chunks, 2);
+      assert.equal(recAfterReplan2.remaining_chunks, 2);
+
+      const finalPartialCommit = await apiJson(`/v1/migrations/jobs/${partialJobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ expected_plan_sha256: recAfterReplan2.plan_sha256 }),
+      });
+      assert.equal(finalPartialCommit.status, 200, JSON.stringify(finalPartialCommit.json));
+      assert.equal(finalPartialCommit.json.job.status, 'completed');
+      assert.equal(finalPartialCommit.json.reconciliation.unconfirmed_chunks, 0);
+      assert.equal(finalPartialCommit.json.reconciliation.remaining_chunks, 0);
+      assert.equal(finalPartialCommit.json.reconciliation.plan_sha256, replan2.plan_sha256);
+
+      // --- Part B: Planned created activity, task, and list_entry rows MUST emit record_id === null (not parent UUID!),
+      //             AND duplicate_in_batch for list_entry MUST emit record_id === null in both pre-commit & post-commit ---
+      const parentPersonRes = await apiJson('/v1/objects/person/records', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          first_name: 'Parent',
+          last_name: 'RecordLeakCheck',
+          primary_email_norm: 'parent-leak-check@wave16a.example',
+        }),
+      });
+      assert.equal(parentPersonRes.status, 201);
+      const parentPersonId = parentPersonRes.json.record.id;
+
+      const leakCheckJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            source: 'attio',
+            options: { date_format: 'iso', target_list_name: 'Leak Check List' },
+          }),
+        })
+      ).json.job.id;
+
+      const actTaskCsv = [
+        'external_id,type,subject,body_text,occurred_at,contact_email',
+        'leak_act_1,Email,New Planned Activity,Activity body,2026-06-01T10:00:00Z,parent-leak-check@wave16a.example',
+        'leak_task_1,Task,New Planned Task,Task body,2026-06-02T10:00:00Z,parent-leak-check@wave16a.example',
+      ].join('\n');
+      const listDupCsv = [
+        'Entry ID,Name,Email addresses,Status',
+        'leak_entry_1,Parent RecordLeakCheck,parent-leak-check@wave16a.example,Active',
+        'leak_entry_dup,Parent RecordLeakCheck,parent-leak-check@wave16a.example,Active',
+      ].join('\n');
+
+      await stageCsvAutoChunked(leakCheckJobId, 'activity', actTaskCsv);
+      await stageCsvAutoChunked(leakCheckJobId, 'list', listDupCsv);
+
+      const leakPlan = (
+        await apiJson(`/v1/migrations/jobs/${leakCheckJobId}/plan`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({}),
+        })
+      ).json.plan;
+      assert.equal(leakPlan.would_create.activity, 1);
+      assert.equal(leakPlan.would_create.task, 1);
+      assert.equal(leakPlan.would_create.list_entry, 1);
+
+      const leakPreRec = migrationV2ReconciliationSchema.parse(
+        (await apiJson(`/v1/migrations/jobs/${leakCheckJobId}/reconciliation`, { headers: adminHeaders })).json
+          .reconciliation,
+      );
+      const plannedAct = leakPreRec.items?.find((r) => r.entity_type === 'activity' && r.action === 'created');
+      const plannedTask = leakPreRec.items?.find((r) => r.entity_type === 'task' && r.action === 'created');
+      const plannedListEntry = leakPreRec.items?.find((r) => r.entity_type === 'list_entry' && r.action === 'created');
+      const plannedListDup = leakPreRec.items?.find(
+        (r) => r.entity_type === 'list_entry' && r.reason_code === 'duplicate_in_batch',
+      );
+      assert.ok(plannedAct, 'Expected planned created activity item');
+      assert.ok(plannedTask, 'Expected planned created task item');
+      assert.ok(plannedListEntry, 'Expected planned created list_entry item');
+      assert.ok(plannedListDup, 'Expected planned duplicate_in_batch list_entry item');
+
+      assert.equal(plannedAct.record_id, null, `Planned created activity leaked parent UUID ${parentPersonId}`);
+      assert.equal(plannedTask.record_id, null, `Planned created task leaked parent UUID ${parentPersonId}`);
+      assert.equal(plannedListEntry.record_id, null, `Planned created list_entry leaked parent UUID ${parentPersonId}`);
+      assert.equal(plannedListDup.record_id, null, `Planned duplicate_in_batch list_entry leaked parent UUID ${parentPersonId}`);
+
+      // Commit with expected_plan_sha256 MUST still succeed (target_record_id binding intact!)
+      const leakCommit = await apiJson(`/v1/migrations/jobs/${leakCheckJobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ expected_plan_sha256: leakPlan.plan_sha256 }),
+      });
+      assert.equal(leakCommit.status, 200, JSON.stringify(leakCommit.json));
+
+      const leakPostRec = migrationV2ReconciliationSchema.parse(
+        (await apiJson(`/v1/migrations/jobs/${leakCheckJobId}/reconciliation`, { headers: adminHeaders })).json
+          .reconciliation,
+      );
+      const committedListDup = leakPostRec.items?.find(
+        (r) => r.entity_type === 'list_entry' && r.reason_code === 'duplicate_in_batch',
+      );
+      assert.ok(committedListDup, 'Expected committed duplicate_in_batch list_entry item');
+      assert.equal(committedListDup.record_id, null, 'Committed duplicate_in_batch list_entry MUST have record_id=null');
+    });
+
+    it('P1-2 regression: migrateStandaloneListsTx orphans Attio list entries whose source-identity target person, company, or deal is archived instead of linking archived records', async () => {
+      // 1. Seed an Attio company, person, and deal via Migration v2 commit so crm_migration_source_identities holds durable mappings
+      const seedJobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ source: 'attio', options: { date_format: 'iso' } }),
+        })
+      ).json.job.id;
+
+      await stageCsvAutoChunked(
+        seedJobId,
+        'company',
+        ['Record ID,Name,Domains', 'attio_arch_co_1,Archived Attio Corp,archived-attio.example'].join('\n'),
+      );
+      await stageCsvAutoChunked(
+        seedJobId,
+        'person',
+        ['Record ID,Name,Email addresses', 'attio_arch_pe_1,Archived Person,archived-attio-p@archived-attio.example'].join('\n'),
+      );
+      await stageCsvAutoChunked(
+        seedJobId,
+        'deal',
+        ['Record ID,Name,Stage,Value,Company Domain', 'attio_arch_dl_1,Archived Deal,Qualification,25000,archived-attio.example'].join('\n'),
+      );
+
+      const seedPlan = (
+        await apiJson(`/v1/migrations/jobs/${seedJobId}/plan`, { method: 'POST', headers: adminHeaders, body: '{}' })
+      ).json.plan;
+      const seedCommit = await apiJson(`/v1/migrations/jobs/${seedJobId}/commit`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ expected_plan_sha256: seedPlan.plan_sha256 }),
+      });
+      assert.equal(seedCommit.status, 200, JSON.stringify(seedCommit.json));
+
+      // Fetch created UUIDs and archive all three via real DELETE endpoints
+      let personId;
+      let companyId;
+      let dealId;
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        personId = (
+          await client.query(`SELECT id FROM public.crm_people WHERE primary_email_norm = 'archived-attio-p@archived-attio.example'`)
+        ).rows[0]?.id;
+        companyId = (
+          await client.query(`SELECT id FROM public.crm_companies WHERE domain_norm = 'archived-attio.example'`)
+        ).rows[0]?.id;
+        dealId = (
+          await client.query(`SELECT id FROM public.crm_deals WHERE title = 'Archived Deal'`)
+        ).rows[0]?.id;
+      });
+      assert.ok(personId && companyId && dealId, 'Expected seeded Attio person, company, and deal');
+
+      for (const [slug, id] of [
+        ['deal', dealId],
+        ['person', personId],
+        ['company', companyId],
+      ]) {
+        const delRes = await apiJson(`/v1/objects/${slug}/records/${id}`, {
+          method: 'DELETE',
+          headers: adminHeaders,
+        });
+        assert.equal(delRes.status, 200, `Failed archiving ${slug} ${id}: ${JSON.stringify(delRes.json)}`);
+      }
+
+      // 2. Import Attio list exports targeting each archived person, company, and deal by Record ID
+      for (const [label, targetObject, recordExtId, listName] of [
+        ['archived person', 'person', 'attio_arch_pe_1', 'Archived Person List'],
+        ['archived company', 'company', 'attio_arch_co_1', 'Archived Company List'],
+        ['archived deal', 'deal', 'attio_arch_dl_1', 'Archived Deal List'],
+      ]) {
+        const listCsv = [
+          'Entry ID,Record ID,target_object,Status',
+          `attio_arch_ent_${targetObject},${recordExtId},${targetObject},Active`,
+        ].join('\n');
+
+        const archListJob = (
+          await apiJson('/v1/migrations/jobs', {
+            method: 'POST',
+            headers: adminHeaders,
+            body: JSON.stringify({ source: 'attio', options: { target_list_name: listName } }),
+          })
+        ).json.job.id;
+        await stageCsvAutoChunked(archListJob, 'list', listCsv);
+
+        const archPlan = (
+          await apiJson(`/v1/migrations/jobs/${archListJob}/plan`, { method: 'POST', headers: adminHeaders, body: '{}' })
+        ).json.plan;
+        assert.equal(archPlan.would_create.list_entry, 0, `${label}: archived record MUST NOT schedule a list entry`);
+        assert.equal(archPlan.totals_by_entity.list_entry.orphaned, 1, `${label}: archived record MUST be orphaned in Plan`);
+
+        const archCommit = await apiJson(`/v1/migrations/jobs/${archListJob}/commit`, {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ expected_plan_sha256: archPlan.plan_sha256 }),
+        });
+        assert.equal(archCommit.status, 200, JSON.stringify(archCommit.json));
+        assert.equal(archCommit.json.reconciliation.totals_by_entity.list_entry.created, 0, `${label}: 0 list entries created`);
+        assert.equal(archCommit.json.reconciliation.totals_by_entity.list_entry.orphaned, 1, `${label}: 1 list entry orphaned`);
+        assert.equal(archCommit.json.reconciliation.clean, false, `${label}: orphaned entry prevents clean verdict`);
+      }
+
+      // 3. Confirm zero crm_list_entries rows point at any of the archived UUIDs in live PG!
+      await withOrgRead(appPool, ORG_ID, async (client) => {
+        const cnt = (
+          await client.query(
+            `SELECT count(*)::int AS c FROM public.crm_list_entries WHERE record_id = ANY($1::uuid[])`,
+            [[personId, companyId, dealId]],
+          )
+        ).rows[0].c;
+        assert.equal(cnt, 0, 'Archived Attio records MUST NEVER receive new list entries');
+      });
+    });
   },
 );

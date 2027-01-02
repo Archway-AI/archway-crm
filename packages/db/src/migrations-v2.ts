@@ -1195,8 +1195,18 @@ async function migrateStandaloneListsTx(
         sourceObjectType: 'person',
         sourceRecordIds: stillMissingP,
       });
-      for (const [srcId, entry] of idMap.entries()) {
-        if (!personIdByExtId.has(srcId)) personIdByExtId.set(srcId, entry.target_record_id);
+      const candidateIds = [...new Set([...idMap.values()].map((e) => e.target_record_id))];
+      if (candidateIds.length > 0) {
+        const liveRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_people WHERE archived_at IS NULL AND id = ANY($1::uuid[])`,
+          [candidateIds],
+        );
+        const liveIds = new Set(liveRes.rows.map((r) => r.id));
+        for (const [srcId, entry] of idMap.entries()) {
+          if (liveIds.has(entry.target_record_id) && !personIdByExtId.has(srcId)) {
+            personIdByExtId.set(srcId, entry.target_record_id);
+          }
+        }
       }
     }
   }
@@ -1235,8 +1245,18 @@ async function migrateStandaloneListsTx(
         sourceObjectType: 'company',
         sourceRecordIds: stillMissingCo,
       });
-      for (const [srcId, entry] of idMap.entries()) {
-        if (!companyIdByExtId.has(srcId)) companyIdByExtId.set(srcId, entry.target_record_id);
+      const candidateIds = [...new Set([...idMap.values()].map((e) => e.target_record_id))];
+      if (candidateIds.length > 0) {
+        const liveRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_companies WHERE archived_at IS NULL AND id = ANY($1::uuid[])`,
+          [candidateIds],
+        );
+        const liveIds = new Set(liveRes.rows.map((r) => r.id));
+        for (const [srcId, entry] of idMap.entries()) {
+          if (liveIds.has(entry.target_record_id) && !companyIdByExtId.has(srcId)) {
+            companyIdByExtId.set(srcId, entry.target_record_id);
+          }
+        }
       }
     }
   }
@@ -1260,8 +1280,18 @@ async function migrateStandaloneListsTx(
         sourceObjectType: 'deal',
         sourceRecordIds: stillMissingD,
       });
-      for (const [srcId, entry] of idMap.entries()) {
-        if (!dealMap.has(srcId)) dealMap.set(srcId, entry.target_record_id);
+      const candidateIds = [...new Set([...idMap.values()].map((e) => e.target_record_id))];
+      if (candidateIds.length > 0) {
+        const liveRes = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_deals WHERE archived_at IS NULL AND id = ANY($1::uuid[])`,
+          [candidateIds],
+        );
+        const liveIds = new Set(liveRes.rows.map((r) => r.id));
+        for (const [srcId, entry] of idMap.entries()) {
+          if (liveIds.has(entry.target_record_id) && !dealMap.has(srcId)) {
+            dealMap.set(srcId, entry.target_record_id);
+          }
+        }
       }
     }
   }
@@ -1506,7 +1536,7 @@ async function migrateStandaloneListsTx(
         pushJobItem(txCtx, {
           entityType: 'list_entry',
           action: 'skipped',
-          recordId: item.recordId,
+          recordId: null,
           sourceRowNumber: item.row.sourceRowNumber,
           sourceExternalId: item.sourceExternalId,
           reasonCode: 'duplicate_in_batch',
@@ -1692,7 +1722,7 @@ async function migrateStandaloneListsTx(
       pushJobItem(txCtx, {
         entityType: 'list_entry',
         action: 'skipped',
-        recordId: item.recordId,
+        recordId: null,
         sourceRowNumber: item.row.sourceRowNumber,
         sourceExternalId: item.sourceExternalId,
         reasonCode: 'duplicate_in_batch',
@@ -2431,7 +2461,8 @@ function buildPlannedReconciliationItems(
     action: d.action,
     reason_code: d.reason_code,
     source_external_id: d.source_external_id,
-    record_id: d.target_record_id && UUID_RE.test(d.target_record_id) ? d.target_record_id : null,
+    record_id:
+      d.action !== 'created' && d.target_record_id && UUID_RE.test(d.target_record_id) ? d.target_record_id : null,
     error_message: d.error_message ?? null,
     commit_status: 'pending',
     match_reason: d.match_reason ?? (d.action === 'created' ? 'new_record' : null),
@@ -3123,7 +3154,7 @@ export async function stageMigrationChunk(
       `UPDATE public.crm_migration_jobs
        SET file_hashes_json = $2::jsonb,
            options_json = $3::jsonb,
-           reconciliation_json = COALESCE(reconciliation_json, '{}'::jsonb) - 'pre_commit_plan',
+           reconciliation_json = COALESCE(reconciliation_json, '{}'::jsonb) - 'pre_commit_plan' - 'plan_sha256',
            status = $4,
            updated_at = now()
        WHERE id = $1::uuid
@@ -3299,7 +3330,11 @@ export async function planMigrationJob(
       job.reconciliation_json &&
       typeof job.reconciliation_json === 'object' &&
       !Array.isArray(job.reconciliation_json)
-        ? { ...(job.reconciliation_json as Record<string, unknown>), pre_commit_plan: preCommitPlan }
+        ? {
+            ...(job.reconciliation_json as Record<string, unknown>),
+            plan_sha256: planSha,
+            pre_commit_plan: preCommitPlan,
+          }
         : { pre_commit_plan: preCommitPlan };
 
     const nextStatus = resolvePostPlanStatus(job.status, hasCommittedWork);
@@ -3947,7 +3982,9 @@ export async function getMigrationReconciliation(
         ...stripped,
         status: job.status,
         rolled_back_at: job.rolled_back_at,
-        plan_sha256: stripped.plan_sha256 ?? activePlanSha,
+        unconfirmed_chunks: unconfirmedChunks,
+        remaining_chunks: unconfirmedChunks,
+        plan_sha256: activePlanSha ?? (unconfirmedChunks === 0 ? (stripped.plan_sha256 ?? null) : null),
         clean: cleanRaw,
         ...(combinedItems ? { items: combinedItems } : {}),
       };

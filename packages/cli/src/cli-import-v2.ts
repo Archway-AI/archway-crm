@@ -230,7 +230,7 @@ export async function runCliImportCommand(
 
   if (!VALID_SOURCES.has(sourceRaw as MigrationV2Source) || (!useApiMode && !dbUrl)) {
     console.error(
-      'Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo|generic (--api-url <url> --token <token> | --database-url <appUrl>) [--org <orgId>] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--date-format auto|iso|mdy|dmy] [--confirm-ambiguous-matches] [--preserve-custom-schema] [--owner-map file.json] [--pipeline-map file.json] [--stage-map file.json] [--reconciliation-out file.json] [--companies f.csv] [--people f.csv] [--deals f.csv] [--activities f.csv] [--lists f.csv]\n' +
+      'Usage: archway-crm import --source salesforce|hubspot|folk|attio|apollo|generic (--api-url <url> --token <token> | --database-url <appUrl>) [--org <orgId>] [--pipeline <slug>] [--dry-run] [--number-format auto|us|eu] [--date-format auto|iso|mdy|dmy] [--confirm-ambiguous-matches] [--preserve-custom-schema] [--target-list-name <name> | --list-name <name>] [--owner-map file.json] [--pipeline-map file.json] [--stage-map file.json] [--reconciliation-out file.json] [--companies f.csv] [--people f.csv] [--deals f.csv] [--activities f.csv] [--lists f.csv]\n' +
         '       archway-crm import status <jobId> [--api-url <url>] [--token <token>]\n' +
         '       archway-crm import rollback <jobId> [--force] [--dry-run] [--api-url <url>] [--token <token>]',
     );
