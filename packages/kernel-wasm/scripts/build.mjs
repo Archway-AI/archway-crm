@@ -21,8 +21,10 @@ export const DEFAULT_DIST_DIR = resolve(DEFAULT_PKG_DIR, 'dist');
 export const DEFAULT_WASM_OUT = resolve(DEFAULT_DIST_DIR, 'crm_kernel.wasm');
 export const WASM_TARGET = 'wasm32-unknown-unknown';
 export const DEFAULT_RUST_DOCKER_IMAGE = 'rust:1.100.1-slim';
+export const DEFAULT_STABLE_WASM_RELEASE_TAG = 'v2.6.1';
 export const DEFAULT_GITHUB_RELEASE_BASE =
   'https://github.com/Archway-AI/archway-crm/releases/download';
+const RELEASE_TAG_RE = /^v?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
@@ -238,11 +240,29 @@ export function readKernelPackageVersion(rootDir = DEFAULT_ROOT_DIR) {
   return '0.0.0';
 }
 
-export function resolvePrebuiltWasmUrls({ rootDir = DEFAULT_ROOT_DIR, env = process.env } = {}) {
-  const version = readKernelPackageVersion(rootDir);
+export function normalizePrebuiltWasmReleaseTag(rawTag, envName = 'CRM_WASM_RELEASE_TAG') {
+  const trimmed = String(rawTag ?? '').trim();
+  if (!trimmed || !RELEASE_TAG_RE.test(trimmed) || trimmed.includes('..')) {
+    throw new Error(
+      `[crm-kernel-wasm] Invalid ${envName} ("${rawTag}"): expected a Git release tag such as "${DEFAULT_STABLE_WASM_RELEASE_TAG}" or "v2.7.0".`,
+    );
+  }
+  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`;
+}
+
+export function resolvePrebuiltWasmUrls({ env = process.env } = {}) {
+  const explicitTag = env.CRM_WASM_RELEASE_TAG?.trim() || env.ARCHWAY_RELEASE_TAG?.trim();
+  const tagSource = env.CRM_WASM_RELEASE_TAG?.trim()
+    ? 'CRM_WASM_RELEASE_TAG'
+    : env.ARCHWAY_RELEASE_TAG?.trim()
+      ? 'ARCHWAY_RELEASE_TAG'
+      : 'DEFAULT_STABLE_WASM_RELEASE_TAG';
+  const releaseTag = explicitTag
+    ? normalizePrebuiltWasmReleaseTag(explicitTag, tagSource)
+    : DEFAULT_STABLE_WASM_RELEASE_TAG;
   const wasmUrl =
     env.CRM_WASM_RELEASE_URL?.trim() ||
-    `${DEFAULT_GITHUB_RELEASE_BASE}/v${version}/crm_kernel.wasm`;
+    `${DEFAULT_GITHUB_RELEASE_BASE}/${releaseTag}/crm_kernel.wasm`;
   const parsed = assertSafePrebuiltWasmUrl(wasmUrl, 'CRM_WASM_RELEASE_URL');
   const assetFilename = basename(parsed.pathname) || 'crm_kernel.wasm';
   const checksumsUrl =
@@ -252,7 +272,7 @@ export function resolvePrebuiltWasmUrls({ rootDir = DEFAULT_ROOT_DIR, env = proc
     wasmUrl: parsed.toString(),
     checksumsUrl: parsedChecksums.toString(),
     assetFilename,
-    version,
+    releaseTag,
   };
 }
 
@@ -380,7 +400,7 @@ export function formatMissingToolchainError({ status, wasmOut, rootDir }) {
     'Fix options:',
     `  1. Install Rust (https://rustup.rs) and run: rustup target add ${WASM_TARGET} && pnpm run wasm:build`,
     `  2. Start Docker Desktop / Docker Engine and re-run: pnpm run build (uses ${DEFAULT_RUST_DOCKER_IMAGE})`,
-    '  3. Fetch a SHA-256 verified release binary: CRM_WASM_PREBUILT=1 pnpm run wasm:build',
+    `  3. Fetch a SHA-256 verified release binary (defaults to ${DEFAULT_STABLE_WASM_RELEASE_TAG}; override with CRM_WASM_RELEASE_TAG or ARCHWAY_RELEASE_TAG): CRM_WASM_PREBUILT=1 pnpm run wasm:build`,
     '  4. For TypeScript-only checks where crm_kernel.wasm is not executed, explicitly set CRM_ALLOW_MISSING_WASM=1',
   ].join('\n');
 }

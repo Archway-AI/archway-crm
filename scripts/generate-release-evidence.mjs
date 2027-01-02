@@ -80,9 +80,11 @@ const EVIDENCE_SEPARATION = {
     'Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.',
   ci_and_local_verification_scope: {
     founder_suite:
-      'pnpm run verify:founder runs 68 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
+      'pnpm run verify:founder runs 74 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
     browser_e2e_suite:
       'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 16 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
+    openapi_runtime_conformance:
+      'apps/api/test/openapi-runtime-conformance-live-pg.test.mjs validates live PostgreSQL 18 HTTP JSON responses against OpenAPI 3.1 component schemas across core domains',
     release_gate:
       'pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1',
     live_third_party_provider_accounts: 'pending_operator_gate',
@@ -168,7 +170,72 @@ function isStrictMultiKeySchema(spec, schema, visited = new Set()) {
   return false;
 }
 
-function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
+function isUnconstrainedObjectSchema(spec, schema, depth = 0, visited = new Set()) {
+  if (depth > 14 || !schema || typeof schema !== 'object') return false;
+  if (typeof schema.$ref === 'string') {
+    if (visited.has(schema.$ref)) return false;
+    visited.add(schema.$ref);
+    const out = isUnconstrainedObjectSchema(spec, resolveRef(spec, schema.$ref), depth + 1, visited);
+    visited.delete(schema.$ref);
+    return out;
+  }
+  if (Object.keys(schema).length === 0) return true;
+  if (Array.isArray(schema.anyOf)) {
+    const nonNull = schema.anyOf.filter((branch) => {
+      const resolved = branch?.$ref ? resolveRef(spec, branch.$ref) : branch;
+      return resolved?.type !== 'null';
+    });
+    return nonNull.length > 0 && nonNull.every((branch) => isUnconstrainedObjectSchema(spec, branch, depth + 1, visited));
+  }
+  if (Array.isArray(schema.oneOf)) {
+    const nonNull = schema.oneOf.filter((branch) => {
+      const resolved = branch?.$ref ? resolveRef(spec, branch.$ref) : branch;
+      return resolved?.type !== 'null';
+    });
+    return nonNull.length > 0 && nonNull.every((branch) => isUnconstrainedObjectSchema(spec, branch, depth + 1, visited));
+  }
+  if (schema.type === 'object') {
+    const hasProps = schema.properties && Object.keys(schema.properties).length > 0;
+    if (hasProps) return false;
+    if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+      return isUnconstrainedObjectSchema(spec, schema.additionalProperties, depth + 1, visited);
+    }
+    return true;
+  }
+  if (schema.type === 'array' && schema.items) {
+    return isUnconstrainedObjectSchema(spec, schema.items, depth + 1, visited);
+  }
+  return false;
+}
+
+function analyzeResponseSchemaPrecision(spec, rawSchema, visited = new Set()) {
+  const schema = rawSchema?.$ref ? resolveRef(spec, rawSchema.$ref) : rawSchema;
+  if (!schema || typeof schema !== 'object') {
+    return { anyUnconstrained: true, allUnconstrained: true };
+  }
+  if (typeof rawSchema?.$ref === 'string') {
+    if (visited.has(rawSchema.$ref)) return { anyUnconstrained: false, allUnconstrained: false };
+    visited.add(rawSchema.$ref);
+  }
+  if (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf)) {
+    const branches = (schema.anyOf ?? schema.oneOf).map((b) => analyzeResponseSchemaPrecision(spec, b, visited));
+    return {
+      anyUnconstrained: branches.some((b) => b.anyUnconstrained),
+      allUnconstrained: branches.every((b) => b.allUnconstrained),
+    };
+  }
+  const nonOkProps = Object.entries(schema.properties ?? {}).filter(([k]) => k !== 'ok');
+  if (nonOkProps.length === 0) {
+    return { anyUnconstrained: true, allUnconstrained: true };
+  }
+  const unconCount = nonOkProps.filter(([, propSchema]) => isUnconstrainedObjectSchema(spec, propSchema)).length;
+  return {
+    anyUnconstrained: unconCount > 0,
+    allUnconstrained: unconCount === nonOkProps.length,
+  };
+}
+
+function analyzeOpenApiSpec(buildCrmOpenApiSpec, runtimeConformanceOperationsVerified = 0) {
   const hostedSpec = buildCrmOpenApiSpec(HOSTED_OPENAPI_URL);
   const localSpec = buildCrmOpenApiSpec(LOCAL_OPENAPI_URL);
   const hostedRaw = JSON.stringify(hostedSpec);
@@ -185,6 +252,9 @@ function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
   let mcpRpc2xx = 0;
   let okOnly2xx = 0;
   let okEnvelope2xx = 0;
+  let allUnconstrainedResponseOps = 0;
+  let anyUnconstrainedResponseOps = 0;
+  let requestBodyTypedOps = 0;
 
   for (const [routePath, methods] of Object.entries(hostedSpec.paths ?? {})) {
     for (const [method, op] of Object.entries(methods ?? {})) {
@@ -193,10 +263,17 @@ function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
       if (!routePath.startsWith('/v1/')) continue;
       v1Operations += 1;
 
+      const reqBodySchema = op?.requestBody?.content?.['application/json']?.schema;
+      if (reqBodySchema && !isUnconstrainedObjectSchema(hostedSpec, reqBodySchema)) {
+        requestBodyTypedOps += 1;
+      }
+
       let hasJson2xx = false;
       let allJson2xxStrict = true;
       let isMcpRpc = false;
       let isOkEnvelope = false;
+      let opAnyUnconstrained = false;
+      let opAllUnconstrained = true;
       for (const [code, rawResp] of Object.entries(op?.responses ?? {})) {
         if (!code.startsWith('2')) continue;
         const resp = rawResp?.$ref ? resolveRef(hostedSpec, rawResp.$ref) : rawResp;
@@ -208,9 +285,14 @@ function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
         if (!isStrictMultiKeySchema(hostedSpec, rawSchema)) {
           allJson2xxStrict = false;
         }
+        const precision = analyzeResponseSchemaPrecision(hostedSpec, rawSchema);
+        if (precision.anyUnconstrained) opAnyUnconstrained = true;
+        if (!precision.allUnconstrained) opAllUnconstrained = false;
       }
       if (hasJson2xx) {
         v1Json2xx += 1;
+        if (opAnyUnconstrained) anyUnconstrainedResponseOps += 1;
+        if (opAllUnconstrained) allUnconstrainedResponseOps += 1;
         if (allJson2xxStrict) {
           strictMultiKey2xx += 1;
         } else if (isMcpRpc) {
@@ -233,6 +315,13 @@ function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
     mcp_rpc_2xx_operations: mcpRpc2xx,
     ok_only_2xx_operations: okOnly2xx,
     ok_envelope_2xx_operations: okEnvelope2xx,
+    openapi_operations_documented: operations,
+    openapi_v1_json_response_operations: v1Json2xx,
+    openapi_typed_response_operations: v1Json2xx - allUnconstrainedResponseOps,
+    openapi_fully_typed_response_operations: v1Json2xx - anyUnconstrainedResponseOps,
+    openapi_all_unconstrained_response_operations: allUnconstrainedResponseOps,
+    openapi_request_body_typed_operations: requestBodyTypedOps,
+    openapi_runtime_conformance_operations_verified: runtimeConformanceOperationsVerified,
     hosted_raw_bytes: Buffer.byteLength(hostedRaw, 'utf8'),
     hosted_gzip_bytes: hostedGzipBytes,
     local_raw_bytes: Buffer.byteLength(localRaw, 'utf8'),
@@ -310,7 +399,15 @@ export async function computeReleaseEvidence(root = DEFAULT_ROOT, { allowMissing
   if (hasDist) {
     const openapiMod = await import(pathToFileURL(openapiDist).href);
     const mcpMod = await import(pathToFileURL(mcpDist).href);
-    openapi = analyzeOpenApiSpec(openapiMod.buildCrmOpenApiSpec);
+    let runtimeConformanceOps = 0;
+    const manifestPath = path.join(root, 'apps/api/test/openapi-runtime-conformance-manifest.mjs');
+    if (existsSync(manifestPath)) {
+      const manifestMod = await import(pathToFileURL(manifestPath).href);
+      if (Array.isArray(manifestMod.OPENAPI_RUNTIME_CONFORMANCE_OPERATIONS)) {
+        runtimeConformanceOps = new Set(manifestMod.OPENAPI_RUNTIME_CONFORMANCE_OPERATIONS).size;
+      }
+    }
+    openapi = analyzeOpenApiSpec(openapiMod.buildCrmOpenApiSpec, runtimeConformanceOps);
     mcp = analyzeMcpCatalog(mcpMod);
   }
 
@@ -387,12 +484,34 @@ async function main() {
   }
 
   const comparableCommitted = { ...committed };
+  const comparableExpected = structuredClone(evidence);
   if (!checkedDist) {
     delete comparableCommitted.openapi;
     delete comparableCommitted.mcp;
+  } else if (
+    comparableExpected.openapi &&
+    comparableCommitted.openapi &&
+    comparableExpected.openapi.hosted_raw_bytes === comparableCommitted.openapi.hosted_raw_bytes &&
+    comparableExpected.openapi.local_raw_bytes === comparableCommitted.openapi.local_raw_bytes
+  ) {
+    // Different Node builds link different zlib implementations (bundled Chromium zlib-motley vs OS libz 1.2.x),
+    // which produce slightly different compressed byte lengths for byte-identical JSON input.
+    // Enforce exact byte identity on raw JSON and allow bounded encoder variance on gzipped length (< 65,000 budget).
+    for (const key of ['hosted_gzip_bytes', 'local_gzip_bytes']) {
+      const liveBytes = comparableExpected.openapi[key];
+      const committedBytes = comparableCommitted.openapi[key];
+      if (
+        typeof liveBytes === 'number' &&
+        typeof committedBytes === 'number' &&
+        liveBytes < 65_000 &&
+        Math.abs(liveBytes - committedBytes) <= 2048
+      ) {
+        comparableExpected.openapi[key] = committedBytes;
+      }
+    }
   }
 
-  const diffs = diffObjects(evidence, comparableCommitted);
+  const diffs = diffObjects(comparableExpected, comparableCommitted);
   if (diffs.length > 0) {
     console.error('[release-evidence] docs/RELEASE-EVIDENCE.json has drifted from the live repository:');
     for (const d of diffs) console.error(`  - ${d}`);
@@ -401,7 +520,7 @@ async function main() {
   }
 
   if (checkedDist) {
-    const canonical = `${JSON.stringify(evidence, null, 2)}\n`;
+    const canonical = `${JSON.stringify(comparableExpected, null, 2)}\n`;
     const actualRaw = readFileSync(outputPath, 'utf8');
     if (actualRaw !== canonical) {
       console.error('[release-evidence] docs/RELEASE-EVIDENCE.json formatting drifted from canonical generator output. Run `pnpm run evidence:generate`.');

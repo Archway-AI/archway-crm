@@ -541,6 +541,48 @@ test('doc evidence parity guard blocks stale migration/RLS counts and digests wh
     assert.match(wave14StaleRes.stderr, /stale migration count \(41\)/);
     assert.match(wave14StaleRes.stderr, /stale founder journey count \(64\)/);
     assert.match(wave14StaleRes.stderr, /stale browser E2E flow count \(15\)/);
+
+    // 7. Wave 15C counts (43 migrations, 112 FORCE RLS tables, 74 journeys, 16 flows) catch stale 42/111/68 counts across docs and CONTRIBUTING.md
+    writeFileSync(
+      path.join(dir, 'docs/RELEASE-EVIDENCE.json'),
+      JSON.stringify({
+        migrations_count: 43,
+        migrations_sha256: currentSha,
+        rls_tenant_tables: 112,
+        mcp: { total_tools: 104 },
+        suites: { founder_journeys: 74, browser_e2e_flows: 16 },
+        docker_verification: {
+          commit: 'abcdef1234567890abcdef1234567890abcdef12',
+          migrations_count: 38,
+          migrations_sha256: legacySha,
+          rls_tenant_tables: 103,
+        },
+      }),
+    );
+    writeFileSync(
+      path.join(dir, 'README.md'),
+      'Core CRM runs `112` FORCE RLS tables across `43` migrations with `104` tools, `74` live PostgreSQL 18 journeys, and `16` Chromium flows.\n',
+    );
+    writeFileSync(path.join(dir, 'docs/KNOWN-LIMITATIONS.md'), `Current schema: 43 migrations, 112 FORCE RLS tables, digest ${currentSha}.\n`);
+    writeFileSync(path.join(dir, 'docs/database.md'), `Current schema: 43 migrations, 112 FORCE RLS tables, digest ${currentSha}.\n`);
+    writeFileSync(path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'), `Current release candidate: 112 tenant tables across 43 migrations (${currentSha}).\n`);
+    writeFileSync(path.join(dir, 'docs/ARCHITECTURE.md'), 'Topology: 112 FORCE RLS tables across 43 migrations.\n');
+    writeFileSync(
+      path.join(dir, 'CONTRIBUTING.md'),
+      'Stale contributor note: 42 migrations, 111 FORCE RLS tables, and 68 journeys.\n',
+    );
+    const wave15StaleRes = runCli();
+    assert.equal(wave15StaleRes.status, 1, `expected CLI failure on stale 42/111/68 counts, got status=${wave15StaleRes.status}`);
+    assert.match(wave15StaleRes.stderr, /CONTRIBUTING\.md:1.*stale migration count \(42\)/);
+    assert.match(wave15StaleRes.stderr, /CONTRIBUTING\.md:1.*stale FORCE RLS table count \(111\)/);
+    assert.match(wave15StaleRes.stderr, /CONTRIBUTING\.md:1.*stale founder journey count \(68\)/);
+
+    writeFileSync(
+      path.join(dir, 'CONTRIBUTING.md'),
+      'Current contributor note: 43 migrations, 112 FORCE RLS tables, 74 journeys, and 16 flows.\n',
+    );
+    const wave15PassRes = runCli();
+    assert.equal(wave15PassRes.status, 0, `expected CLI pass on synced Wave 15C docs, got stderr=${wave15PassRes.stderr}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -665,6 +665,7 @@ export function checkReleaseEvidenceParity(
 
 const DOC_EVIDENCE_PARITY_FILES = [
   'README.md',
+  'CONTRIBUTING.md',
   'docs/KNOWN-LIMITATIONS.md',
   'docs/database.md',
   'docs/ARCHITECTURE.md',
@@ -720,11 +721,17 @@ export function checkDocEvidenceParity(root = ROOT) {
       });
     }
   }
-  if (rlsTables !== 103) {
-    stalePatterns.push({
-      label: 'stale FORCE RLS table count (103)',
-      re: /\b103`?\s+(?:`?(?:FORCE\s+ROW\s+LEVEL\s+SECURITY|FORCE\s+RLS|forced-RLS)`?\s+)?(?:tenant\s+)?(?:crm_\*\s+)?tables?\b/i,
-    });
+  if (Number.isInteger(rlsTables) && rlsTables > 103) {
+    for (const staleRls of [103, 111]) {
+      if (staleRls >= rlsTables) continue;
+      stalePatterns.push({
+        label: `stale FORCE RLS table count (${staleRls})`,
+        re: new RegExp(
+          `\\b${staleRls}\`?\\s+(?:\`?(?:FORCE\\s+ROW\\s+LEVEL\\s+SECURITY|FORCE\\s+RLS|forced-RLS)\`?\\s+)?(?:tenant\\s+)?(?:crm_\\*\\s+)?tables?\\b`,
+          'i',
+        ),
+      });
+    }
   }
   if (Number.isInteger(mcpTotal) && mcpTotal > 94) {
     stalePatterns.push({

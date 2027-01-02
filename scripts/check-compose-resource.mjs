@@ -40,7 +40,7 @@ for (const composeFile of composeFiles) {
       for (const [name, cfg] of Object.entries(services)) {
         assert.equal(cfg.build, undefined, `${composeFile}:${name} must not define build`);
       }
-      assert.equal(services['db-init']?.image, 'ghcr.io/archway-ai/crm-api:2.7.0', `${composeFile}:db-init image`);
+      assert.equal(services['db-init']?.image, 'ghcr.io/archway-ai/crm-api:2.6.1', `${composeFile}:db-init image`);
       assert.equal(services['db-init']?.restart, 'no', `${composeFile}:db-init restart`);
       assert.equal(
         services['crm-api']?.depends_on?.['db-init']?.condition,
@@ -48,7 +48,7 @@ for (const composeFile of composeFiles) {
         `${composeFile}:crm-api depends_on db-init`,
       );
       for (const svc of ['crm-api', 'crm-worker', 'crm-app', 'crm-portals']) {
-        assert.equal(services[svc]?.image, `ghcr.io/archway-ai/${svc}:2.7.0`, `${composeFile}:${svc} image`);
+        assert.equal(services[svc]?.image, `ghcr.io/archway-ai/${svc}:2.6.1`, `${composeFile}:${svc} image`);
       }
       for (const svc of ['crm-api', 'crm-worker']) {
         assert.equal(
@@ -89,6 +89,32 @@ for (const service of ['crm-api', 'crm-app']) {
     api,
     `docker-compose.prebuilt.yml:${service} should fall back to CRM_PUBLIC_API_URL`,
   );
+}
+
+// Verify explicit release-candidate image tag overrides (ARCHWAY_IMAGE_TAG and CRM_IMAGE_TAG).
+for (const [envOverride, expectedTag] of [
+  [{ ARCHWAY_IMAGE_TAG: '2.7.0' }, '2.7.0'],
+  [{ ARCHWAY_IMAGE_TAG: '2.7.0', CRM_IMAGE_TAG: '2.7.1-rc1' }, '2.7.1-rc1'],
+]) {
+  const overrideRendered = JSON.parse(execFileSync('docker', [
+    'compose', '--env-file', '/dev/null', '-f', 'docker-compose.prebuilt.yml', 'config', '--format', 'json',
+  ], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      POSTGRES_ADMIN_PASSWORD: 'fixture',
+      CRM_APP_PASSWORD: 'fixture',
+      ARCHWAY_CRM_TOKEN: 'fixture',
+      CRM_REPLY_SIGNING_SECRET: 'fixture',
+      CRM_PORTAL_SIGNING_SECRET: 'fixture',
+      ...envOverride,
+    },
+  }));
+  assert.equal(overrideRendered.services['db-init']?.image, `ghcr.io/archway-ai/crm-api:${expectedTag}`);
+  for (const svc of ['crm-api', 'crm-worker', 'crm-app', 'crm-portals']) {
+    assert.equal(overrideRendered.services[svc]?.image, `ghcr.io/archway-ai/${svc}:${expectedTag}`);
+  }
 }
 
 console.log('CRM app and API agree on the default, public and explicit Console resources across prod and prebuilt Compose stacks.');

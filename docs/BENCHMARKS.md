@@ -1,6 +1,13 @@
 # Runtime benchmarks
 
-This document records measured end-to-end loopback HTTP, PostgreSQL 18.7 `FORCE ROW LEVEL SECURITY`, and Rust/WASM `crm-kernel` performance for Archway CRM `v2.7.0` using `scripts/bench-runtime.mjs`.
+This document records measured end-to-end loopback HTTP, PostgreSQL 18.7 `FORCE ROW LEVEL SECURITY`, and Rust/WASM `crm-kernel` performance for Archway CRM `v2.7.0` using `scripts/bench-runtime.mjs` and `scripts/benchmark-scale.mjs`.
+
+## Benchmark framing summary
+
+Report both speedups together whenever citing `POST /v1/search/hybrid` across the 500,000-activity dataset (`8.73 ms` p50 under warm PostgreSQL shared buffers and selective `0.01%` queries):
+
+- **Paired migration `0041` speedup (`69.51x`).** Interleaved A/B comparison on fixed application code between `before_0039` (`0001..0038`, `606.81 ms` p50) and `after_0039` (`0001..0041`, `8.73 ms` p50).
+- **Historical end-to-end speedup (`206.5x`).** Comparison against the earlier unoptimized `1,802.49 ms` p50 baseline before the `hybridSearch` query rewrite and migration `0041` GIN `BitmapOr` resolver.
 
 ## Test topology and methodology
 
