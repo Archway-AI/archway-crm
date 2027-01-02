@@ -95,6 +95,8 @@ export interface ImportManifestRowInput {
   uniqueValue?: string | null;
   errorCode?: string | null;
   errorMessage?: string | null;
+  beforeSnapshot?: Record<string, unknown> | null;
+  recordUpdatedAtAfter?: string | null;
 }
 
 export interface ImportManifestRecord {
@@ -109,8 +111,10 @@ export interface ImportManifestRecord {
   total_chunks: number;
   committed_chunks_json: number[];
   reconciliation_json: Partial<ImportReconciliationSummary>;
-  status: 'running' | 'completed' | 'partial' | 'failed';
+  status: 'running' | 'completed' | 'partial' | 'failed' | 'rolled_back';
   rest_idempotency_key?: string | null;
+  rolled_back_at?: string | null;
+  rolled_back_by?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -126,6 +130,9 @@ export interface ImportManifestRowRecord {
   unique_value: string | null;
   error_code: string | null;
   error_message: string | null;
+  before_snapshot_json?: Record<string, unknown> | null;
+  record_updated_at_after?: string | null;
+  reverted_at?: string | null;
   created_at: string;
 }
 
@@ -6292,7 +6299,7 @@ export class CrmRepository {
     rows: ImportManifestRowInput[];
     committedChunks: number[];
     reconciliation: ImportReconciliationSummary;
-    manifestStatus: 'running' | 'completed' | 'partial' | 'failed';
+    manifestStatus: 'running' | 'completed' | 'partial' | 'failed' | 'rolled_back';
   }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const manifestRes = await client.query<ImportManifestRecord>(
@@ -6371,19 +6378,185 @@ export class CrmRepository {
       }
 
       const slice = input.indexedRows.map((entry) => entry.row);
+      const beforeSnapshotById = new Map<string, Record<string, unknown>>();
+      if (input.objectSlug === 'company' && (input.uniqueField === 'domain_norm' || input.uniqueField === 'domain')) {
+        const keys = [
+          ...new Set(
+            slice
+              .map((row) => normalizeDomain(row[input.uniqueField]))
+              .filter((v): v is string => Boolean(v)),
+          ),
+        ];
+        if (keys.length > 0) {
+          const snapRes = await client.query<{
+            id: string;
+            name: string;
+            domain_norm: string | null;
+            industry: string | null;
+            arr_cents: string | null;
+            currency: string;
+            owner_id: string | null;
+            lifecycle_stage: string;
+            external_refs: Record<string, unknown>;
+            custom_fields: Record<string, unknown>;
+          }>(
+            `SELECT id, name, domain_norm, industry, arr_cents::text, currency, owner_id, lifecycle_stage, external_refs, custom_fields
+             FROM public.crm_companies
+             WHERE archived_at IS NULL AND domain_norm = ANY($1::text[])`,
+            [keys],
+          );
+          for (const row of snapRes.rows) {
+            beforeSnapshotById.set(row.id, {
+              name: row.name,
+              domain_norm: row.domain_norm,
+              industry: row.industry,
+              arr_cents: row.arr_cents !== null ? Number(row.arr_cents) : null,
+              currency: row.currency,
+              owner_id: row.owner_id,
+              lifecycle_stage: row.lifecycle_stage,
+              external_refs: row.external_refs ?? {},
+              custom_fields: row.custom_fields ?? {},
+            });
+          }
+        }
+      } else if (
+        input.objectSlug === 'person' &&
+        (input.uniqueField === 'primary_email_norm' || input.uniqueField === 'email')
+      ) {
+        const keys = [
+          ...new Set(
+            slice
+              .map((row) => normalizeEmail(row[input.uniqueField]))
+              .filter((v): v is string => Boolean(v)),
+          ),
+        ];
+        if (keys.length > 0) {
+          const snapRes = await client.query<{
+            id: string;
+            first_name: string | null;
+            last_name: string | null;
+            primary_email_norm: string | null;
+            emails_json: unknown;
+            phones_json: unknown;
+            title: string | null;
+            company_id: string | null;
+            owner_id: string | null;
+            consent_state: string;
+            custom_fields: Record<string, unknown>;
+          }>(
+            `SELECT id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, owner_id, consent_state, custom_fields
+             FROM public.crm_people
+             WHERE archived_at IS NULL AND primary_email_norm = ANY($1::text[])`,
+            [keys],
+          );
+          for (const row of snapRes.rows) {
+            beforeSnapshotById.set(row.id, {
+              first_name: row.first_name,
+              last_name: row.last_name,
+              primary_email_norm: row.primary_email_norm,
+              emails_json: Array.isArray(row.emails_json) ? row.emails_json : [],
+              phones_json: Array.isArray(row.phones_json) ? row.phones_json : [],
+              title: row.title,
+              company_id: row.company_id,
+              owner_id: row.owner_id,
+              consent_state: row.consent_state,
+              custom_fields: row.custom_fields ?? {},
+            });
+          }
+        }
+      } else if (input.objectSlug === 'deal' && input.uniqueField === 'external_id') {
+        const keys = [
+          ...new Set(
+            slice
+              .map((row) => String(row.external_id ?? '').trim())
+              .filter(Boolean),
+          ),
+        ];
+        if (keys.length > 0) {
+          const snapRes = await client.query<{
+            id: string;
+            title: string;
+            pipeline_slug: string;
+            stage_slug: string;
+            status: string;
+            won_at: string | null;
+            forecast_category: string;
+            amount_cents: string;
+            currency: string;
+            probability_bps: number;
+            close_date: string | null;
+            company_id: string | null;
+            primary_person_id: string | null;
+            owner_id: string | null;
+            custom_fields: Record<string, unknown>;
+          }>(
+            `SELECT id, title, pipeline_slug, stage_slug, status, won_at::text, forecast_category, amount_cents::text, currency,
+                    probability_bps, close_date::text, company_id, primary_person_id, owner_id, custom_fields
+             FROM public.crm_deals
+             WHERE archived_at IS NULL AND custom_fields->>'external_id' = ANY($1::text[])`,
+            [keys],
+          );
+          for (const row of snapRes.rows) {
+            beforeSnapshotById.set(row.id, {
+              title: row.title,
+              pipeline_slug: row.pipeline_slug,
+              stage_slug: row.stage_slug,
+              status: row.status,
+              won_at: row.won_at,
+              forecast_category: row.forecast_category,
+              amount_cents: Number(row.amount_cents),
+              currency: row.currency,
+              probability_bps: Number(row.probability_bps),
+              close_date: row.close_date,
+              company_id: row.company_id,
+              primary_person_id: row.primary_person_id,
+              owner_id: row.owner_id,
+              custom_fields: row.custom_fields ?? {},
+            });
+          }
+        }
+      }
+
       const job = await this.runBulkIngestJobTx(client, ctx, input.objectSlug, input.uniqueField, slice);
+
+      const touchedIds = [
+        ...new Set(
+          job.rowDispositions
+            .filter((d) => (d.disposition === 'created' || d.disposition === 'updated') && d.recordId)
+            .map((d) => d.recordId!),
+        ),
+      ];
+      const updatedAtById = new Map<string, string>();
+      if (touchedIds.length > 0) {
+        const tbl =
+          input.objectSlug === 'company'
+            ? 'crm_companies'
+            : input.objectSlug === 'person'
+              ? 'crm_people'
+              : input.objectSlug === 'deal'
+                ? 'crm_deals'
+                : 'crm_custom_records';
+        const tsRes = await client.query<{ id: string; updated_at: string }>(
+          `SELECT id, updated_at::text FROM public.${tbl} WHERE id = ANY($1::uuid[])`,
+          [touchedIds],
+        );
+        for (const r of tsRes.rows) updatedAtById.set(r.id, r.updated_at);
+      }
 
       const chunkRows: ImportManifestRowInput[] = job.rowDispositions.map((disp) => {
         const entry = input.indexedRows[disp.rowIndex];
         const sourceRowNumber = entry ? entry.sourceRowNumber : input.rowStart + disp.rowIndex + 1;
+        const recordId = disp.recordId ?? null;
         return {
           sourceRowNumber,
           chunkIndex: input.chunkIndex,
           disposition: disp.disposition,
-          recordId: disp.recordId ?? null,
+          recordId,
           uniqueValue: disp.uniqueValue ?? String(slice[disp.rowIndex]?.[input.uniqueField] ?? ''),
           errorCode: disp.errorCode ?? null,
           errorMessage: disp.errorMessage ?? null,
+          beforeSnapshot: disp.disposition === 'updated' && recordId ? (beforeSnapshotById.get(recordId) ?? null) : null,
+          recordUpdatedAtAfter: recordId ? (updatedAtById.get(recordId) ?? null) : null,
         };
       });
 
@@ -6613,18 +6786,20 @@ export class CrmRepository {
     if (rows.length === 0) return;
     await client.query(
       `INSERT INTO public.crm_import_manifest_rows
-         (org_id, manifest_id, source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
-       SELECT $1, $2::uuid, u.source_row_number, u.chunk_index, u.disposition, u.record_id, u.unique_value, u.error_code, u.error_message
+         (org_id, manifest_id, source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message, before_snapshot_json, record_updated_at_after)
+       SELECT $1, $2::uuid, u.source_row_number, u.chunk_index, u.disposition, u.record_id, u.unique_value, u.error_code, u.error_message, u.before_snapshot_json, u.record_updated_at_after
        FROM unnest(
-         $3::integer[], $4::integer[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[]
-       ) AS u(source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message)
+         $3::integer[], $4::integer[], $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[], $10::jsonb[], $11::timestamptz[]
+       ) AS u(source_row_number, chunk_index, disposition, record_id, unique_value, error_code, error_message, before_snapshot_json, record_updated_at_after)
        ON CONFLICT (org_id, manifest_id, source_row_number) DO UPDATE SET
          chunk_index = EXCLUDED.chunk_index,
          disposition = EXCLUDED.disposition,
          record_id = EXCLUDED.record_id,
          unique_value = EXCLUDED.unique_value,
          error_code = EXCLUDED.error_code,
-         error_message = EXCLUDED.error_message`,
+         error_message = EXCLUDED.error_message,
+         before_snapshot_json = COALESCE(EXCLUDED.before_snapshot_json, public.crm_import_manifest_rows.before_snapshot_json),
+         record_updated_at_after = COALESCE(EXCLUDED.record_updated_at_after, public.crm_import_manifest_rows.record_updated_at_after)`,
       [
         orgId,
         manifestId,
@@ -6635,6 +6810,8 @@ export class CrmRepository {
         rows.map((r) => r.uniqueValue ?? null),
         rows.map((r) => (r.errorCode ? r.errorCode.slice(0, 80) : null)),
         rows.map((r) => (r.errorMessage ? r.errorMessage.slice(0, 1000) : null)),
+        rows.map((r) => (r.beforeSnapshot ? JSON.stringify(r.beforeSnapshot) : null)),
+        rows.map((r) => r.recordUpdatedAtAfter ?? null),
       ],
     );
   }

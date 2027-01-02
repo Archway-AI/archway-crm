@@ -57,6 +57,7 @@ function mergePerson(prev: PreparedPerson, next: PreparedPerson): PreparedPerson
     mergedCustomFields.secondary_emails = mergedIdentities.secondaryEmails;
   }
   return {
+    source_row_number: prev.source_row_number ?? next.source_row_number ?? null,
     first_name: next.first_name ?? prev.first_name,
     last_name: next.last_name ?? prev.last_name,
     primary_email_norm: mergedPrimary,
@@ -189,6 +190,16 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
       warnings.push(
         `${input.source}: unresolved associated company ID(s) "${unresolvedAssocCompanyIds.join(', ')}" for contact "${email ?? extId}" (additional_associations_unlinked=${unresolvedAssocCompanyIds.length})`,
       );
+      for (const unresolvedCid of unresolvedAssocCompanyIds) {
+        txCtx.orphanedAssociations?.push({
+          entity_type: 'person',
+          source_row_number: typeof p.source_row_number === 'number' ? p.source_row_number : null,
+          source_external_id: extId,
+          target_entity_type: 'company',
+          target_ref: unresolvedCid,
+          reason: `Unresolved associated company ID "${unresolvedCid}" on contact "${email ?? extId ?? 'unknown'}"`,
+        });
+      }
     }
 
     const emailDom = email ? normalizeDomain(email.split('@')[1]) : null;
@@ -218,6 +229,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         ? p.consent_state
         : null;
     const item: PreparedPerson = {
+      source_row_number: typeof p.source_row_number === 'number' ? p.source_row_number : null,
       first_name: typeof p.first_name === 'string' && p.first_name.trim() ? p.first_name.trim() : null,
       last_name: typeof p.last_name === 'string' && p.last_name.trim() ? p.last_name.trim() : null,
       primary_email_norm: email ?? null,
@@ -298,14 +310,15 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     };
 
     const existingPeopleRes = await client.query<ExistingPersonRow>(
-      `SELECT id, first_name, last_name, primary_email_norm, title, company_id, consent_state,
+      `SELECT id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, owner_id, consent_state,
               custom_fields->'external_refs'->>$1 AS ext_id,
               CASE
                 WHEN jsonb_typeof(custom_fields->'external_refs') = 'object'
                   AND custom_fields->'external_refs' <> '{}'::jsonb
                 THEN custom_fields->'external_refs'
                 ELSE NULL
-              END AS external_refs
+              END AS external_refs,
+              custom_fields
        FROM public.crm_people
        WHERE archived_at IS NULL
          AND (
@@ -813,6 +826,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           company_id: string | null;
           consent_state: MigrationConsentState;
           ext_id: string | null;
+          updated_at: string;
         }>(
           `UPDATE public.crm_people AS p
            SET first_name = COALESCE(u.first_name, p.first_name),
@@ -838,6 +852,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                ), '[]'::jsonb),
                title = COALESCE(u.title, p.title),
                company_id = COALESCE(u.company_id, p.company_id),
+               owner_id = COALESCE(u.owner_id, p.owner_id),
                consent_state = CASE
                  WHEN p.consent_state = 'withdrawn' THEN 'withdrawn'
                  ELSE COALESCE(u.consent_state, p.consent_state)
@@ -854,11 +869,11 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
                END,
                updated_at = now()
            FROM unnest(
-             $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[], $10::jsonb[], $11::jsonb[]
-           ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields, emails_json, phones_json)
+             $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[], $10::jsonb[], $11::jsonb[], $12::text[]
+           ) AS u(id, first_name, last_name, primary_email_norm, title, company_id, consent_state, custom_fields, emails_json, phones_json, owner_id)
            WHERE p.id = u.id
            RETURNING p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.company_id, p.consent_state,
-                     p.custom_fields->'external_refs'->>$9 AS ext_id`,
+                     p.custom_fields->'external_refs'->>$9 AS ext_id, p.updated_at::text`,
           [
             peopleToUpdate.map((x) => x.existing.id),
             peopleToUpdate.map((x) => x.person.first_name),
@@ -871,6 +886,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
             extRefKey,
             updateEmailsJson,
             peopleToUpdate.map((x) => JSON.stringify(x.person.phones_json)),
+            peopleToUpdate.map((x) => x.person.owner_id),
           ],
         );
         const afterById = new Map(res.rows.map((r) => [r.id, r]));
@@ -879,6 +895,26 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           if (!after) continue;
           if (after.primary_email_norm) personIdByEmail.set(after.primary_email_norm.toLowerCase(), after.id);
           if (after.ext_id) personIdByExtId.set(after.ext_id, after.id);
+          txCtx.jobItems?.push({
+            entityType: 'person',
+            action: 'updated',
+            recordId: after.id,
+            sourceRowNumber: x.person.source_row_number ?? null,
+            sourceExternalId: x.person.ext_id ?? after.ext_id ?? null,
+            beforeSnapshot: {
+              first_name: x.existing.first_name,
+              last_name: x.existing.last_name,
+              primary_email_norm: x.existing.primary_email_norm,
+              emails_json: Array.isArray(x.existing.emails_json) ? x.existing.emails_json : [],
+              phones_json: Array.isArray(x.existing.phones_json) ? x.existing.phones_json : [],
+              title: x.existing.title,
+              company_id: x.existing.company_id,
+              owner_id: x.existing.owner_id ?? null,
+              consent_state: x.existing.consent_state,
+              custom_fields: x.existing.custom_fields ?? {},
+            },
+            recordUpdatedAtAfter: after.updated_at,
+          });
           const extracted = extractPersonEmailIdentities({
             primary_email_norm: after.primary_email_norm,
             emails_json: x.person.emails_json,
@@ -960,6 +996,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           consent_state: MigrationConsentState;
           ext_id: string | null;
           inserted: boolean;
+          updated_at: string;
         }>(
           `INSERT INTO public.crm_people
             (org_id, first_name, last_name, primary_email_norm, emails_json, phones_json, title, company_id, owner_id, visibility_scope, consent_state, custom_fields)
@@ -1009,7 +1046,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
              END,
              updated_at = now()
            RETURNING id, first_name, last_name, primary_email_norm, title, company_id, consent_state,
-                     custom_fields->'external_refs'->>$10 AS ext_id, (xmax = 0) AS inserted`,
+                     custom_fields->'external_refs'->>$10 AS ext_id, (xmax = 0) AS inserted, updated_at::text`,
           [
             ctx.orgId,
             peopleToInsert.map((x) => x.person.first_name),
@@ -1026,15 +1063,27 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
           ],
         );
         const extractedByPrimary = new Map<string, ReturnType<typeof extractPersonEmailIdentities>>();
+        const insertSourceByPrimary = new Map<string, PreparedPerson>();
         peopleToInsert.forEach((x, idx) => {
           if (x.person.primary_email_norm) {
             extractedByPrimary.set(x.person.primary_email_norm.toLowerCase(), insertExtracted[idx]!);
+            insertSourceByPrimary.set(x.person.primary_email_norm.toLowerCase(), x.person);
           }
         });
         for (const r of res.rows) {
           if (r.inserted) txCtx.netInsertedRecords += 1;
           personIdByEmail.set(r.primary_email_norm.toLowerCase(), r.id);
           if (r.ext_id) personIdByExtId.set(r.ext_id, r.id);
+          const srcPerson = insertSourceByPrimary.get(r.primary_email_norm.toLowerCase());
+          txCtx.jobItems?.push({
+            entityType: 'person',
+            action: r.inserted ? 'created' : 'updated',
+            recordId: r.id,
+            sourceRowNumber: srcPerson?.source_row_number ?? null,
+            sourceExternalId: r.ext_id ?? srcPerson?.ext_id ?? null,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: r.updated_at,
+          });
           const extracted = extractedByPrimary.get(r.primary_email_norm.toLowerCase());
           identitySyncEntries.push({
             personId: r.id,

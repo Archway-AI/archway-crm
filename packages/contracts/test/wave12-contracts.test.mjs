@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  combineCsvChunks,
   commitMigrationV2JobRequestSchema,
   createMailboxReplyProbeRequestSchema,
   createMigrationV2JobRequestSchema,
   createSubscriptionRequestSchema,
   createSubscriptionRevisionRequestSchema,
   listAttributesSchemaSchema,
+  parseIncumbentActivitiesCsv,
+  parseIncumbentCrmExport,
   patchListEntryValuesRequestSchema,
   planMigrationV2JobRequestSchema,
   recordMergeSnapshotSchema,
@@ -14,6 +17,7 @@ import {
   rollbackMigrationV2JobRequestSchema,
   saasMetricsQuerySchema,
   saasMetricsResponseSchema,
+  splitCsvIntoChunks,
   stageMigrationV2ChunkRequestSchema,
   startMailboxBackfillRequestSchema,
   undoRecordMergeRequestSchema,
@@ -288,5 +292,91 @@ describe('Wave 12 Zod contracts', () => {
       ],
     });
     assert.equal(metrics.by_currency[0]?.nrr_bps, 12000);
+  });
+
+  it('parses HubSpot, Salesforce, and Folk/Attio activities, owner/pipeline maps, custom schema inference, and CSV chunking', () => {
+    const hsActivities = [
+      'hs_object_id,hs_engagement_type,hs_timestamp,hs_email_subject,hs_note_body,hs_task_due_date,hs_task_status,hs_task_priority,hubspot_owner_id,associated_contact_ids,contact_email,associated_company_ids,company_domain,associated_deal_ids',
+      'hs_act_1,NOTE,1735689600000,Kickoff Note,Customer requested SOC2 report,,,normal,hs_owner_1,c_1,ada@acme.example,co_1,acme.example,d_1',
+      'hs_act_2,CALL,2026-02-14T15:30:00Z,Discovery Call,Discussed renewal terms,,,high,hs_owner_missing,,ada@acme.example,,acme.example,',
+      'hs_act_3,TASK,2026-02-15T09:00:00Z,Send MSA,Attach redlines,2026-02-20,NOT_STARTED,HIGH,hs_owner_1,c_1,,,acme.example,d_1',
+    ].join('\n');
+
+    const hsParsed = parseIncumbentActivitiesCsv('hubspot', hsActivities, {
+      ownerMap: { hs_owner_1: 'alice_ae' },
+    });
+    assert.equal(hsParsed.activities.length, 3);
+    assert.equal(hsParsed.activities[0]?.kind, 'note');
+    assert.equal(hsParsed.activities[0]?.occurred_at, '2025-01-01T00:00:00.000Z');
+    assert.equal(hsParsed.activities[0]?.owner_id, 'alice_ae');
+    assert.equal(hsParsed.activities[0]?.deal_external_id, 'd_1');
+    assert.equal(hsParsed.activities[1]?.kind, 'call');
+    assert.equal(hsParsed.activities[1]?.owner_id, null);
+    assert.equal(hsParsed.activities[1]?.owner_raw, 'hs_owner_missing');
+    assert.equal(hsParsed.activities[2]?.kind, 'task');
+    assert.equal(hsParsed.activities[2]?.due_at, '2026-02-20T00:00:00.000Z');
+    assert.equal(hsParsed.activities[2]?.task_status, 'open');
+    assert.equal(hsParsed.activities[2]?.task_priority, 'high');
+    assert.deepEqual(hsParsed.unmappedOwners, ['hs_owner_missing']);
+
+    const sfActivities = [
+      'Id,Subject,Description,TaskSubtype,ActivityDate,Status,Priority,OwnerId,WhoId,WhatId',
+      '00T001,Outbound email,Sent pricing deck,Email,2026-03-10,Completed,Normal,005SF1,003C1,006D1',
+      '00T002,Follow up legal,Review redlines,Task,2026-03-15,Not Started,High,005SF1,003C1,001A1',
+    ].join('\n');
+    const sfParsed = parseIncumbentActivitiesCsv('salesforce', sfActivities, {
+      ownerMap: { '005SF1': 'bob_ae' },
+    });
+    assert.equal(sfParsed.activities.length, 2);
+    assert.equal(sfParsed.activities[0]?.kind, 'email');
+    assert.equal(sfParsed.activities[0]?.deal_external_id, '006D1');
+    assert.equal(sfParsed.activities[1]?.kind, 'task');
+    assert.equal(sfParsed.activities[1]?.company_external_id, '001A1');
+    assert.equal(sfParsed.activities[1]?.due_at, '2026-03-15T00:00:00.000Z');
+
+    const bundle = parseIncumbentCrmExport(
+      'hubspot',
+      {
+        companiesCsv: [
+          'Record ID,Name,Domain,Company Owner,Segment Tier,Seat Count,Is Strategic,Renewal Date',
+          'co_1,Acme Corp,acme.example,hs_owner_1,Enterprise,250,true,2026-12-31',
+          'co_2,Beta LLC,beta.example,hs_owner_unmapped,Mid-Market,40,false,2027-01-15',
+          'co_3,Gamma Co,gamma.example,hs_owner_1,Enterprise,500,true,2027-03-01',
+        ].join('\n'),
+        dealsCsv: [
+          'Record ID,Deal Name,Pipeline,Deal Stage,Amount,Currency,Deal Owner',
+          'd_1,Acme Expansion,Legacy Enterprise Pipeline,Proposal,50000,USD,hs_owner_1',
+        ].join('\n'),
+      },
+      {
+        ownerMap: { hs_owner_1: 'alice_ae' },
+        pipelineMap: { 'Legacy Enterprise Pipeline': 'enterprise' },
+        preserveCustomSchema: true,
+      },
+    );
+    assert.deepEqual(bundle.unmappedOwners, ['hs_owner_unmapped']);
+    assert.equal(bundle.companies[0]?.owner_id, 'alice_ae');
+    assert.equal(bundle.deals[0]?.pipeline_slug, 'enterprise');
+    assert.equal(bundle.deals[0]?.owner_id, 'alice_ae');
+
+    const inferredBySlug = new Map(bundle.inferredCustomFields.map((f) => [`${f.object_slug}:${f.slug}`, f]));
+    assert.equal(inferredBySlug.get('company:segment_tier')?.inferred_field_type, 'select');
+    assert.deepEqual(inferredBySlug.get('company:segment_tier')?.options, ['Enterprise', 'Mid-Market']);
+    assert.equal(inferredBySlug.get('company:seat_count')?.inferred_field_type, 'number');
+    assert.equal(inferredBySlug.get('company:is_strategic')?.inferred_field_type, 'boolean');
+    assert.equal(inferredBySlug.get('company:renewal_date')?.inferred_field_type, 'date');
+    assert.equal(inferredBySlug.get('company:seat_count')?.non_null_count, 3);
+
+    // Chunk split & lossless reassembly with quoted multiline fields
+    const rawCsv = 'id,note\n1,"line one\nline two"\n2,plain\n3,"with ""quotes"", comma"\n';
+    const chunks = splitCsvIntoChunks(rawCsv, 2);
+    assert.equal(chunks.length, 2);
+    assert.equal(chunks[0]?.rowCount, 2);
+    assert.equal(chunks[1]?.rowCount, 1);
+    const combined = combineCsvChunks(chunks);
+    assert.equal(combined.totalDataRows, 3);
+    const reparsed = parseIncumbentActivitiesCsv('folk', combined.csvText);
+    assert.equal(reparsed.activities.length, 3);
+    assert.equal(reparsed.activities[0]?.summary, 'line one');
   });
 });

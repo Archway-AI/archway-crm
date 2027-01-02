@@ -117,14 +117,15 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
   if (!dryRun) {
     const secondaryLinks = [...pendingRecordLinks.values()];
     if (secondaryLinks.length > 0) {
-      await client.query(
+      const linkRes = await client.query<{ id: string; created_at: string }>(
         `INSERT INTO public.crm_record_links
            (org_id, relation_slug, source_object_slug, source_record_id, target_object_slug, target_record_id, role, metadata_json)
          SELECT $1, u.relation_slug, u.source_object_slug, u.source_record_id, u.target_object_slug, u.target_record_id, u.role, u.metadata_json
          FROM unnest(
            $2::text[], $3::text[], $4::uuid[], $5::text[], $6::uuid[], $7::text[], $8::jsonb[]
          ) AS u(relation_slug, source_object_slug, source_record_id, target_object_slug, target_record_id, role, metadata_json)
-         ON CONFLICT (org_id, relation_slug, source_record_id, target_record_id) DO NOTHING`,
+         ON CONFLICT (org_id, relation_slug, source_record_id, target_record_id) DO NOTHING
+         RETURNING id, created_at::text`,
         [
           ctx.orgId,
           secondaryLinks.map((l) => l.relationSlug),
@@ -136,6 +137,17 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
           secondaryLinks.map((l) => JSON.stringify(l.metadata)),
         ],
       );
+      for (const lr of linkRes.rows) {
+        txCtx.jobItems?.push({
+          entityType: 'record_link',
+          action: 'created',
+          recordId: lr.id,
+          sourceRowNumber: null,
+          sourceExternalId: null,
+          beforeSnapshot: null,
+          recordUpdatedAtAfter: lr.created_at,
+        });
+      }
     }
 
     const uniqueLists = new Map<string, string>();
@@ -150,12 +162,18 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
     if (uniqueLists.size > 0) {
       const listSlugs = [...uniqueLists.keys()];
       const listNames = listSlugs.map((s) => uniqueLists.get(s)!);
-      const lRes = await client.query<{ id: string; slug: string; target_object_slug: string }>(
+      const lRes = await client.query<{
+        id: string;
+        slug: string;
+        target_object_slug: string;
+        inserted: boolean;
+        updated_at: string;
+      }>(
         `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
          SELECT $1, u.slug, u.name, 'person'
          FROM unnest($2::text[], $3::text[]) AS u(slug, name)
          ON CONFLICT (org_id, slug) DO UPDATE SET name = public.crm_lists.name
-         RETURNING id, slug, target_object_slug`,
+         RETURNING id, slug, target_object_slug, (xmax = 0) AS inserted, updated_at::text`,
         [ctx.orgId, listSlugs, listNames],
       );
       const listIdBySlug = new Map<string, string>();
@@ -167,6 +185,17 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
           continue;
         }
         listIdBySlug.set(r.slug, r.id);
+        if (r.inserted) {
+          txCtx.jobItems?.push({
+            entityType: 'list',
+            action: 'created',
+            recordId: r.id,
+            sourceRowNumber: null,
+            sourceExternalId: r.slug,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: r.updated_at,
+          });
+        }
       }
       const dedupedEntries = new Map<string, { listId: string; personId: string }>();
       for (const a of validAssignments) {
@@ -176,11 +205,12 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
       }
       const entries = [...dedupedEntries.values()];
       if (entries.length > 0) {
-        await client.query(
+        const entryRes = await client.query<{ id: string; updated_at: string }>(
           `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
            SELECT $1, u.list_id, u.record_id, $4::jsonb, $5
            FROM unnest($2::uuid[], $3::uuid[]) AS u(list_id, record_id)
-           ON CONFLICT (org_id, list_id, record_id) DO NOTHING`,
+           ON CONFLICT (org_id, list_id, record_id) DO NOTHING
+           RETURNING id, updated_at::text`,
           [
             ctx.orgId,
             entries.map((e) => e.listId),
@@ -189,6 +219,17 @@ export async function migrateAssociationsAndAuditTx(txCtx: MigrationTxContext): 
             ctx.actorId,
           ],
         );
+        for (const er of entryRes.rows) {
+          txCtx.jobItems?.push({
+            entityType: 'list_entry',
+            action: 'created',
+            recordId: er.id,
+            sourceRowNumber: null,
+            sourceExternalId: null,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: er.updated_at,
+          });
+        }
         listEntries = entries.length;
       }
       listsCount = listIdBySlug.size;

@@ -83,7 +83,10 @@ export const migrationV2OptionsSchema = z
     date_format: z.enum(['auto', 'iso', 'mdy', 'dmy']).default('auto'),
     confirm_ambiguous_matches: z.boolean().default(false),
     create_missing_custom_fields: z.boolean().default(false),
+    preserve_custom_schema: z.boolean().default(false),
     dedupe_strategy: z.enum(['skip', 'update', 'fail']).default('update'),
+    owner_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
+    pipeline_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
     stage_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).default({}),
     column_maps: z
       .record(migrationV2ChunkEntityTypeSchema, z.record(z.string().min(1).max(160), z.string().min(1).max(160)))
@@ -105,8 +108,8 @@ export const stageMigrationV2ChunkRequestSchema = z
     entity_type: migrationV2ChunkEntityTypeSchema,
     chunk_index: z.number().int().min(0),
     file_sha256: sha256HexSchema,
-    row_start: z.number().int().min(0),
-    row_count: z.number().int().min(0),
+    row_start: z.number().int().min(0).default(0),
+    row_count: z.number().int().min(0).optional(),
     payload_csv: z.string().min(1).max(MAX_WAVE12_CHUNK_CSV_BYTES),
   })
   .strict()
@@ -124,7 +127,14 @@ export type StageMigrationV2ChunkRequest = z.infer<typeof stageMigrationV2ChunkR
 
 export const planMigrationV2JobRequestSchema = z
   .object({
+    default_pipeline_slug: slugSchema.optional(),
+    number_format: z.enum(['auto', 'us', 'eu']).optional(),
+    date_format: z.enum(['auto', 'iso', 'mdy', 'dmy']).optional(),
     confirm_ambiguous_matches: z.boolean().optional(),
+    preserve_custom_schema: z.boolean().optional(),
+    create_missing_custom_fields: z.boolean().optional(),
+    owner_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).optional(),
+    pipeline_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).optional(),
     stage_map: z.record(z.string().min(1).max(160), z.string().min(1).max(160)).optional(),
     column_maps: z
       .record(migrationV2ChunkEntityTypeSchema, z.record(z.string().min(1).max(160), z.string().min(1).max(160)))
@@ -145,12 +155,26 @@ export type CommitMigrationV2JobRequest = z.infer<typeof commitMigrationV2JobReq
 export const rollbackMigrationV2JobRequestSchema = z
   .object({
     reason: z.string().trim().max(500).optional(),
+    force: z.boolean().default(false),
     force_skip_modified: z.boolean().default(false),
     dry_run: z.boolean().default(false),
     warrant_token: z.string().min(8).max(4096).optional(),
   })
   .strict();
 export type RollbackMigrationV2JobRequest = z.infer<typeof rollbackMigrationV2JobRequestSchema>;
+
+export const migrationV2InferredFieldSchema = z
+  .object({
+    object_slug: z.enum(['company', 'person', 'deal']),
+    slug: fieldSlugSchema,
+    label: z.string().min(1).max(128),
+    inferred_field_type: z.enum(['text', 'number', 'date', 'boolean', 'select']),
+    sample_values: z.array(z.string()).max(10),
+    non_null_count: z.number().int().min(0),
+    options: z.array(z.string()).optional(),
+  })
+  .strict();
+export type MigrationV2InferredField = z.infer<typeof migrationV2InferredFieldSchema>;
 
 export const migrationV2OrphanedAssociationSchema = z
   .object({
@@ -265,6 +289,7 @@ export const migrationV2RollbackResponseSchema = z
     reverted_created: z.number().int().min(0),
     reverted_updated: z.number().int().min(0),
     skipped_modified: z.number().int().min(0),
+    preserved_suppressions_count: z.number().int().min(0),
     conflicts: z.array(
       z
         .object({

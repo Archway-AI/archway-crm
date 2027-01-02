@@ -133,6 +133,10 @@ export async function executeIncumbentMigration(
           numberFormat: input.numberFormat,
           dateFormat: input.dateFormat,
           stageMap: input.stageMap,
+          ownerMap: input.ownerMap,
+          pipelineMap: input.pipelineMap,
+          preserveCustomSchema: input.preserveCustomSchema,
+          columnMaps: input.columnMaps,
           confirmAmbiguousMatches: confirmAmbiguous,
           deferUnqualifiedMoneyPrecision: true,
         },
@@ -225,6 +229,8 @@ export async function executeIncumbentMigration(
       wonRevenueByQuarter: sortWonRevenueByQuarter(txCtx.wonRevenueByQuarterRaw),
       unattributedWonCents: txCtx.unattributedWonCents,
       stageDistribution: [...txCtx.stageDistributionMap.values()],
+      unmappedOwners: bundle.unmappedOwners,
+      inferredCustomFields: bundle.inferredCustomFields,
       warnings: txCtx.warnings,
     };
   });
@@ -261,6 +267,8 @@ export async function executeIncumbentMigration(
       won_revenue_by_quarter: out.wonRevenueByQuarter,
       unattributed_won_cents: out.unattributedWonCents,
       stage_distribution: out.stageDistribution,
+      unmapped_owners: out.unmappedOwners,
+      inferred_custom_fields: out.inferredCustomFields,
       warnings: out.warnings,
     };
   }
@@ -293,6 +301,8 @@ export async function executeIncumbentMigration(
     won_revenue_by_quarter: out.wonRevenueByQuarter,
     unattributed_won_cents: out.unattributedWonCents,
     stage_distribution: out.stageDistribution,
+    unmapped_owners: out.unmappedOwners,
+    inferred_custom_fields: out.inferredCustomFields,
     warnings: out.warnings,
   };
 }
