@@ -507,6 +507,40 @@ test('doc evidence parity guard blocks stale migration/RLS counts and digests wh
     const dynamicCommitPassRes = runCli();
     assert.equal(dynamicCommitPassRes.status, 0, `expected CLI pass with dynamic docker_verification.commit, got stderr=${dynamicCommitPassRes.stderr}`);
     assert.match(dynamicCommitPassRes.stdout, /Invariants OK:/);
+
+    // 6. Wave 14C counts (42 migrations, 68 journeys, 16 flows) catch stale 41 migrations, 64 journeys, and 15 flows
+    writeFileSync(
+      path.join(dir, 'docs/RELEASE-EVIDENCE.json'),
+      JSON.stringify({
+        migrations_count: 42,
+        migrations_sha256: currentSha,
+        rls_tenant_tables: 111,
+        mcp: { total_tools: 104 },
+        suites: { founder_journeys: 68, browser_e2e_flows: 16 },
+        docker_verification: {
+          commit: 'abcdef1234567890abcdef1234567890abcdef12',
+          migrations_count: 38,
+          migrations_sha256: legacySha,
+          rls_tenant_tables: 103,
+        },
+      }),
+    );
+    writeFileSync(
+      path.join(dir, 'README.md'),
+      'Core CRM runs `111` FORCE RLS tables across `42` migrations with `104` tools, `68` live PostgreSQL 18 journeys, and `16` Chromium flows.\n',
+    );
+    writeFileSync(path.join(dir, 'docs/KNOWN-LIMITATIONS.md'), `Current schema: 42 migrations, 111 FORCE RLS tables, digest ${currentSha}.\n`);
+    writeFileSync(path.join(dir, 'docs/database.md'), `Current schema: 42 migrations, 111 FORCE RLS tables, digest ${currentSha}.\n`);
+    writeFileSync(path.join(dir, 'docs/OSS-RELEASE-CHECKLIST.md'), `Current release candidate: 111 tenant tables across 42 migrations (${currentSha}).\n`);
+    writeFileSync(
+      path.join(dir, 'docs/ARCHITECTURE.md'),
+      'Stale counts: 41 migrations, 64 journeys, and 15 Chromium flows.\n',
+    );
+    const wave14StaleRes = runCli();
+    assert.equal(wave14StaleRes.status, 1, `expected CLI failure on stale 41/64/15 counts, got status=${wave14StaleRes.status}`);
+    assert.match(wave14StaleRes.stderr, /stale migration count \(41\)/);
+    assert.match(wave14StaleRes.stderr, /stale founder journey count \(64\)/);
+    assert.match(wave14StaleRes.stderr, /stale browser E2E flow count \(15\)/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

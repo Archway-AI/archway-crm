@@ -733,16 +733,26 @@ export function checkDocEvidenceParity(root = ROOT) {
     });
   }
   if (Number.isInteger(founderJourneys) && founderJourneys > 60) {
-    stalePatterns.push({
-      label: 'stale founder journey count (60)',
-      re: /\b60`?(?:-journey\b|\s+(?:live\s+)?(?:PostgreSQL\s+18(?:\.\d+)?\s+)?(?:founder\s+)?journeys?\b)/i,
-    });
+    for (let n = 60; n < founderJourneys; n += 1) {
+      stalePatterns.push({
+        label: `stale founder journey count (${n})`,
+        re: new RegExp(
+          `\\b${n}\`?(?:-journey\\b|\\s+(?:live\\s+)?(?:PostgreSQL\\s+18(?:\\.\\d+)?\\s+)?(?:founder\\s+)?journeys?\\b)`,
+          'i',
+        ),
+      });
+    }
   }
   if (Number.isInteger(browserFlows) && browserFlows > 14) {
-    stalePatterns.push({
-      label: 'stale browser E2E flow count (14)',
-      re: /\b14`?(?:-flow\b|(?:\s+(?:production-backed|headless|Playwright|Chromium|browser|E2E|end-to-end|operator|and|buyer))*\s+flows?\b)/i,
-    });
+    for (let n = 14; n < browserFlows; n += 1) {
+      stalePatterns.push({
+        label: `stale browser E2E flow count (${n})`,
+        re: new RegExp(
+          `\\b${n}\`?(?:-flow\\b|(?:\\s+(?:production-backed|headless|Playwright|Chromium|browser|E2E|end-to-end|operator|and|buyer))*\\s+flows?\\b)`,
+          'i',
+        ),
+      });
+    }
   }
   if (legacyDigest && legacyDigest !== migrationsSha) {
     stalePatterns.push({

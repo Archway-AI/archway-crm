@@ -80,9 +80,9 @@ const EVIDENCE_SEPARATION = {
     'Commit-pinned execution receipts record historical verification runs with exact commit SHA, host label, platform, and UTC timestamp. Receipts remain pinned to their measured commit until re-run.',
   ci_and_local_verification_scope: {
     founder_suite:
-      'pnpm run verify:founder runs 64 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
+      'pnpm run verify:founder runs 68 journeys against live PostgreSQL 18 and loopback HTTP with deterministic local provider adapters',
     browser_e2e_suite:
-      'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 15 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
+      'CRM_REQUIRE_BROWSER=1 pnpm run verify:ui:prod runs 16 Playwright Chromium flows against live Next.js, Astro, crm-api, and PostgreSQL 18',
     release_gate:
       'pnpm run verify:release enforces all 7 fail-closed gates with CRM_REQUIRE_PG=1 and CRM_REQUIRE_BROWSER=1',
     live_third_party_provider_accounts: 'pending_operator_gate',
