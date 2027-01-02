@@ -6045,7 +6045,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
       title: 'Archway CRM API',
       version: '2.7.0',
       summary:
-        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (111 tables across 40 migrations) and Action Ledger approvals.',
+        'Apache-2.0 B2B CRM API for records, pipelines, quotes, buyer rooms, messaging, analytics, and 94-tool MCP, enforced by PostgreSQL 18 FORCE RLS (111 tables across 41 migrations) and Action Ledger approvals.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers:

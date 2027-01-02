@@ -22,7 +22,7 @@ import {
 type Row = Record<string, unknown>;
 
 const CENTS_KEY = /(_cents|Cents)$/;
-const ARR_KEY = /(^|_)(arr|mrr)(_|Cents$)/;
+const ARR_KEY = /(^|_)(arr|mrr|arpa)(_|Cents$)/;
 const WEIGHTED_KEY = /weighted|forecast/i;
 
 /** Columns that a query copies from another object, and the field each one exposes. */
@@ -33,6 +33,7 @@ const JOINED_FIELDS: Readonly<Record<string, readonly [objectSlug: string, field
   deal_stage_slug: ['deal', 'stage_slug'],
   deal_amount_cents: ['deal', 'amount_cents'],
   deal_currency: ['deal', 'currency'],
+  deal_owner_id: ['deal', 'owner_id'],
   person_email: ['person', 'primary_email_norm'],
   person_name: ['person', 'last_name'],
 };

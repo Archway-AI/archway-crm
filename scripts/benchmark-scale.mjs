@@ -13,7 +13,7 @@
  * - Runs a SEPARATE post-timing `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` pass as `crm_app` on the
  *   exact production SQL statements captured from each workload so profiling never perturbs HTTP timings.
  * - Supports `--scale full` (default) | `--scale smoke` (10x smaller), `--compare-0039`
- *   (apples-to-apples `0001..0038` vs `0001..0040`), `--runs 25`, `--json-out <file>`, and `--admin-url <url>`.
+ *   (apples-to-apples `0001..0038` vs `0001..0041`), `--runs 25`, `--json-out <file>`, and `--admin-url <url>`.
  * - Always drops temporary benchmark databases and roles in `finally` with `DROP DATABASE ... WITH (FORCE)`.
  */
 import { randomBytes } from 'node:crypto';
@@ -700,7 +700,7 @@ function installSqlCapturer(pool) {
 function extractScanNodes(planNode, out = [], parentRelation = null) {
   if (!planNode || typeof planNode !== 'object') return out;
   const nodeType = String(planNode['Node Type'] || '');
-  const ownRelation = planNode['Relation Name'] || null;
+  const ownRelation = planNode['Relation Name'] || planNode['Function Name'] || null;
   const effectiveRelation = ownRelation || (nodeType === 'Bitmap Index Scan' ? parentRelation : null);
   if (/Scan$/i.test(nodeType)) {
     out.push({
@@ -1370,7 +1370,7 @@ async function runExplainPass(env, profile) {
 
   await captureAndExplain(
     'hybrid_search_500k_activities',
-    ['crm_deals', 'crm_companies', 'crm_people', 'crm_activities'],
+    ['crm_hybrid_search_candidate_ids', 'crm_deals', 'crm_companies', 'crm_people', 'crm_activities'],
     async () => {
       const r = await fetch(`${env.baseUrl}/v1/search/hybrid`, {
         method: 'POST',
@@ -1382,6 +1382,32 @@ async function runExplainPass(env, profile) {
     },
     (q) => q.text.includes('activity_rows') && q.text.includes('websearch_to_tsquery'),
   );
+
+  if (env.meta.migrationsApplied >= 41) {
+    const innerGinPlan = await runExplainAsApp(
+      env.adminPool,
+      env.orgId,
+      'hybrid_search_500k_activities_gin_inner',
+      `SELECT 'activity'::text, a.id
+       FROM public.crm_activities a
+       WHERE a.org_id = $1
+         AND (
+           pg_catalog.to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')) @@ pg_catalog.to_tsquery('english', $2)
+           OR $3::text OPERATOR(public.<%) a.summary
+         )
+       ORDER BY
+         pg_catalog.ts_rank_cd(
+           pg_catalog.to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')),
+           pg_catalog.websearch_to_tsquery('english', $3)
+         ) DESC,
+         public.word_similarity($3, a.summary) DESC,
+         a.occurred_at DESC
+       LIMIT 50`,
+      [env.orgId, 'quantumscale', 'QuantumScale'],
+      ['crm_activities'],
+    );
+    explainResults.push(innerGinPlan);
+  }
 
   await captureAndExplain(
     'resolve_email_identities_100_vs_25k',

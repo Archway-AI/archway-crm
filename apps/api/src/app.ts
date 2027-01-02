@@ -5563,6 +5563,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ...(Array.isArray(filtered.rottingDeals) ? (filtered.rottingDeals as Array<Record<string, unknown>>) : []),
       ].map((d) => String(d.id)),
     );
+    const hideDealOwner = !dealRule.object_access.read || dealRule.hidden_fields.includes('owner_id');
     filtered.meetingPreps = rawPreps
       .filter((p) => {
         const objSlug = String(p.object_slug ?? 'deal');
@@ -5575,7 +5576,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
         return true;
       })
-      .map((p) => ({ ...p, sources: p.kb_sources_json }));
+      .map((p) => {
+        const item: Record<string, unknown> = { ...p, sources: p.kb_sources_json };
+        if (hideDealOwner) delete item.deal_owner_id;
+        return item;
+      });
     return c.json({ ok: true, ...filtered });
   });
 
@@ -9402,6 +9407,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/revenue', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -9416,14 +9422,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/renewals', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
         'Role policy restricts access to org-wide renewal analytics',
       );
     }
-    const renewals = await loadOrgRenewalRadar(actor);
-    return c.json({ ok: true, renewals });
+    const renewalsRaw = await loadOrgRenewalRadar(actor);
+    const filtered = filterAndMaskRevenueReport(
+      { renewals: renewalsRaw } as unknown as Record<string, unknown>,
+      policy,
+    ) as { renewals: unknown; redacted_fields?: string[] };
+    return c.json({
+      ok: true,
+      renewals: filtered.renewals,
+      ...(filtered.redacted_fields ? { redacted_fields: filtered.redacted_fields } : {}),
+    });
   });
 
   // =========================================================================
@@ -10036,6 +10051,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/origin-buckets', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10054,6 +10070,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/revival-radar', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10071,6 +10088,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue revival check-in proposals');
     }
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10361,6 +10379,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/threading-gaps', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10380,6 +10399,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue multi-threading proposals');
     }
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10461,6 +10481,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/gtm/dream', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10741,6 +10762,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue renewal check-in proposals');
     }
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -11902,6 +11924,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/forecast', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide quarterly forecast');
     }
@@ -11940,6 +11963,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/attribution', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide attribution analytics');
     }
@@ -13655,6 +13679,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/web-funnel', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
     const funnel = canViewOrgAnalytics ? await phase2.getWebsiteFunnelAnalytics(actor) : null;
     return c.json({ ok: true, funnel });
@@ -13663,6 +13688,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/gtm/command-sweep', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -13790,6 +13816,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/reports/executive-digest', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide executive pipeline digests');
     }
@@ -13834,6 +13861,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       : null;
     const attrFiltered = attrRaw
       ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: Record<string, unknown> }).attribution
+      : null;
+    const renewalsFiltered = renewals
+      ? (filterAndMaskRevenueReport({ renewals }, policy) as { renewals: typeof renewals }).renewals
       : null;
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
@@ -13893,7 +13923,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecast: forecastForDigest,
       attribution: attrForDigest,
       funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
-      renewals,
+      renewals: renewalsFiltered,
       originBuckets,
       revivalRadar,
       threadingGaps,
@@ -13923,16 +13953,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const quarter = c.req.query('quarter') || undefined;
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
-    const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
+    const dealRule = getObjectRule(policy, 'deal');
+    const canViewOrgAnalytics = dealRule.object_access.read && dealRule.row_scope === 'all';
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor, quarter ? { quarter } : undefined).catch(() => null) : Promise.resolve(null),
-      cfg.repo
-        .getPipelineBoard(actor, undefined, {
-          stageLimit: 25,
-          sort: parsePipelineSort(undefined, policy),
-          rbacScope: buildDealRbacScope(actor, policy),
-        })
-        .catch(() => null),
+      dealRule.object_access.read
+        ? cfg.repo
+            .getPipelineBoard(actor, undefined, {
+              stageLimit: 25,
+              sort: parsePipelineSort(undefined, policy),
+              rbacScope: buildDealRbacScope(actor, policy),
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
@@ -13974,6 +14007,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const attrFiltered = attrRaw
       ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: unknown }).attribution
       : null;
+    const renewalsFiltered = renewals
+      ? (filterAndMaskRevenueReport({ renewals }, policy) as { renewals: unknown }).renewals
+      : null;
     const objectMap = new Map<string, { slug: string; plural_name: string }>([
       ['deal', { slug: 'deal', plural_name: 'Deals' }],
       ['company', { slug: 'company', plural_name: 'Companies' }],
@@ -13990,7 +14026,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecast: forecastFiltered,
       attribution: attrFiltered,
       funnel: funnelRaw,
-      renewals,
+      renewals: renewalsFiltered,
       origin_buckets: originBuckets,
       revival_radar: revivalRadar,
       threading_gaps: threadingGaps,

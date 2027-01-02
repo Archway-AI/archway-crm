@@ -440,6 +440,26 @@ describe('filterAndMaskRecordContext', () => {
     assert.deepEqual(run(scoped('deal'), 'company', ctx).related.quotes.map((q) => q.id), ['q8']);
   });
 
+  it('strips joined deal_owner_id on related quotes when deal.owner_id is hidden while preserving row_scope', () => {
+    const ctx = {
+      ...CTX,
+      record: { id: 'c1', owner_id: ME },
+      related: {
+        ...CTX.related,
+        deals: [],
+        quotes: [
+          { ...quote('q_mine', 'd_mine'), deal_owner_id: ME },
+          { ...quote('q_peer', 'd_peer'), deal_owner_id: PEER },
+        ],
+      },
+    };
+    const policy = policyFor({ deal: { row_scope: 'owned', hidden_fields: ['owner_id'] } });
+    const out = run(policy, 'company', ctx);
+    assert.deepEqual(out.related.quotes.map((q) => q.id), ['q_mine']);
+    assert.ok(!('deal_owner_id' in out.related.quotes[0]));
+    assertNoLeak(out.related.quotes, ME, PEER);
+  });
+
   it('drops links to unreadable objects and activities when that object is unreadable', () => {
     assert.deepEqual(run(noRead('project')).links.map((l) => l.id), ['l1']);
     assert.deepEqual(run(noRead('activity')).activities, []);
@@ -825,6 +845,43 @@ describe('filterAndMaskTodayBriefing', () => {
     assert.deepEqual(ids(run(scoped('deal'), briefing).pendingQuotes), ['q8']);
   });
 
+  it('evaluates row_scope on deal_owner_id before stripping deal_owner_id when deal.owner_id is hidden', () => {
+    const briefing = {
+      ...TODAY,
+      pendingQuotes: [
+        { ...quote('q_mine', 'd_mine'), deal_owner_id: ME },
+        { ...quote('q_peer', 'd_peer'), deal_owner_id: PEER },
+      ],
+      agentProposals: [
+        { id: 'ap_mine', object_slug: 'deal', record_id: 'd_mine', deal_id: 'd_mine', deal_owner_id: ME },
+        { id: 'ap_peer', object_slug: 'deal', record_id: 'd_peer', deal_id: 'd_peer', deal_owner_id: PEER },
+      ],
+      openTasks: [
+        { id: 't_mine', object_slug: 'deal', record_id: 'd_mine', assignee_id: PEER, deal_owner_id: ME },
+        { id: 't_peer', object_slug: 'deal', record_id: 'd_peer', assignee_id: PEER, deal_owner_id: PEER },
+      ],
+      upcomingBookings: [
+        { id: 'b_mine', host_owner_id: PEER, deal_id: 'd_mine', deal_owner_id: ME },
+        { id: 'b_peer', host_owner_id: PEER, deal_id: 'd_peer', deal_owner_id: PEER },
+      ],
+    };
+    const policy = policyFor({ deal: { row_scope: 'owned', hidden_fields: ['owner_id'] } });
+    const out = run(policy, briefing);
+    assert.deepEqual(ids(out.pendingQuotes), ['q_mine']);
+    assert.deepEqual(ids(out.agentProposals), ['ap_mine']);
+    assert.deepEqual(ids(out.openTasks), ['t_mine']);
+    assert.deepEqual(ids(out.upcomingBookings), ['b_mine']);
+    for (const list of [out.pendingQuotes, out.agentProposals, out.openTasks, out.upcomingBookings]) {
+      for (const item of list) {
+        assert.ok(!('deal_owner_id' in item), `expected deal_owner_id stripped from ${JSON.stringify(item)}`);
+      }
+    }
+    assertNoLeak(out, ME);
+    assertNoLeak(out.pendingQuotes, PEER);
+    assertNoLeak(out.agentProposals, PEER);
+    assertNoLeak(out.rottingDeals, PEER);
+  });
+
   it('admits teammates under team scope', () => {
     assert.deepEqual(ids(run(scoped('deal', 'team'), TODAY, [PEER]).rottingDeals), ['d1', 'd2']);
   });
@@ -974,5 +1031,59 @@ describe('filterAndMaskRevenueReport', () => {
       assert.equal(out.accounts[0].arr_cents, null);
       assert.deepEqual(out.measures, REPORT.measures);
     }
+  });
+
+  it('masks renewal radar deal money and ARR/MRR metrics consistently at every nesting depth', () => {
+    const RENEWALS_WRAP = {
+      renewals: {
+        active_arr_cents: 12_000_000,
+        net_new_arr_cents: 2_000_000,
+        implied_mrr_cents: 1_000_000,
+        at_risk_renewal_arr_cents: 3_000_000,
+        one_time_won_cents: 500_000,
+        unclassified_won_cents: 250_000,
+        expansion_pipeline_cents: 4_000_000,
+        renewal_pipeline_cents: 6_000_000,
+        customer_count: 5,
+        by_currency: [
+          {
+            currency: 'USD',
+            active_arr_cents: 12_000_000,
+            active_mrr_cents: 1_000_000,
+            arpa_cents: 12_000_000,
+            bookings_recurring_cents: 8_000_000,
+            bookings_one_time_cents: 500_000,
+          },
+        ],
+        upcoming_renewals: [{ company_id: 'c1', company_name: 'Northstar', arr_cents: 3_000_000 }],
+      },
+    };
+
+    for (const policy of [hide('company', 'arr_cents'), noRead('company')]) {
+      const hiddenArr = pure(RENEWALS_WRAP, (r) => filterAndMaskRevenueReport(r, policy));
+      assert.equal(hiddenArr.renewals.active_arr_cents, null);
+      assert.equal(hiddenArr.renewals.net_new_arr_cents, null);
+      assert.equal(hiddenArr.renewals.implied_mrr_cents, null);
+      assert.equal(hiddenArr.renewals.at_risk_renewal_arr_cents, null);
+      assert.equal(hiddenArr.renewals.by_currency[0].active_arr_cents, null);
+      assert.equal(hiddenArr.renewals.by_currency[0].active_mrr_cents, null);
+      assert.equal(hiddenArr.renewals.by_currency[0].arpa_cents, null);
+      assert.equal(hiddenArr.renewals.upcoming_renewals[0].arr_cents, null);
+      assert.ok(hiddenArr.redacted_fields.includes('arpa_cents'));
+      assert.ok(hiddenArr.redacted_fields.includes('active_arr_cents'));
+      assertNoLeak(hiddenArr, 12_000_000, 3_000_000);
+      assert.equal(hiddenArr.renewals.renewal_pipeline_cents, 6_000_000);
+      assert.equal(hiddenArr.renewals.one_time_won_cents, 500_000);
+    }
+
+    const hiddenDeal = pure(RENEWALS_WRAP, (r) => filterAndMaskRevenueReport(r, hide('deal', 'amount_cents')));
+    assert.equal(hiddenDeal.renewals.one_time_won_cents, null);
+    assert.equal(hiddenDeal.renewals.unclassified_won_cents, null);
+    assert.equal(hiddenDeal.renewals.expansion_pipeline_cents, null);
+    assert.equal(hiddenDeal.renewals.renewal_pipeline_cents, null);
+    assert.equal(hiddenDeal.renewals.by_currency[0].bookings_recurring_cents, null);
+    assert.equal(hiddenDeal.renewals.by_currency[0].bookings_one_time_cents, null);
+    assert.equal(hiddenDeal.renewals.active_arr_cents, 12_000_000);
+    assert.equal(hiddenDeal.renewals.by_currency[0].arpa_cents, 12_000_000);
   });
 });

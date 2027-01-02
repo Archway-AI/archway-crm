@@ -71,6 +71,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO test_owner;
 ALTER FUNCTION public.crm_discover_active_orgs(integer) OWNER TO test_owner;
 ALTER FUNCTION public.crm_connections_due_orgs(text) OWNER TO test_owner;
 ALTER FUNCTION public.crm_buyer_effect_due_orgs(integer) OWNER TO test_owner;
+ALTER FUNCTION public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[]) OWNER TO test_owner;
 SQL
 [[ "$(discovery)" == 'crm_app|on||0|0|0|0' ]]
 echo 'Restricted function owner hides both organizations'
@@ -86,6 +87,7 @@ expect_failure 'scheduler column' 'ALTER TABLE public.crm_cadence_runs RENAME CO
 expect_failure 'scheduler column' 'ALTER TABLE public.crm_cadence_runs ALTER COLUMN scheduler_polled_at TYPE timestamp'
 expect_failure 'function search path' 'ALTER FUNCTION public.crm_connections_due_orgs(text) RESET search_path'
 expect_failure 'function search path' 'ALTER FUNCTION public.crm_buyer_effect_due_orgs(integer) RESET search_path'
+expect_failure 'function search path' 'ALTER FUNCTION public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[]) RESET search_path'
 expect_failure 'similarity function grant' 'REVOKE EXECUTE ON FUNCTION public.crm_cosine_similarity(real[], real[]) FROM crm_app'
 expect_failure 'tenant helper grant' 'REVOKE EXECUTE ON FUNCTION public.archway_org_id() FROM crm_app'
 expect_failure 'idempotency receipt_uncertain state' 'ALTER TABLE public.crm_rest_idempotency_keys DROP CONSTRAINT crm_rest_idempotency_keys_state_check'
