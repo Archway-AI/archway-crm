@@ -151,6 +151,35 @@ export function targetShare(row: { closed_won_cents: number; commit_cents: numbe
     : 'No target set';
 }
 
+export interface CurrencyTotalsEntry {
+  dealCount: number;
+  rawCents: number;
+  weightedCents: number;
+  rottingCount?: number;
+}
+
+export function formatTotalsByCurrency(
+  totalsByCurrency: Record<string, CurrencyTotalsEntry> | null | undefined,
+  field: 'rawCents' | 'weightedCents',
+  showCode = false,
+): string {
+  if (!totalsByCurrency || typeof totalsByCurrency !== 'object') return '-';
+  const entries = Object.entries(totalsByCurrency).filter(([, entry]) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const value = Number(entry[field]);
+    return Number.isFinite(value) && (Number(entry.dealCount ?? 0) > 0 || value !== 0);
+  });
+  if (entries.length === 0) return '-';
+  return entries
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, entry]) => {
+      const code = currency.trim().toUpperCase();
+      const formatted = formatCurrencyCents(Number(entry[field]), code);
+      return showCode && /^[A-Z]{3}$/.test(code) ? `${formatted} ${code}` : formatted;
+    })
+    .join(' · ');
+}
+
 export function pipelineSum(deals: Record<string, unknown>[], field: 'amount_cents' | 'weighted_cents') {
   return pipelineAmounts(deals, field).join(' · ') || '-';
 }

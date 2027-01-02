@@ -349,13 +349,36 @@ export const fetchTodayBriefing = cache(async () => {
   return getDemoTodayBriefing();
 });
 
+type CurrencyTotalsMap = Record<
+  string,
+  { dealCount: number; rawCents: number; weightedCents: number; rottingCount?: number }
+>;
+
 export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
-  const path = pipelineSlug
+  const basePath = pipelineSlug
     ? `/v1/pipelines/${encodeURIComponent(pipelineSlug)}/board`
     : '/v1/pipelines/board';
+  const path = `${basePath}?stage_limit=25`;
   const live = await crmServerFetch<Omit<LiveBoard, 'totals' | 'columns'> & {
-    totals: NullableFields<LiveBoard['totals'], 'rawCents' | 'weightedCents' | 'currency'>;
-    columns: NullableFields<LiveBoard['columns'][number], 'rawCents' | 'weightedCents'>[];
+    sqlScopedAggregates?: boolean;
+    paginated?: boolean;
+    stageLimit?: number;
+    sort?: 'amount_desc' | 'updated_desc';
+    availableOwners?: string[];
+    totals: NullableFields<LiveBoard['totals'], 'rawCents' | 'weightedCents' | 'currency'> & {
+      openDealCount?: number;
+      rottingCount?: number;
+      totalsByCurrency?: CurrencyTotalsMap;
+      openTotalsByCurrency?: CurrencyTotalsMap;
+    };
+    columns: Array<
+      NullableFields<LiveBoard['columns'][number], 'rawCents' | 'weightedCents'> & {
+        rottingCount?: number;
+        totalsByCurrency?: CurrencyTotalsMap;
+        nextCursor?: string | null;
+        hasMore?: boolean;
+      }
+    >;
   }>(path);
   if (live.ok) return { ...live.data, source: 'live' as const };
   if (live.status === 404) {
@@ -363,7 +386,17 @@ export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
       source: 'live' as const,
       pipeline: { slug: pipelineSlug ?? 'default', name: 'Pipeline' },
       availablePipelines: [],
-      totals: { dealCount: 0, rawCents: 0, weightedCents: 0, currency: 'USD' },
+      availableOwners: [] as string[],
+      totals: {
+        dealCount: 0,
+        openDealCount: 0,
+        rottingCount: 0,
+        rawCents: 0,
+        weightedCents: 0,
+        currency: 'USD',
+        totalsByCurrency: {} as CurrencyTotalsMap,
+        openTotalsByCurrency: {} as CurrencyTotalsMap,
+      },
       columns: [],
     };
   }

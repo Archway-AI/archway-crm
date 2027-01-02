@@ -156,11 +156,51 @@ function isLinkedDealInScope(
   return matchesRowScope({ owner_id: row.deal_owner_id ?? row.owner_id }, policy, 'deal', actorId, teamMemberIds);
 }
 
+function maskTotalsByCurrency(
+  rawMap: unknown,
+  concealed: { amount: boolean; weighted: boolean },
+  currencyHidden: boolean,
+): Record<string, { dealCount: number; rawCents: number; weightedCents: number; rottingCount?: number }> | undefined {
+  if (!isRow(rawMap)) return undefined;
+  if (currencyHidden) return {};
+  const out: Record<string, { dealCount: number; rawCents: number; weightedCents: number; rottingCount?: number }> = {};
+  for (const [ccy, rawEntry] of Object.entries(rawMap)) {
+    if (!isRow(rawEntry)) continue;
+    const entry: { dealCount: number; rawCents: number; weightedCents: number; rottingCount?: number } = {
+      dealCount: Number(rawEntry.dealCount ?? 0),
+      rawCents: concealed.amount ? 0 : Number(rawEntry.rawCents ?? 0),
+      weightedCents: concealed.weighted ? 0 : Number(rawEntry.weightedCents ?? 0),
+    };
+    if (rawEntry.rottingCount !== undefined) {
+      entry.rottingCount = Number(rawEntry.rottingCount ?? 0);
+    }
+    out[ccy] = entry;
+  }
+  return out;
+}
+
 // =========================================================================
 // PIPELINE BOARD
 // =========================================================================
 
-/** Recomputes column and pipeline totals from visible deals only. Hidden money totals become 0. */
+/** Filters and masks a page of deals returned from per-stage pagination. */
+export function filterAndMaskPipelineStageDeals(
+  deals: readonly Record<string, unknown>[],
+  policy: EffectiveRolePolicy,
+  actorId: string,
+  teamMemberIds: readonly string[] = [],
+): Array<Record<string, unknown>> {
+  assertObjectAccess(policy, 'deal', 'read');
+  return toRows(deals)
+    .filter((deal) => matchesRowScope(deal, policy, 'deal', actorId, teamMemberIds))
+    .map((deal) => maskRecord(deal, policy, 'deal'));
+}
+
+/**
+ * Recomputes column and pipeline totals from visible deals only, OR preserves authoritative
+ * SQL-scoped aggregates when `board.sqlScopedAggregates === true` while masking deals and
+ * zeroing concealed money fields.
+ */
 export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
   board: T,
   policy: EffectiveRolePolicy,
@@ -169,6 +209,41 @@ export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
 ): T {
   assertObjectAccess(policy, 'deal', 'read');
   const concealed = concealedDealMoney(policy);
+  const currencyHidden = isFieldConcealed(policy, 'deal', 'currency');
+  const ownerHidden = isFieldConcealed(policy, 'deal', 'owner_id');
+
+  if (board.sqlScopedAggregates === true) {
+    const columns = toRows(board.columns).map((column) => {
+      const deals = toRows(column.deals)
+        .filter((deal) => matchesRowScope(deal, policy, 'deal', actorId, teamMemberIds))
+        .map((deal) => maskRecord(deal, policy, 'deal'));
+      const totalsByCurrency = maskTotalsByCurrency(column.totalsByCurrency, concealed, currencyHidden);
+      return {
+        ...column,
+        rawCents: concealed.amount ? 0 : (column.rawCents === undefined ? 0 : column.rawCents),
+        weightedCents: concealed.weighted ? 0 : (column.weightedCents === undefined ? 0 : column.weightedCents),
+        ...(totalsByCurrency !== undefined ? { totalsByCurrency } : {}),
+        deals,
+      };
+    });
+
+    const totals = isRow(board.totals) ? board.totals : {};
+    const totalsByCurrency = maskTotalsByCurrency(totals.totalsByCurrency, concealed, currencyHidden);
+    const openTotalsByCurrency = maskTotalsByCurrency(totals.openTotalsByCurrency, concealed, currencyHidden);
+    return {
+      ...board,
+      ...(ownerHidden && Array.isArray(board.availableOwners) ? { availableOwners: [] } : {}),
+      totals: {
+        ...totals,
+        rawCents: concealed.amount ? 0 : (totals.rawCents === undefined ? 0 : totals.rawCents),
+        weightedCents: concealed.weighted ? 0 : (totals.weightedCents === undefined ? 0 : totals.weightedCents),
+        ...('currency' in totals ? { currency: currencyHidden ? null : totals.currency } : {}),
+        ...(totalsByCurrency !== undefined ? { totalsByCurrency } : {}),
+        ...(openTotalsByCurrency !== undefined ? { openTotalsByCurrency } : {}),
+      },
+      columns,
+    };
+  }
 
   const visibleDeals: Row[] = [];
   const columns = toRows(board.columns).map((column) => {
@@ -188,9 +263,10 @@ export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
 
   const totals = isRow(board.totals) ? board.totals : {};
   const money = summarizeDealMoney(visibleDeals);
-  const currency = isFieldConcealed(policy, 'deal', 'currency') ? null : money.currency;
+  const currency = currencyHidden ? null : money.currency;
   return {
     ...board,
+    ...(ownerHidden && Array.isArray(board.availableOwners) ? { availableOwners: [] } : {}),
     totals: {
       ...totals,
       // The unscoped count also covers deals whose stage no longer has a column.
@@ -467,29 +543,55 @@ export function filterAndMaskTodayBriefing<T extends Record<string, unknown>>(
   if (Array.isArray(briefing.recentActivities) && !canRead(policy, 'activity')) out.recentActivities = [];
 
   if (isRow(briefing.summary)) {
-    const summary: Row = {
-      ...briefing.summary,
-      rottingDealsCount: rottingDeals.length,
-      pendingDecisionsCount: pendingQuotes.length + toRows(out.agentProposals).length + rottingDeals.length,
-    };
-    if (Array.isArray(out.openTasks)) summary.openTasksCount = out.openTasks.length;
+    const currencyHidden = isFieldConcealed(policy, 'deal', 'currency');
+    if (briefing.sqlScopedSummary === true) {
+      const openTotalsByCurrency = dealsReadable
+        ? maskTotalsByCurrency(briefing.summary.openTotalsByCurrency, concealed, currencyHidden)
+        : {};
+      const rottingDealsCount = dealsReadable ? Number(briefing.summary.rottingDealsCount ?? rottingDeals.length) : 0;
+      const summary: Row = {
+        ...briefing.summary,
+        openDealsCount: dealsReadable ? Number(briefing.summary.openDealsCount ?? 0) : 0,
+        openPipelineCents: !dealsReadable || concealed.amount
+          ? 0
+          : (briefing.summary.openPipelineCents === undefined ? 0 : briefing.summary.openPipelineCents),
+        weightedPipelineCents: !dealsReadable || concealed.weighted
+          ? 0
+          : (briefing.summary.weightedPipelineCents === undefined ? 0 : briefing.summary.weightedPipelineCents),
+        rottingDealsCount,
+        pendingDecisionsCount: pendingQuotes.length + toRows(out.agentProposals).length + rottingDealsCount,
+        ...('currency' in briefing.summary
+          ? { currency: !dealsReadable ? 'USD' : currencyHidden ? null : briefing.summary.currency }
+          : {}),
+        ...(openTotalsByCurrency !== undefined ? { openTotalsByCurrency } : {}),
+      };
+      if (Array.isArray(out.openTasks)) summary.openTasksCount = out.openTasks.length;
+      out.summary = summary;
+    } else {
+      const summary: Row = {
+        ...briefing.summary,
+        rottingDealsCount: rottingDeals.length,
+        pendingDecisionsCount: pendingQuotes.length + toRows(out.agentProposals).length + rottingDeals.length,
+      };
+      if (Array.isArray(out.openTasks)) summary.openTasksCount = out.openTasks.length;
 
-    // Org-wide totals stay valid only when the actor can see every deal.
-    if (openDeals || !dealsReadable || isRowScoped(policy, 'deal')) {
-      const counted = openDeals ?? rottingDeals;
-      const money = summarizeDealMoney(counted);
-      summary.openDealsCount = counted.length;
-      summary.openPipelineCents = money.rawCents;
-      summary.weightedPipelineCents = money.weightedCents;
-      if ('currency' in summary) summary.currency = money.currency;
-      if (!openDeals && dealsReadable) summary.openTotalsPartial = true;
+      // Org-wide totals stay valid only when the actor can see every deal.
+      if (openDeals || !dealsReadable || isRowScoped(policy, 'deal')) {
+        const counted = openDeals ?? rottingDeals;
+        const money = summarizeDealMoney(counted);
+        summary.openDealsCount = counted.length;
+        summary.openPipelineCents = money.rawCents;
+        summary.weightedPipelineCents = money.weightedCents;
+        if ('currency' in summary) summary.currency = money.currency;
+        if (!openDeals && dealsReadable) summary.openTotalsPartial = true;
+      }
+      if (dealsReadable && 'currency' in summary && currencyHidden) {
+        summary.currency = null;
+      }
+      if (concealed.amount) summary.openPipelineCents = 0;
+      if (concealed.weighted) summary.weightedPipelineCents = 0;
+      out.summary = summary;
     }
-    if (dealsReadable && 'currency' in summary && isFieldConcealed(policy, 'deal', 'currency')) {
-      summary.currency = null;
-    }
-    if (concealed.amount) summary.openPipelineCents = 0;
-    if (concealed.weighted) summary.weightedPipelineCents = 0;
-    out.summary = summary;
   }
   return out as T;
 }

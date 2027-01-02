@@ -5,6 +5,7 @@ import {
   filterAndMaskHybridSearchHits,
   filterAndMaskInboxThreads,
   filterAndMaskPipelineBoard,
+  filterAndMaskPipelineStageDeals,
   filterAndMaskRecordContext,
   filterAndMaskRevenueReport,
   filterAndMaskTodayBriefing,
@@ -179,6 +180,115 @@ describe('filterAndMaskPipelineBoard', () => {
       totals: { dealCount: 0, rawCents: 0, weightedCents: 0 },
       columns: [],
     });
+  });
+
+  it('preserves authoritative SQL-scoped aggregates across paginated stages and masks concealed fields', () => {
+    const paginatedBoard = {
+      sqlScopedAggregates: true,
+      paginated: true,
+      stageLimit: 1,
+      sort: 'amount_desc',
+      availableOwners: [ME, PEER],
+      pipeline: { slug: 'sales' },
+      availablePipelines: [{ slug: 'sales', name: 'Sales', is_default: true }],
+      totals: {
+        dealCount: 42,
+        openDealCount: 38,
+        rottingCount: 7,
+        rawCents: null,
+        weightedCents: null,
+        currency: null,
+        totalsByCurrency: {
+          USD: { dealCount: 30, rawCents: 90_000_000, weightedCents: 45_000_000, rottingCount: 5 },
+          JPY: { dealCount: 12, rawCents: 500_000, weightedCents: 250_000, rottingCount: 2 },
+        },
+        openTotalsByCurrency: {
+          USD: { dealCount: 26, rawCents: 80_000_000, weightedCents: 40_000_000, rottingCount: 5 },
+          JPY: { dealCount: 12, rawCents: 500_000, weightedCents: 250_000, rottingCount: 2 },
+        },
+      },
+      columns: [
+        {
+          stage: { slug: 'proposal', probability_bps: 5000 },
+          dealCount: 25,
+          rottingCount: 5,
+          rawCents: 60_000_000,
+          weightedCents: 30_000_000,
+          totalsByCurrency: {
+            USD: { dealCount: 25, rawCents: 60_000_000, weightedCents: 30_000_000, rottingCount: 5 },
+          },
+          nextCursor: 'cursor_page_2',
+          hasMore: true,
+          deals: [deal('d1', ME, 10_000_000)],
+        },
+      ],
+    };
+
+    // Owned/team scope preserves SQL-computed totals (does NOT collapse dealCount from 25 -> 1)
+    // and preserves null mixed-currency rawCents/weightedCents
+    for (const policy of [OPEN, scoped('deal', 'owned'), scoped('deal', 'team')]) {
+      const out = pure(paginatedBoard, (b) => filterAndMaskPipelineBoard(b, policy, ME, [PEER]));
+      assert.equal(out.totals.dealCount, 42);
+      assert.equal(out.totals.openDealCount, 38);
+      assert.equal(out.totals.rottingCount, 7);
+      assert.equal(out.totals.rawCents, null);
+      assert.equal(out.totals.weightedCents, null);
+      assert.equal(out.totals.currency, null);
+      assert.equal(out.totals.openTotalsByCurrency.JPY.rawCents, 500_000);
+      assert.equal(out.columns[0].dealCount, 25);
+      assert.equal(out.columns[0].nextCursor, 'cursor_page_2');
+      assert.equal(out.columns[0].hasMore, true);
+      assert.equal(out.columns[0].deals.length, 1);
+    }
+
+    // Concealed amount_cents zeroes all money in totals + totalsByCurrency + openTotalsByCurrency
+    const hiddenAmount = pure(paginatedBoard, (b) => filterAndMaskPipelineBoard(b, hide('deal', 'amount_cents'), ME));
+    assert.equal(hiddenAmount.totals.dealCount, 42);
+    assert.equal(hiddenAmount.totals.rawCents, 0);
+    assert.equal(hiddenAmount.totals.weightedCents, 0);
+    assert.deepEqual(hiddenAmount.totals.totalsByCurrency.USD, {
+      dealCount: 30,
+      rawCents: 0,
+      weightedCents: 0,
+      rottingCount: 5,
+    });
+    assert.deepEqual(hiddenAmount.totals.openTotalsByCurrency.JPY, {
+      dealCount: 12,
+      rawCents: 0,
+      weightedCents: 0,
+      rottingCount: 2,
+    });
+    assert.equal(hiddenAmount.columns[0].rawCents, 0);
+    assert.equal(hiddenAmount.columns[0].weightedCents, 0);
+    assert.equal(hiddenAmount.columns[0].totalsByCurrency.USD.rawCents, 0);
+    assertNoLeak(hiddenAmount, 90_000_000, 80_000_000, 60_000_000, 10_000_000, 500_000);
+
+    // Concealed weighted_cents zeroes weightedCents only while preserving rawCents
+    const hiddenWeighted = pure(paginatedBoard, (b) => filterAndMaskPipelineBoard(b, hide('deal', 'weighted_cents'), ME));
+    assert.equal(hiddenWeighted.totals.totalsByCurrency.USD.rawCents, 90_000_000);
+    assert.equal(hiddenWeighted.totals.totalsByCurrency.USD.weightedCents, 0);
+    assert.equal(hiddenWeighted.columns[0].rawCents, 60_000_000);
+    assert.equal(hiddenWeighted.columns[0].weightedCents, 0);
+
+    // Concealed currency & owner_id redact currency maps and availableOwners
+    const hiddenCcyOwner = pure(paginatedBoard, (b) =>
+      filterAndMaskPipelineBoard(b, hide('deal', 'currency', 'owner_id'), ME),
+    );
+    assert.equal(hiddenCcyOwner.totals.currency, null);
+    assert.deepEqual(hiddenCcyOwner.totals.totalsByCurrency, {});
+    assert.deepEqual(hiddenCcyOwner.totals.openTotalsByCurrency, {});
+    assert.deepEqual(hiddenCcyOwner.columns[0].totalsByCurrency, {});
+    assert.deepEqual(hiddenCcyOwner.availableOwners, []);
+
+    // Stage deal pagination mask enforces row scope and hides concealed fields
+    const stageDeals = filterAndMaskPipelineStageDeals(
+      [deal('d1', ME, 10_000_000), deal('d2', PEER, 1_000_000)],
+      policyFor({ deal: { row_scope: 'owned', hidden_fields: ['amount_cents'] } }),
+      ME,
+    );
+    assert.equal(stageDeals.length, 1);
+    assert.equal(stageDeals[0].id, 'd1');
+    assert.ok(!('amount_cents' in stageDeals[0]) && !('weighted_cents' in stageDeals[0]));
   });
 });
 
@@ -723,6 +833,49 @@ describe('filterAndMaskTodayBriefing', () => {
     assertNoLeak(run(noRead('person')).agentProposals, 'maya@northstar.io');
     assertNoLeak(run(hide('company', 'name')).pendingQuotes, 'Northstar');
     assert.deepEqual(run(noRead('activity')).recentActivities, []);
+  });
+
+  it('preserves authoritative SQL-scoped Today summary when sqlScopedSummary is true', () => {
+    const sqlToday = {
+      ...TODAY,
+      sqlScopedSummary: true,
+      openDeals: [deal('d1', ME, 4_000_000)],
+      rottingDeals: [deal('d1', ME, 4_000_000)],
+      summary: {
+        openDealsCount: 65,
+        openPipelineCents: 999_000_000,
+        weightedPipelineCents: 444_000_000,
+        rottingDealsCount: 12,
+        openTasksCount: 3,
+        pendingDecisionsCount: 16,
+        currency: 'USD',
+        openTotalsByCurrency: {
+          USD: { dealCount: 65, rawCents: 999_000_000, weightedCents: 444_000_000, rottingCount: 12 },
+        },
+      },
+    };
+
+    const owned = run(scoped('deal', 'owned'), sqlToday);
+    assert.equal(owned.summary.openDealsCount, 65);
+    assert.equal(owned.summary.openPipelineCents, 999_000_000);
+    assert.equal(owned.summary.weightedPipelineCents, 444_000_000);
+    assert.equal(owned.summary.rottingDealsCount, 12);
+    assert.ok(!('openTotalsPartial' in owned.summary));
+    assert.equal(owned.summary.openTotalsByCurrency.USD.rawCents, 999_000_000);
+
+    const hiddenAmount = run(hide('deal', 'amount_cents'), sqlToday);
+    assert.equal(hiddenAmount.summary.openDealsCount, 65);
+    assert.equal(hiddenAmount.summary.openPipelineCents, 0);
+    assert.equal(hiddenAmount.summary.weightedPipelineCents, 0);
+    assert.equal(hiddenAmount.summary.openTotalsByCurrency.USD.rawCents, 0);
+    assert.equal(hiddenAmount.summary.openTotalsByCurrency.USD.weightedCents, 0);
+    assertNoLeak(hiddenAmount, 999_000_000, 444_000_000, 4_000_000);
+
+    const unreadable = run(noRead('deal'), sqlToday);
+    assert.equal(unreadable.summary.openDealsCount, 0);
+    assert.equal(unreadable.summary.openPipelineCents, 0);
+    assert.equal(unreadable.summary.rottingDealsCount, 0);
+    assert.deepEqual(unreadable.summary.openTotalsByCurrency, {});
   });
 });
 

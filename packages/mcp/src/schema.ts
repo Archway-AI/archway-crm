@@ -726,6 +726,11 @@ export const MCP_TOOL_ZOD_SCHEMAS: Record<string, ZodSchemaLike> = {
   crm_get_today_briefing: EMPTY_OBJECT_ZOD,
   crm_get_pipeline_board: mcpZ.object({
     pipeline_slug: mcpZ.string().optional(),
+    stage_limit: mcpZ.number().int().min(0).max(200).optional(),
+    sort: mcpZ.enum(['amount_desc', 'updated_desc']).optional(),
+    owner_id: mcpZ.string().optional(),
+    q: mcpZ.string().max(200).optional(),
+    rotting_only: mcpZ.boolean().optional(),
   }),
   crm_get_360_context: RECORD_REF_ZOD,
   crm_compile_nl_filter: mcpZ.object({

@@ -431,6 +431,87 @@ describe('PipelineBoard inline filters and Today auth error banner', () => {
     assert.match(html, /Rotting only \(1\)/);
   });
 
+  it('renders server-authoritative multi-currency totals, Load more buttons, and availableOwners on paginated PipelineBoard', () => {
+    const { formatTotalsByCurrency } = require('../src/lib/format.ts');
+    assert.equal(
+      formatTotalsByCurrency(
+        {
+          USD: { dealCount: 10, rawCents: 12_000_000, weightedCents: 6_000_000 },
+          EUR: { dealCount: 4, rawCents: 4_500_000, weightedCents: 2_250_000 },
+          JPY: { dealCount: 2, rawCents: 25_000, weightedCents: 12_500 },
+        },
+        'rawCents',
+      ),
+      '€45,000 · ¥25,000 · $120,000',
+    );
+    assert.equal(formatTotalsByCurrency({}, 'rawCents'), '-');
+
+    const html = renderToStaticMarkup(
+      createElement(PipelineBoard, {
+        initialBoard: {
+          source: 'live',
+          sqlScopedAggregates: true,
+          paginated: true,
+          stageLimit: 1,
+          sort: 'amount_desc',
+          availableOwners: ['alice', 'zara'],
+          pipeline: { id: 'pip_1', slug: 'sales', name: 'Sales' },
+          availablePipelines: [{ slug: 'sales', name: 'Sales', is_default: true }],
+          totals: {
+            dealCount: 40,
+            openDealCount: 35,
+            rottingCount: 6,
+            rawCents: null,
+            weightedCents: null,
+            currency: null,
+            totalsByCurrency: {
+              USD: { dealCount: 30, rawCents: 12_000_000, weightedCents: 6_000_000, rottingCount: 4 },
+              JPY: { dealCount: 10, rawCents: 25_000, weightedCents: 12_500, rottingCount: 2 },
+            },
+            openTotalsByCurrency: {
+              USD: { dealCount: 25, rawCents: 10_000_000, weightedCents: 5_000_000, rottingCount: 4 },
+              JPY: { dealCount: 10, rawCents: 25_000, weightedCents: 12_500, rottingCount: 2 },
+            },
+          },
+          columns: [
+            {
+              stage: { slug: 'proposal', name: 'Proposal', probability_bps: 5000, stage_category: 'open', rotting_days: 14 },
+              dealCount: 27,
+              rottingCount: 6,
+              rawCents: null,
+              weightedCents: null,
+              totalsByCurrency: {
+                USD: { dealCount: 17, rawCents: 8_000_000, weightedCents: 4_000_000, rottingCount: 4 },
+                JPY: { dealCount: 10, rawCents: 25_000, weightedCents: 12_500, rottingCount: 2 },
+              },
+              nextCursor: 'eyJzIjoiYW1vdW50X2Rlc2MiLCJ2IjoxMDAwMDAsImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0',
+              hasMore: true,
+              deals: [
+                {
+                  id: 'd1',
+                  title: 'Acme Pro',
+                  company_name: 'Acme',
+                  owner_id: 'alice',
+                  stage_slug: 'proposal',
+                  status: 'open',
+                  amount_cents: 100000,
+                  weighted_cents: 50000,
+                  currency: 'USD',
+                  is_rotting: true,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    assert.match(html, /35 deals/);
+    assert.match(html, /¥25,000 · \$100,000/);
+    assert.match(html, /Rotting only \(6\)/);
+    assert.match(html, /Load more \(26 remaining\)/);
+  });
+
   it('surfaces OAuth callback ?auth= failure banners on TodayWorkspace', () => {
     const baseBriefing = {
       source: 'live',

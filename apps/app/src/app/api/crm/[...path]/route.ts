@@ -2077,8 +2077,150 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, measures });
   }
 
-  if (joined === 'pipelines/board' && req.method === 'GET') {
-    return NextResponse.json({ ok: true, previewMode: true, ...getDemoPipelineBoard() });
+  const buildPreviewTotalsByCurrency = (deals: Array<Record<string, unknown>>) => {
+    const map: Record<string, { dealCount: number; rawCents: number; weightedCents: number; rottingCount: number }> = {};
+    for (const d of deals) {
+      const ccy = typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+      const entry = map[ccy] ?? { dealCount: 0, rawCents: 0, weightedCents: 0, rottingCount: 0 };
+      entry.dealCount += 1;
+      entry.rawCents += Number(d.amount_cents ?? 0);
+      entry.weightedCents += Number(d.weighted_cents ?? 0);
+      if (d.is_rotting) entry.rottingCount += 1;
+      map[ccy] = entry;
+    }
+    return map;
+  };
+
+  const filterAndSortPreviewDeals = (
+    deals: Array<Record<string, unknown>>,
+    searchParams: URLSearchParams,
+  ) => {
+    const ownerId = searchParams.get('owner_id')?.trim() || '';
+    const q = searchParams.get('q')?.trim().toLowerCase() || '';
+    const rottingOnly = ['true', '1'].includes((searchParams.get('rotting_only') ?? '').trim().toLowerCase());
+    const sort = searchParams.get('sort') === 'updated_desc' ? 'updated_desc' : 'amount_desc';
+    const filtered = deals.filter((d) => {
+      if (ownerId && String(d.owner_id ?? '') !== ownerId) return false;
+      if (rottingOnly && !d.is_rotting) return false;
+      if (q) {
+        const title = String(d.title ?? '').toLowerCase();
+        const company = String(d.company_name ?? '').toLowerCase();
+        if (!title.includes(q) && !company.includes(q)) return false;
+      }
+      return true;
+    });
+    filtered.sort((a, b) => {
+      if (sort === 'updated_desc') {
+        const cmp = String(b.updated_at ?? b.stage_entered_at ?? '').localeCompare(
+          String(a.updated_at ?? a.stage_entered_at ?? ''),
+        );
+        if (cmp !== 0) return cmp;
+      } else {
+        const cmp = Number(b.amount_cents ?? 0) - Number(a.amount_cents ?? 0);
+        if (cmp !== 0) return cmp;
+      }
+      return String(b.id ?? '').localeCompare(String(a.id ?? ''));
+    });
+    return { filtered, sort };
+  };
+
+  const boardSlugMatch = /^pipelines\/([^/]+)\/board$/.exec(joined);
+  if ((joined === 'pipelines/board' || boardSlugMatch) && req.method === 'GET') {
+    const base = getDemoPipelineBoard();
+    const sp = req.nextUrl.searchParams;
+    const rawLimit = sp.get('stage_limit');
+    const stageLimit =
+      rawLimit !== null && /^\d+$/.test(rawLimit) ? Math.max(0, Math.min(200, Number(rawLimit))) : 25;
+    const allBaseDeals = base.columns.flatMap((c) => c.deals as Array<Record<string, unknown>>);
+    const availableOwners = Array.from(
+      new Set(allBaseDeals.map((d) => (typeof d.owner_id === 'string' ? d.owner_id : '')).filter(Boolean)),
+    ).sort();
+    const sort = sp.get('sort') === 'updated_desc' ? 'updated_desc' : 'amount_desc';
+    const allFiltered: Array<Record<string, unknown>> = [];
+    const columns = base.columns.map((col) => {
+      const { filtered } = filterAndSortPreviewDeals(col.deals as Array<Record<string, unknown>>, sp);
+      allFiltered.push(...filtered);
+      const totalsByCurrency = buildPreviewTotalsByCurrency(filtered);
+      const page = stageLimit === 0 ? [] : filtered.slice(0, stageLimit);
+      const hasMore = stageLimit === 0 ? filtered.length > 0 : filtered.length > stageLimit;
+      const nextCursor =
+        hasMore && stageLimit > 0
+          ? Buffer.from(JSON.stringify({ s: sort, offset: stageLimit }), 'utf8').toString('base64url')
+          : null;
+      return {
+        ...col,
+        dealCount: filtered.length,
+        rottingCount: filtered.filter((d) => Boolean(d.is_rotting)).length,
+        totalsByCurrency,
+        nextCursor,
+        hasMore,
+        deals: page,
+      };
+    });
+    const openFiltered = allFiltered.filter((d) => d.status === 'open');
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      ...base,
+      sqlScopedAggregates: false,
+      paginated: true,
+      stageLimit,
+      sort,
+      availableOwners,
+      totals: {
+        ...base.totals,
+        dealCount: allFiltered.length,
+        openDealCount: openFiltered.length,
+        rottingCount: allFiltered.filter((d) => Boolean(d.is_rotting)).length,
+        totalsByCurrency: buildPreviewTotalsByCurrency(allFiltered),
+        openTotalsByCurrency: buildPreviewTotalsByCurrency(openFiltered),
+      },
+      columns,
+    });
+  }
+
+  const stageDealsMatch = /^pipelines\/([^/]+)\/stages\/([^/]+)\/deals$/.exec(joined);
+  if (stageDealsMatch && req.method === 'GET') {
+    const [, pipelineSlug, stageSlug] = stageDealsMatch;
+    const base = getDemoPipelineBoard();
+    const col = base.columns.find((c) => String(c.stage.slug) === stageSlug);
+    if (!col) {
+      return previewError(404, 'STAGE_NOT_FOUND', `Stage '${stageSlug}' not found in pipeline '${pipelineSlug}'`);
+    }
+    const sp = req.nextUrl.searchParams;
+    const rawLimit = sp.get('limit');
+    const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Math.max(1, Math.min(200, Number(rawLimit))) : 25;
+    const { filtered, sort } = filterAndSortPreviewDeals(col.deals as Array<Record<string, unknown>>, sp);
+    let offset = 0;
+    const rawCursor = sp.get('cursor')?.trim();
+    if (rawCursor) {
+      try {
+        const parsed = JSON.parse(Buffer.from(rawCursor, 'base64url').toString('utf8')) as {
+          s?: string;
+          offset?: number;
+        };
+        if (parsed.s !== sort || typeof parsed.offset !== 'number' || !Number.isInteger(parsed.offset) || parsed.offset < 0) {
+          return previewError(400, 'INVALID_CURSOR', 'Invalid pagination cursor');
+        }
+        offset = parsed.offset;
+      } catch {
+        return previewError(400, 'INVALID_CURSOR', 'Invalid pagination cursor');
+      }
+    }
+    const page = filtered.slice(offset, offset + limit);
+    const hasMore = offset + limit < filtered.length;
+    const nextCursor = hasMore
+      ? Buffer.from(JSON.stringify({ s: sort, offset: offset + limit }), 'utf8').toString('base64url')
+      : null;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      pipeline_slug: pipelineSlug,
+      stage_slug: stageSlug,
+      deals: page,
+      next_cursor: nextCursor,
+      has_more: hasMore,
+    });
   }
 
   if (joined === 'pipelines' && req.method === 'GET') {

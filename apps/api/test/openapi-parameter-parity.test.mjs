@@ -161,6 +161,9 @@ describe('OpenAPI 3.1 runtime parameter & Zod contract parity (Astra 4.4)', () =
     //     (unless explicitly noted as a conditional branch param such as OAuth error vs success).
     const probeCases = [
       { method: 'GET', path: '/v1/pipelines' },
+      { method: 'GET', path: '/v1/pipelines/board' },
+      { method: 'GET', path: '/v1/pipelines/{slug}/board' },
+      { method: 'GET', path: '/v1/pipelines/{slug}/stages/{stageSlug}/deals' },
       { method: 'DELETE', path: '/v1/pipelines/{slug}', body: {} },
       { method: 'DELETE', path: '/v1/pipelines/{slug}/stages/{stageSlug}', body: {} },
       { method: 'GET', path: '/v1/analytics/revenue' },
