@@ -415,6 +415,7 @@ function makeContractApp(opts = {}) {
           openTasksCount: 0,
           pendingDecisionsCount: 0,
           currency: 'USD',
+          openTotalsByCurrency: {},
         },
         pendingQuotes: [],
         agentProposals: [],
@@ -460,13 +461,13 @@ function makeContractApp(opts = {}) {
         };
       },
       getRecordHistory: async () => [
-        { id: SAMPLE_UUID, field_slug: 'stage_slug', old_value: 'qualified', new_value: 'proposal' },
+        { id: SAMPLE_UUID, action: 'record.updated', occurred_at: nowIso, field_changes_json: { stage_slug: { before: 'qualified', after: 'proposal' } } },
       ],
       getRecordContext: async (_ctx, slug, id) => ({
         object: { slug },
         record: { id, object_slug: slug, title: 'Enterprise Deal', owner_id: 'admin_1' },
         links: [],
-        related: { companies: [], people: [], deals: [], quotes: [] },
+        related: { company: null, people: [], deals: [], quotes: [] },
         quotes: [],
         activities: [],
         tasks: [],
@@ -488,7 +489,7 @@ function makeContractApp(opts = {}) {
         pipeline: { slug: 'default', name: 'Default' },
         availablePipelines: [],
         columns: [],
-        totals: { dealCount: 0, rawCents: 0, weightedCents: 0, currency: 'USD', totalsByCurrency: {}, openTotalsByCurrency: {} },
+        totals: { dealCount: 0, openDealCount: 0, rottingCount: 0, rawCents: 0, weightedCents: 0, currency: 'USD', totalsByCurrency: {}, openTotalsByCurrency: {} },
       }),
       listPipelineStageDeals: async (_ctx, slug, stageSlug) => ({
         pipeline_slug: slug,
@@ -911,7 +912,27 @@ describe('OpenAPI 3.1 strict 100% multi-key response and error contracts', () =>
 
     const schema = getResponseSchema(spec, 'GET', '/v1/analytics/web-funnel', 200);
     validateAgainstOpenApiSchema(spec, schema, payload, 'GET /v1/analytics/web-funnel 200 (scoped)');
-    validateAgainstOpenApiSchema(spec, schema, { ok: true, funnel: { visitors: 42 } }, 'GET /v1/analytics/web-funnel 200 (org)');
+    validateAgainstOpenApiSchema(
+      spec,
+      schema,
+      {
+        ok: true,
+        funnel: {
+          active_forms: 1,
+          active_trackers: 1,
+          active_booking_links: 1,
+          form_and_portal_views: 42,
+          bookings_confirmed: 3,
+          hot_intent_signals: 2,
+          qualified_web_leads: 5,
+          grade_a_leads: 1,
+          recent_signals: [],
+          self_reported_sources: [],
+          top_forms: [],
+        },
+      },
+      'GET /v1/analytics/web-funnel 200 (org)',
+    );
     assert.throws(() =>
       validateAgainstOpenApiSchema(spec, schema, { ok: true, funnel: 'not-an-object' }, 'invalid funnel'),
     );
@@ -1140,7 +1161,7 @@ describe('OpenAPI 3.1 strict 100% multi-key response and error contracts', () =>
     validateAgainstOpenApiSchema(
       spec,
       getResponseSchema(spec, 'PUT', '/v1/pipelines/{slug}/stages', 200),
-      { ok: true, pipeline: { slug: 'default' }, migrated_deals: 0, removed_stages: [] },
+      { ok: true, pipeline: { slug: 'default', name: 'Default' }, migrated_deals: 0, removed_stages: [] },
       'PUT /v1/pipelines/{slug}/stages (applied)',
     );
     validateAgainstOpenApiSchema(
@@ -1152,7 +1173,7 @@ describe('OpenAPI 3.1 strict 100% multi-key response and error contracts', () =>
     validateAgainstOpenApiSchema(
       spec,
       getResponseSchema(spec, 'DELETE', '/v1/pipelines/{slug}/stages/{stageSlug}', 200),
-      { ok: true, pipeline: { slug: 'default' }, deleted_stage_slug: 'old', migrated_deals: 0 },
+      { ok: true, pipeline: { slug: 'default', name: 'Default' }, deleted_stage_slug: 'old', migrated_deals: 0 },
       'DELETE /v1/pipelines/{slug}/stages/{stageSlug} (applied)',
     );
 

@@ -48,9 +48,19 @@ function validateFormat(format, value, pathLabel) {
   }
 }
 
+const EXTENSIBLE_BAG_SUFFIXES = [
+  '.custom_fields',
+  '.values_json',
+  '.entry_values_json',
+  '.metadata_json',
+  '.checkpoint_json',
+];
+
 export function validateOpenApiValue(spec, schemaNode, value, pathLabel = '$', depth = 0) {
   assert.ok(depth < 20, `OpenAPI schema recursion limit exceeded at ${pathLabel}`);
-  const schema = schemaNode?.$ref ? resolveRef(spec, schemaNode.$ref) : schemaNode;
+  const isRef = typeof schemaNode?.$ref === 'string';
+  const refName = isRef ? schemaNode.$ref.split('/').pop() : null;
+  const schema = isRef ? resolveRef(spec, schemaNode.$ref) : schemaNode;
   if (!schema || typeof schema !== 'object' || Object.keys(schema).length === 0) return;
 
   if (schema.nullable === true && value === null) return;
@@ -138,10 +148,27 @@ export function validateOpenApiValue(spec, schemaNode, value, pathLabel = '$', d
     for (const reqKey of schema.required ?? []) {
       assert.ok(
         Object.prototype.hasOwnProperty.call(value, reqKey),
-        `${pathLabel} missing required property '${reqKey}' (present: ${JSON.stringify(Object.keys(value))})`,
+        `${pathLabel} (${refName ?? 'inline'}) missing required property '${reqKey}' (present: ${JSON.stringify(Object.keys(value))})`,
       );
     }
     const props = schema.properties ?? {};
+    const propKeys = Object.keys(props);
+    const runtimeKeys = Object.keys(value);
+    const isExtensibleBagPath = EXTENSIBLE_BAG_SUFFIXES.some((suffix) => pathLabel.endsWith(suffix));
+    if (propKeys.length >= 1 && runtimeKeys.length > 0 && !isExtensibleBagPath) {
+      const matchedKeys = runtimeKeys.filter((k) => Object.prototype.hasOwnProperty.call(props, k));
+      assert.ok(
+        matchedKeys.length >= 1,
+        `${pathLabel} (${refName ?? 'inline'}) has 0/${runtimeKeys.length} keys matching declared schema properties (runtime: ${JSON.stringify(runtimeKeys)}, declared: ${JSON.stringify(propKeys)})`,
+      );
+      if (propKeys.length >= 3 && (schema.additionalProperties !== true || isRef)) {
+        const unmatchedKeys = runtimeKeys.filter((k) => !Object.prototype.hasOwnProperty.call(props, k));
+        assert.ok(
+          matchedKeys.length * 2 >= runtimeKeys.length,
+          `${pathLabel} (${refName ?? 'inline'}) property overlap ${matchedKeys.length}/${runtimeKeys.length} < 50% (unmatched: ${JSON.stringify(unmatchedKeys)}, declared: ${JSON.stringify(propKeys)})`,
+        );
+      }
+    }
     for (const [k, v] of Object.entries(value)) {
       if (Object.prototype.hasOwnProperty.call(props, k)) {
         validateOpenApiValue(spec, props[k], v, `${pathLabel}.${k}`, depth + 1);
@@ -153,6 +180,57 @@ export function validateOpenApiValue(spec, schemaNode, value, pathLabel = '$', d
     }
   }
 }
+
+describe('OpenAPI 3.1 non-vacuous validator guardrails', () => {
+  it('rejects schemas with fictional property names or <50% overlap even when required is empty', () => {
+    const miniSpec = {
+      components: {
+        schemas: {
+          FictionalDomain: {
+            type: 'object',
+            properties: { alpha: { type: 'string' }, beta: { type: 'integer' }, gamma: { type: 'boolean' } },
+          },
+          LowOverlapDomain: {
+            type: 'object',
+            properties: { id: { type: 'string' }, wrong_a: { type: 'string' }, wrong_b: { type: 'string' } },
+          },
+          FreeFormBag: {
+            type: 'object',
+            additionalProperties: true,
+          },
+        },
+      },
+    };
+    assert.throws(
+      () =>
+        validateOpenApiValue(
+          miniSpec,
+          { $ref: '#/components/schemas/FictionalDomain' },
+          { real_x: 'ok', real_y: 1 },
+          'GET /fake',
+        ),
+      /0\/2 keys matching/,
+    );
+    assert.throws(
+      () =>
+        validateOpenApiValue(
+          miniSpec,
+          { $ref: '#/components/schemas/LowOverlapDomain' },
+          { id: '1', real_a: 'a', real_b: 'b', real_c: 'c' },
+          'GET /low-overlap',
+        ),
+      /property overlap 1\/4 < 50%/,
+    );
+    assert.doesNotThrow(() =>
+      validateOpenApiValue(
+        miniSpec,
+        { $ref: '#/components/schemas/FreeFormBag' },
+        { arbitrary_key: 123 },
+        'GET /bag',
+      ),
+    );
+  });
+});
 
 function getOperationResponseSchema(spec, method, templatePath, statusCode) {
   const op = spec.paths?.[templatePath]?.[method.toLowerCase()];
@@ -172,6 +250,7 @@ describe(
     let adminPool;
     let appPool;
     let app;
+    let simulateAmbiguousSendFailure = false;
     const appRole = `crm_app_oa_${Date.now().toString(36)}`;
     const appPassword = `oa_${randomBytes(16).toString('hex')}`;
     const token = `tok_oa_conf_${randomBytes(12).toString('hex')}`;
@@ -233,10 +312,27 @@ describe(
 
       const repo = new CrmRepository(appPool);
       const events = new FixtureEvents();
+      const baseMail = new SandboxMailTransport();
+      const mail = {
+        get provider() {
+          return simulateAmbiguousSendFailure ? 'ses' : baseMail.provider;
+        },
+        get supportsProviderIdempotency() {
+          return simulateAmbiguousSendFailure ? false : true;
+        },
+        async send(req) {
+          if (simulateAmbiguousSendFailure) {
+            const err = new Error('Simulated SES lost-response socket hang up');
+            err.code = 'ECONNRESET';
+            throw err;
+          }
+          return baseMail.send(req);
+        },
+      };
       app = createCrmApp({
         repo,
         events,
-        mail: new SandboxMailTransport(),
+        mail,
         mailFrom: 'quotes@oa-conf.example',
         replySigningSecret: 'oa_conf_reply_signing_secret_32_bytes_min_001',
         portalSigningSecret: 'oa_conf_portal_signing_secret_32_bytes_min_01',
@@ -357,6 +453,29 @@ describe(
       );
       await callAndValidate('GET', '/v1/forecast', '/v1/forecast?quarter=2027-Q1&currency=USD', { expectedStatus: 200 });
       await callAndValidate('GET', '/v1/analytics/revenue', '/v1/analytics/revenue', { expectedStatus: 200 });
+      await callAndValidate('POST', '/v1/reports/widgets', '/v1/reports/widgets', {
+        expectedStatus: 201,
+        body: {
+          slug: 'conf_deals_by_stage',
+          title: 'Deals by Stage',
+          widget_type: 'bar',
+          object_slug: 'deal',
+          metric: 'count',
+          group_by: 'stage_slug',
+        },
+      });
+      const reportsBootstrap = await callAndValidate('GET', '/v1/reports/bootstrap', '/v1/reports/bootstrap?quarter=2027-Q1&currency=USD', {
+        expectedStatus: 200,
+      });
+      assert.ok(
+        Array.isArray(reportsBootstrap.json.widgets) && reportsBootstrap.json.widgets.length >= 1,
+        'GET /v1/reports/bootstrap must return >= 1 seeded widget',
+      );
+      assert.ok(
+        Array.isArray(reportsBootstrap.json.widget_results?.conf_deals_by_stage) &&
+          reportsBootstrap.json.widget_results.conf_deals_by_stage.length >= 1,
+        'GET /v1/reports/bootstrap must return non-empty widget_results array for seeded widget',
+      );
 
       // 4. Activities & Tasks
       await callAndValidate('POST', '/v1/activities', '/v1/activities', {
@@ -554,17 +673,24 @@ describe(
       });
       await callAndValidate('GET', '/v1/search/embeddings/stats', '/v1/search/embeddings/stats', { expectedStatus: 200 });
 
-      // 10. Delivery Health, Mailboxes, Compose Email & Integrations Status
-      await callAndValidate('GET', '/v1/ops/delivery-health', '/v1/ops/delivery-health', { expectedStatus: 200 });
+      // 10. Mailboxes, Backfill, Compose Email (plus uncertain SES intent), Portals/Bookings & Integrations Status
       const mailbox = (
         await callAndValidate('POST', '/v1/mailboxes', '/v1/mailboxes', {
           expectedStatus: 201,
-          body: { provider: 'bcc', email_address: 'rep@oa-conf.example' },
+          body: {
+            provider: 'gmail',
+            email_address: 'rep@oa-conf.example',
+            connect_binding_ref: 'connect:google-workspace/oa-conf-rep',
+          },
         })
       ).json.mailbox;
       await callAndValidate('GET', '/v1/mailboxes', '/v1/mailboxes', { expectedStatus: 200 });
       await callAndValidate('GET', '/v1/mailboxes/{id}/quota', `/v1/mailboxes/${mailbox.id}/quota`, {
         expectedStatus: 200,
+      });
+      await callAndValidate('POST', '/v1/mailboxes/{id}/backfill', `/v1/mailboxes/${mailbox.id}/backfill`, {
+        expectedStatus: 202,
+        body: { window_days: 30, max_messages: 25 },
       });
       await callAndValidate(
         'POST',
@@ -579,13 +705,55 @@ describe(
           },
         },
       );
+      // Seed an uncertain outbound mail intent via non-idempotent transport lost-response so delivery-health is non-empty
+      simulateAmbiguousSendFailure = true;
+      try {
+        const uncertainRes = await app.fetch(
+          new Request(`http://127.0.0.1:4201/v1/objects/deal/records/${deal.id}/compose-email`, {
+            method: 'POST',
+            headers: headers({ 'idempotency-key': `oa-conf-uncertain-${randomBytes(6).toString('hex')}` }),
+            body: JSON.stringify({
+              to_email: 'elena@conf-alpha.example',
+              subject: 'Conformance SES Lost Response',
+              text: 'Seeding uncertain outbound mail intent for delivery-health conformance.',
+            }),
+          }),
+        );
+        assert.equal(uncertainRes.status, 502, `Expected 502 on simulated SES lost-response, got ${uncertainRes.status}`);
+      } finally {
+        simulateAmbiguousSendFailure = false;
+      }
       await callAndValidate('GET', '/v1/integrations/status', '/v1/integrations/status', { expectedStatus: 200 });
 
-      // 11. Agents, Proposals, Warrants, Simulation & MCP
-      await callAndValidate('POST', '/v1/agents/principals', '/v1/agents/principals', {
+      const bookingPortal = (
+        await callAndValidate('POST', '/v1/portals/tokens', '/v1/portals/tokens', {
+          expectedStatus: 201,
+          body: { kind: 'booking_link', slug: 'conf_founder_intro', config: { title: 'Intro Call', duration_minutes: 30 } },
+        })
+      ).json;
+      await callAndValidate('POST', '/v1/public/bookings/{token}', `/v1/public/bookings/${bookingPortal.token}`, {
         expectedStatus: 201,
-        body: { slug: 'conf_scout', display_name: 'Conformance Scout', allowed_tools: ['crm_query_records'] },
+        customHeaders: { 'content-type': 'application/json' },
+        body: {
+          guest_name: 'Elena Conformance',
+          guest_email: 'elena@conf-alpha.example',
+          company_name: 'Conformance Alpha Inc',
+          slot_start_at: '2027-02-15T16:00:00.000Z',
+          duration_minutes: 30,
+          timezone: 'UTC',
+        },
       });
+
+      // 11. Agents, Proposals, Warrants (seeded via MCP pause), Simulation, MCP, Delivery Health & Governance Bootstrap
+      const principalRes = await callAndValidate('POST', '/v1/agents/principals', '/v1/agents/principals', {
+        expectedStatus: 201,
+        body: {
+          slug: 'conf_scout',
+          display_name: 'Conformance Scout',
+          allowed_tools: ['crm_query_records', 'crm_issue_quote'],
+        },
+      });
+      const agentKey = principalRes.json.api_key;
       await callAndValidate('GET', '/v1/agents/principals', '/v1/agents/principals', { expectedStatus: 200 });
       const proposal = (
         await callAndValidate('POST', '/v1/agent-proposals', '/v1/agent-proposals', {
@@ -607,7 +775,33 @@ describe(
         expectedStatus: 200,
         body: { decision: 'approve' },
       });
-      await callAndValidate('GET', '/v1/warrants/pending', '/v1/warrants/pending', { expectedStatus: 200 });
+      // Pause a warrant-gated MCP call so crm_local_warrants has >= 1 pending approval for /v1/warrants/pending & delivery-health
+      await callAndValidate('POST', '/v1/mcp', '/v1/mcp', {
+        expectedStatus: 200,
+        customHeaders: {
+          authorization: `Bearer ${agentKey}`,
+          'content-type': 'application/json',
+        },
+        body: {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'crm_issue_quote', arguments: { quote_id: quote.id, recipient_email: 'elena@conf-alpha.example' } },
+        },
+      });
+      const pendingWarrants = await callAndValidate('GET', '/v1/warrants/pending', '/v1/warrants/pending', {
+        expectedStatus: 200,
+      });
+      assert.ok(pendingWarrants.json.warrants.length >= 1, 'Expected >= 1 pending warrant in /v1/warrants/pending');
+      const deliveryHealth = await callAndValidate('GET', '/v1/ops/delivery-health', '/v1/ops/delivery-health', {
+        expectedStatus: 200,
+      });
+      assert.ok(deliveryHealth.json.mailboxes.length >= 1, 'delivery-health must validate >= 1 mailbox item');
+      assert.ok(deliveryHealth.json.pending_approvals.length >= 1, 'delivery-health must validate >= 1 pending_approval item');
+      assert.ok(
+        deliveryHealth.json.uncertain_outbound_mail_intents.length >= 1,
+        'delivery-health must validate >= 1 uncertain_outbound_mail_intent item',
+      );
       await callAndValidate('POST', '/v1/agents/simulate', '/v1/agents/simulate', {
         expectedStatus: 200,
         body: { kind: 'stage_move', deal_id: deal.id, target_stage: 'closed_won' },
@@ -617,7 +811,7 @@ describe(
         body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
       });
 
-      // 12. Views & Webhooks + ErrorEnvelope conformance (401, 404)
+      // 12. Views, Webhooks, Governance Bootstrap + ErrorEnvelope conformance (401, 404)
       await callAndValidate('POST', '/v1/views', '/v1/views', {
         expectedStatus: 201,
         body: { slug: 'conf_open_deals', name: 'Conformance Open Deals', object_slug: 'deal' },
@@ -632,6 +826,13 @@ describe(
         },
       });
       await callAndValidate('GET', '/v1/webhooks', '/v1/webhooks', { expectedStatus: 200 });
+      const govBootstrap = await callAndValidate('GET', '/v1/governance/bootstrap', '/v1/governance/bootstrap', {
+        expectedStatus: 200,
+      });
+      assert.ok(govBootstrap.json.principals.length >= 1, 'governance/bootstrap must validate >= 1 principal');
+      assert.ok(govBootstrap.json.subscriptions.length >= 1, 'governance/bootstrap must validate >= 1 webhook subscription');
+      assert.ok(govBootstrap.json.deleted_items.items.length >= 1, 'governance/bootstrap must validate >= 1 deleted item');
+      assert.ok(govBootstrap.json.integrations?.mailboxes?.length >= 1, 'governance/bootstrap must validate >= 1 mailbox');
 
       await callAndValidate('GET', '/v1/objects/{slug}/records/{id}', `/v1/objects/deal/records/${compB.id}`, {
         expectedStatus: 404,

@@ -16387,7 +16387,7 @@ async function main() {
         { asOfDate: '2026-03-01' },
       );
 
-      // As of Feb 2026: Jan customer cohort = 150% NRR, 100% subscription retention, org ARR = $180k
+      // As of Feb 2026: Jan customer cohort = 150% NRR, 100% subscription retention, org ARR = $1,800
       const metricsFeb = await getCanonicalSaasMetrics(appPool, j74Actor, {
         startDate: '2026-01-01',
         endDate: '2026-02-28',
@@ -16403,10 +16403,10 @@ async function main() {
       assert.equal(
         metricsFeb.cohorts.reduce((acc, c) => acc + c.current_arr_cents, 0),
         180_000,
-        'Cohort ARR sum in Feb must match exact org ARR ($180k, zero double counting)',
+        'Cohort ARR sum in Feb must match exact org ARR ($1,800, zero double counting)',
       );
 
-      // As of Mar 2026 (after Add-on churn): Jan period[1] = 150% NRR, period[2] = 100% NRR, Feb cohort customer NRR = null, org ARR = $120k
+      // As of Mar 2026 (after Add-on churn): Jan period[1] = 150% NRR, period[2] = 100% NRR, Feb cohort customer NRR = null, org ARR = $1,200
       const metricsMar = await getCanonicalSaasMetrics(appPool, j74Actor, {
         startDate: '2026-01-01',
         endDate: '2026-03-31',
