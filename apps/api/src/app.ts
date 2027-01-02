@@ -169,6 +169,11 @@ import {
   CrmWave6Repository,
   CrmWorkspaceRepository,
   extractUserPreferenceCandidates,
+  fiscalQuarterRange,
+  getCanonicalSaasMetrics,
+  getUncoveredLegacyRenewalData,
+  getWholeOrgDealRenewalPipelineTotals,
+  hasCanonicalSubscriptions,
   normalizeThreadKey,
   simulateCrmAction,
   type ActorContext,
@@ -324,6 +329,7 @@ import { registerMailBackfillRoutes } from './routes-mail-backfill.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
 import { registerCsvExportRoutes } from './routes-export.js';
 import { registerOpsHealthRoutes } from './routes-ops-health.js';
+import { registerSubscriptionRoutes } from './routes-subscriptions.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import { registerMigrationV2Routes } from './routes-migrations-v2.js';
 import { classifyMailDeliveryResult, type ClassifiedMailDelivery } from './delivery-status.js';
@@ -372,7 +378,12 @@ import {
   extractViewedSkippedCallPrepContext,
   resolveEstimatorPackages,
 } from './pricing-estimator.js';
-import { buildRenewalCheckinProposal, computeRenewalRadar } from './renewal-radar.js';
+import {
+  buildCanonicalRenewalRadarSummary,
+  buildRenewalCheckinProposal,
+  computeRenewalRadar,
+  type RenewalRadarSummary,
+} from './renewal-radar.js';
 import {
   buildRevivalCheckinProposal,
   buildZeroPiiEvidenceDrop,
@@ -1093,6 +1104,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
   };
   const isAgentActor = (actor: ActorContext): boolean =>
     actor.actorKind === 'agent' || Boolean(actor.agentPrincipal);
+
+  const loadOrgRenewalRadar = async (
+    actor: ActorContext,
+    opts: { quarter?: string; targetCurrency?: string } = {},
+  ): Promise<RenewalRadarSummary> => {
+    const hasCanonical = cfg.repo.pool
+      ? await hasCanonicalSubscriptions(cfg.repo.pool, actor).catch(() => false)
+      : false;
+    if (hasCanonical && cfg.repo.pool) {
+      const range = fiscalQuarterRange(opts.quarter ?? currentFiscalQuarter());
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      const endDate = opts.quarter ? range.end : todayUtc;
+      const [metrics, dealTotals, uncoveredLegacy] = await Promise.all([
+        getCanonicalSaasMetrics(cfg.repo.pool, actor, {
+          startDate: range.start,
+          endDate,
+          cohortGrain: 'quarter',
+          targetCurrency: opts.targetCurrency ?? null,
+          renewalsAnchorDate: todayUtc,
+        }),
+        getWholeOrgDealRenewalPipelineTotals(cfg.repo.pool, actor),
+        getUncoveredLegacyRenewalData(cfg.repo.pool, actor),
+      ]);
+      return buildCanonicalRenewalRadarSummary(metrics, dealTotals, {
+        ...uncoveredLegacy,
+        nowIso: new Date().toISOString(),
+      });
+    }
+    const source = await phase2.getRenewalRadarSourceData(actor);
+    return computeRenewalRadar(source);
+  };
 
   const serializeMailboxForActor = (
     actor: ActorContext,
@@ -9325,8 +9367,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         'Role policy restricts access to org-wide renewal analytics',
       );
     }
-    const source = await phase2.getRenewalRadarSourceData(actor);
-    const renewals = computeRenewalRadar(source);
+    const renewals = await loadOrgRenewalRadar(actor);
     return c.json({ ok: true, renewals });
   });
 
@@ -10655,11 +10696,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const maxCount = Math.max(1, Math.min(10, Number(body.max_count ?? 5) || 5));
     const maxDays = Math.max(7, Math.min(90, Number(body.max_days ?? 60) || 60));
 
-    const [source, existingPending] = await Promise.all([
-      phase2.getRenewalRadarSourceData(actor),
+    const [radar, existingPending] = await Promise.all([
+      loadOrgRenewalRadar(actor),
       wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
     ]);
-    const radar = computeRenewalRadar(source);
     const queuedKeys = new Set(
       existingPending
         .filter((p) => String(p.intent) === 'renewal_expansion_checkin')
@@ -13584,11 +13624,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const maxPerCat = Math.max(1, Math.min(8, Number(body.max_per_category ?? 3) || 3));
 
-    const [originSource, threadingRows, renewalSource, existingDreamFile, cadenceRuns, existingPending] =
+    const [originSource, threadingRows, renewals, existingDreamFile, cadenceRuns, existingPending] =
       await Promise.all([
         phase2.getGtmOriginBucketSourceData(actor),
         phase2.getDealThreadingSourceData(actor).catch(() => []),
-        phase2.getRenewalRadarSourceData(actor).catch(() => null),
+        loadOrgRenewalRadar(actor).catch(() => null),
         v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
         listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
         dryRun
@@ -13599,7 +13639,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const originBuckets = computeOriginBucketAnalytics(originSource);
     const revivalRadar = computeClosedLostRevivalRadar(originSource);
     const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows);
-    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
     const dreamingProposal = synthesizeGtmDreamingProposal({
       originBuckets,
       revivalRadar,
@@ -13713,7 +13752,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ? body.currency.trim().toUpperCase()
         : undefined;
 
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, existingDreamFile] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, existingDreamFile] = await Promise.all([
       phase2.getRevenueAnalytics(actor, { quarter }).catch(() => null),
       cfg.repo
         .getPipelineBoard(actor, undefined, {
@@ -13725,7 +13764,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
       revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
       phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
-      phase2.getRenewalRadarSourceData(actor).catch(() => null),
+      loadOrgRenewalRadar(actor, { quarter, targetCurrency: currency }).catch(() => null),
       phase2.getGtmOriginBucketSourceData(actor).catch(() => null),
       phase2.getDealThreadingSourceData(actor).catch(() => null),
       v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
@@ -13741,7 +13780,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const attrFiltered = attrRaw
       ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: Record<string, unknown> }).attribution
       : null;
-    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
     const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
@@ -13831,7 +13869,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewals, originSource, threadingRows, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor, quarter ? { quarter } : undefined).catch(() => null) : Promise.resolve(null),
       cfg.repo
         .getPipelineBoard(actor, undefined, {
@@ -13843,13 +13881,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
-      canViewOrgAnalytics ? phase2.getRenewalRadarSourceData(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? loadOrgRenewalRadar(actor, { quarter, targetCurrency: currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getGtmOriginBucketSourceData(actor).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getDealThreadingSourceData(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
-    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
     const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
@@ -14293,6 +14330,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     buyerEffectOutbox,
     drainBuyerEffectOutbox: buyerEffects.drainBuyerEffectOutbox,
     dispatchBuyerEffectByKey: buyerEffects.dispatchByKey,
+  });
+  registerSubscriptionRoutes(app, {
+    pool: cfg.repo.pool,
+    ledger: effectiveLedger,
+    resolveActorPolicy,
+    emitEvent: async (orgId, eventType, payload) => {
+      await events.emit(orgId, eventType, payload);
+    },
   });
 
   // =========================================================================

@@ -251,7 +251,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined.startsWith('bulk/csv/manifests/') || joined === 'migrations/jobs' || joined.startsWith('migrations/jobs/') || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health') || /^mailboxes\/[^/]+\/(?:backfill(?:\/|$)|verify-reply-routing$|reply-routing-status$)/.test(joined)
+          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined.startsWith('bulk/csv/manifests/') || joined === 'migrations/jobs' || joined.startsWith('migrations/jobs/') || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health') || joined === 'subscriptions' || joined.startsWith('subscriptions/') || joined === 'analytics/saas-metrics' || /^mailboxes\/[^/]+\/(?:backfill(?:\/|$)|verify-reply-routing$|reply-routing-status$)/.test(joined)
             ? {'Cache-Control':'no-store'}
             : {}) },
       });
@@ -4536,6 +4536,172 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     }
     return NextResponse.json(
       { ok: true, previewMode: true, mode: 'local', warrant: found },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  if (joined === 'subscriptions' && req.method === 'GET') {
+    const companyFilter = req.nextUrl.searchParams.get('company_id');
+    const subs = DEMO_COMPANIES.filter(
+      (c) => Number(c.arr_cents ?? 0) > 0 && (!companyFilter || String(c.id ?? '') === companyFilter),
+    ).map((c) => {
+      const arr = Number(c.arr_cents ?? 0);
+      const cid = String(c.id ?? '');
+      const cname = String(c.name ?? 'Company');
+      return {
+        id: `00000000-0000-4000-8000-${cid.replace(/[^a-f0-9]/gi, '').slice(-12).padStart(12, '0')}`,
+        org_id: 'org_demo',
+        company_id: cid,
+        company_name: cname,
+        plan_name: `${cname} Annual Plan`,
+        currency: String(c.currency ?? 'USD'),
+        billing_interval: 'annual',
+        status: 'active',
+        current_arr_cents: arr,
+        current_mrr_cents: Math.round(arr / 12),
+        seat_count: null,
+        started_on: '2026-01-01',
+        current_term_start: '2026-01-01',
+        current_term_end: '2027-01-01',
+        auto_renew: true,
+        churned_on: null,
+        churn_reason_code: null,
+      };
+    });
+    return NextResponse.json(
+      { ok: true, previewMode: true, subscriptions: subs, next_cursor: null, total_count: subs.length },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const subDetailMatch = joined.match(/^subscriptions\/([^/]+)$/);
+  if (subDetailMatch && req.method === 'GET') {
+    const subId = subDetailMatch[1]!;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        subscription: {
+          id: subId,
+          org_id: 'org_demo',
+          company_id: DEMO_COMPANIES[0]?.id ?? 'comp_1',
+          plan_name: 'Annual Platform Plan',
+          currency: 'USD',
+          billing_interval: 'annual',
+          status: 'active',
+          current_arr_cents: 1200000,
+          current_mrr_cents: 100000,
+          started_on: '2026-01-01',
+          current_term_start: '2026-01-01',
+          current_term_end: '2027-01-01',
+          auto_renew: true,
+        },
+        revisions: [
+          {
+            id: '00000000-0000-4000-8000-000000000901',
+            revision_num: 1,
+            event_type: 'new',
+            effective_from: '2026-01-01',
+            effective_to: null,
+            currency: 'USD',
+            previous_arr_cents: 0,
+            new_arr_cents: 1200000,
+            delta_arr_cents: 1200000,
+            one_time_cents: 0,
+            notes: 'Preview subscription',
+            created_by: 'operator',
+            created_at: new Date().toISOString(),
+          },
+        ],
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  if (joined === 'subscriptions' && req.method === 'POST') {
+    const nowIso = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const arr = Number(parsedBody.current_arr_cents ?? 0);
+    const mrr = Number(parsedBody.current_mrr_cents ?? Math.round(arr / 12));
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        subscription: { ...parsedBody, id, org_id: 'org_demo', current_arr_cents: arr, current_mrr_cents: mrr, created_at: nowIso, updated_at: nowIso },
+        revision: { id: crypto.randomUUID(), subscription_id: id, revision_num: 1, event_type: 'new', effective_from: String(parsedBody.started_on ?? nowIso.slice(0, 10)), effective_to: null, currency: String(parsedBody.currency ?? 'USD'), previous_arr_cents: 0, new_arr_cents: arr, delta_arr_cents: arr, one_time_cents: 0, created_by: actorId, created_at: nowIso },
+      },
+      { status: 201, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const subRevMatch = joined.match(/^subscriptions\/([^/]+)\/revisions$/);
+  if (subRevMatch && req.method === 'POST') {
+    const subId = subRevMatch[1]!;
+    const nowIso = new Date().toISOString();
+    const newArr = Number(parsedBody.new_arr_cents ?? 0);
+    const newMrr = Number(parsedBody.new_mrr_cents ?? Math.round(newArr / 12));
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        subscription: { id: subId, status: parsedBody.event_type === 'churn' ? 'churned' : 'active', current_arr_cents: newArr, current_mrr_cents: newMrr, updated_at: nowIso },
+        revision: { ...parsedBody, id: crypto.randomUUID(), subscription_id: subId, revision_num: 2, previous_arr_cents: 0, delta_arr_cents: newArr, created_by: actorId, created_at: nowIso },
+      },
+      { status: 201, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  if (joined === 'analytics/saas-metrics' && req.method === 'GET') {
+    const today = new Date().toISOString().slice(0, 10);
+    const startDate = req.nextUrl.searchParams.get('start_date') || `${today.slice(0, 4)}-01-01`;
+    const endDate = req.nextUrl.searchParams.get('end_date') || today;
+    const grain = req.nextUrl.searchParams.get('cohort_grain') === 'month' ? 'month' : 'quarter';
+    const totalArr = DEMO_COMPANIES.reduce((s, c) => s + Number(c.arr_cents ?? 0), 0);
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        metrics: {
+          generated_at: new Date().toISOString(),
+          start_date: startDate,
+          end_date: endDate,
+          cohort_grain: grain,
+          target_currency: null,
+          fx_conversion_complete: true,
+          missing_fx_pairs: [],
+          data_source: 'canonical_subscriptions',
+          by_currency: [
+            {
+              currency: 'USD',
+              active_subscriptions: DEMO_COMPANIES.filter((c) => Number(c.arr_cents ?? 0) > 0).length,
+              active_customers: DEMO_COMPANIES.filter((c) => Number(c.arr_cents ?? 0) > 0).length,
+              active_arr_cents: totalArr,
+              active_mrr_cents: Math.round(totalArr / 12),
+              arpa_cents: totalArr > 0 ? Math.round(totalArr / Math.max(1, DEMO_COMPANIES.length)) : 0,
+              beginning_arr_cents: totalArr,
+              new_arr_cents: 0,
+              expansion_arr_cents: 0,
+              reactivation_arr_cents: 0,
+              contraction_arr_cents: 0,
+              churn_arr_cents: 0,
+              net_new_arr_cents: 0,
+              ending_arr_cents: totalArr,
+              cohort_starting_arr_cents: totalArr,
+              cohort_ending_arr_cents: totalArr,
+              ndr_bps: totalArr > 0 ? 10000 : null,
+              grr_bps: totalArr > 0 ? 10000 : null,
+              logo_retention_bps: totalArr > 0 ? 10000 : null,
+              unavailable_reason: totalArr > 0 ? null : 'no_starting_cohort',
+              recurring_bookings_cents: totalArr,
+              one_time_bookings_cents: 0,
+            },
+          ],
+          consolidated: null,
+          cohorts: [],
+          consolidated_cohorts: null,
+          upcoming_renewals: { overdue: 0, next_30d: 0, next_60d: 0, next_90d: 0, total_upcoming: 0, by_currency: [], items: [] },
+        },
+      },
       { headers: { 'Cache-Control': 'no-store' } },
     );
   }

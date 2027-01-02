@@ -70,6 +70,7 @@ import { RelationshipHealthCard, type RelationshipScoreData } from './Relationsh
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
 import { DealOutcomeButton, DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
+import { SubscriptionsAndNdrPanel } from './SubscriptionsAndNdrPanel';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -291,7 +292,7 @@ export function Record360View({
   const [signalRefresh, setSignalRefresh] = useState(0);
   const [signalFooter, setSignalFooter] = useState<HTMLDivElement | null>(null);
   const [signalsOpen, setSignalsOpen] = useState(false);
-  const [tab, setTab] = useState<'timeline' | 'quotes' | 'deal_room' | 'documents' | 'tasks' | 'history' | 'signals' | 'details' | 'deals' | 'people' | 'orders' | 'tickets'>(slug === 'deal' && requestedTab === 'quotes' ? 'quotes' : 'timeline');
+  const [tab, setTab] = useState<'timeline' | 'quotes' | 'deal_room' | 'documents' | 'tasks' | 'history' | 'signals' | 'details' | 'deals' | 'people' | 'subscriptions' | 'orders' | 'tickets'>(slug === 'deal' && requestedTab === 'quotes' ? 'quotes' : 'timeline');
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
   const visibleQuotes = requestedQuote ? quotes.filter(quote => String(quote.id) === requestedQuote) : quotes;
@@ -1503,6 +1504,7 @@ export function Record360View({
                 <TabsTrigger value="tasks" count={tasks.length}>Tasks</TabsTrigger>
                 {(slug === 'company' || slug === 'person') && <TabsTrigger value="deals" count={related.deals.length}>Deals</TabsTrigger>}
                 {slug === 'company' && <TabsTrigger value="people" count={related.people.length}>People</TabsTrigger>}
+                {slug === 'company' && <TabsTrigger value="subscriptions">Subscriptions</TabsTrigger>}
                 {slug === 'deal' && <TabsTrigger value="quotes" count={quotes.length}>Quotes</TabsTrigger>}
                 {slug === 'deal' && <TabsTrigger value="deal_room">Buyer room</TabsTrigger>}
                 {slug === 'company' && <TabsTrigger value="orders">Orders</TabsTrigger>}
@@ -1521,6 +1523,14 @@ export function Record360View({
 
           {tab === 'orders' && <p className="crm-card" role="status">Purchase history is unavailable for this company.</p>}
           {tab === 'tickets' && <p className="crm-card" role="status">Support history is unavailable for this company.</p>}
+          {tab === 'subscriptions' && slug === 'company' && (
+            <SubscriptionsAndNdrPanel
+              mode="company"
+              companyId={recordId}
+              companyName={title}
+              defaultCurrency={String(record.currency ?? 'USD')}
+            />
+          )}
 
           {tab === 'timeline' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>

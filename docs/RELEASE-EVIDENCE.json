@@ -31,19 +31,19 @@
   "rls_tenant_tables": 111,
   "public_tables": 112,
   "openapi": {
-    "paths": 328,
-    "operations": 393,
-    "v1_operations": 387,
-    "schemas": 476,
-    "v1_json_2xx_operations": 371,
-    "strict_multi_key_2xx_operations": 371,
+    "paths": 332,
+    "operations": 398,
+    "v1_operations": 392,
+    "schemas": 482,
+    "v1_json_2xx_operations": 376,
+    "strict_multi_key_2xx_operations": 376,
     "mcp_rpc_2xx_operations": 0,
     "ok_only_2xx_operations": 0,
     "ok_envelope_2xx_operations": 0,
-    "hosted_raw_bytes": 442876,
-    "hosted_gzip_bytes": 52142,
-    "local_raw_bytes": 442804,
-    "local_gzip_bytes": 52116
+    "hosted_raw_bytes": 451281,
+    "hosted_gzip_bytes": 53252,
+    "local_raw_bytes": 451209,
+    "local_gzip_bytes": 53226
   },
   "mcp": {
     "total_tools": 94,
@@ -60,9 +60,9 @@
     "browser_e2e_lines": 3711
   },
   "module_lines": {
-    "app.ts": 14333,
+    "app.ts": 14378,
     "repository.ts": 9552,
-    "route.ts": 4550,
+    "route.ts": 4716,
     "phase4.ts": 126
   },
   "docker_verification": {

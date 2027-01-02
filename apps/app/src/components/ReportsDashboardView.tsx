@@ -17,6 +17,7 @@ import { pipelineAmounts, targetShare, formatCurrencyCents, formatHumanLabel, fo
 import { ensureQuarterInOptions, getCurrentQuarter, getSurroundingQuarters } from '@/lib/quarters';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
+import { SubscriptionsAndNdrPanel } from './SubscriptionsAndNdrPanel';
 
 interface RevenueMeasures {
   open_pipeline_cents: number | null;
@@ -1670,6 +1671,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           ]}
           rowActions={item => item.company_id && <Button size="sm" variant="secondary"
             onClick={() => setRenewalCompany({id:item.company_id!, name:item.company_name})}>New deal</Button>}/>
+        <SubscriptionsAndNdrPanel mode="org" />
         {renewalCompany && <CreateRecordDialog open initialObjectSlug="deal" initialCompany={renewalCompany}
           defaultOpenRecord onClose={() => setRenewalCompany(null)}/>}
         {reviewRenewals && <SidePanel title="Draft renewal follow-ups" onClose={() => {if (!queueingRenewals) setReviewRenewals(false);}}
