@@ -321,6 +321,7 @@ function WorkspaceFrame({
 
       if (shouldToggleShortcutsModalOnKeydown(e, shortcutsOpenRef.current)) {
         e.preventDefault();
+        e.stopPropagation();
         if (e.key === 'Escape') {
           setShortcutsOpen(false);
         } else {

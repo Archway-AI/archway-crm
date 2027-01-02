@@ -2120,11 +2120,11 @@ select.crm-input {
 }
 .crm-agent-name:hover {text-decoration:underline}
 
-.crm-shortcuts > h2 {
-  margin-inline: calc(-1 * var(--aui-dialog-pad));
-  padding: 0 var(--aui-dialog-pad) .875rem;
+.crm-shortcuts-header {
+  margin-inline: calc(-1 * var(--aui-dialog-pad, 1.5rem));
+  padding: 0 calc(var(--aui-dialog-pad, 1.5rem) + 2rem) 0.875rem var(--aui-dialog-pad, 1.5rem);
   border-bottom: 1px solid var(--ds-line);
-  margin-bottom: .75rem;
+  margin-bottom: 0.75rem;
 }
 .crm-shortcut-row {
   display: flex;
@@ -2150,34 +2150,6 @@ select.crm-input {
   flex-shrink: 0;
 }
 
-.crm-shortcuts-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 70;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1rem;
-  background: rgba(15, 23, 42, 0.42);
-}
-
-.crm-shortcuts-panel {
-  width: min(36rem, 94vw);
-  max-height: min(86vh, 46rem);
-  overflow-y: auto;
-  padding: 1.25rem;
-  gap: 1rem;
-}
-
-.crm-shortcuts-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding-bottom: 0.75rem;
-  border-bottom: 1px solid var(--ds-line);
-}
-
 .crm-shortcuts-body {
   display: grid;
   gap: 1rem;
@@ -2195,16 +2167,6 @@ select.crm-input {
   letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--ds-muted);
-}
-
-.crm-shortcuts-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid var(--ds-line);
 }
 
 .crm-shell-footer {

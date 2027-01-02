@@ -179,7 +179,7 @@ export function FirstRunOnboardingChecklist({
             Attio, Folk, and Apollo CSVs with rollback, or add deals in Pipeline.
           </p>
           <div className="crm-panel-buttons">
-            <Link href="/directory/company" className="crm-btn crm-btn-sm crm-btn-primary">
+            <Link href="/directory/company?task=import" className="crm-btn crm-btn-sm crm-btn-primary">
               Import CSVs
             </Link>
             <Link href="/pipeline" className="crm-btn crm-btn-sm">
@@ -219,7 +219,7 @@ export function FirstRunOnboardingChecklist({
             self-test.
           </p>
           <div className="crm-panel-buttons">
-            <Link href="/governance" className="crm-btn crm-btn-sm">
+            <Link href="/governance?section=mailboxes" className="crm-btn crm-btn-sm">
               Connect mailbox
             </Link>
           </div>
