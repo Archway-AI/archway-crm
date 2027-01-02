@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Production-backed 60-Journey Founder Acceptance Suite for Archway CRM.
+ * Production-backed 64-Journey Founder Acceptance Suite for Archway CRM.
  *
- * Runs all 60 founder & production-readiness journeys (1-12 core day-one flows,
+ * Runs all 64 founder & production-readiness journeys (1-12 core day-one flows,
  * 13-27 Astra Round 2 Phase 2 workflows with real logical pg_dump/psql restore
  * in Journey 26 covering 11/11 core tables, 28-33 Astra Round 3 P0 & Section 5
  * hardening proofs, 34-38 Astra Round 4 P0 & Section 5 hardening proofs,
- * 39-44 Astra Round 5 P0/Section 4 hardening + incremental 0001..0030 -> 0038
+ * 39-44 Astra Round 5 P0/Section 4 hardening + incremental 0001..0030 -> 0041
  * upgrade proofs, 45-48 Astra Round 6 P0/Section 4 money, suppression,
  * forecast, quote lifecycle, atomic multi-signer, SES delivery safety, calendar
  * join-link separation, and strict OpenAPI 3.1 proofs, 49-52 Astra Round 7
@@ -18,14 +18,20 @@
  * P0/P1 buyer-room deal protection, unified SaaS billing intervals, typed Ask
  * proposal execution & exactly-once receipts, reliable inbound opt-out &
  * metadata-only privacy review, historical won_at attribution, HubSpot internal
- * headers, create-only CSV reload resume, and OpenAPI raw document schemas, and
+ * headers, create-only CSV reload resume, and OpenAPI raw document schemas,
  * 57-60 Astra Round 9 P0/P1 unified migration email identities, consent-first
  * conflict suppression, order-independent duplicate deal quarantine, whole-pipeline
  * SQL Ask aggregation with multi-currency separation and RBAC visibility_scope,
  * canonical SaaS ARR & renewal dedupe & quote write-through & period-scoped
  * executive digest, expanded opt-out compliance, Gmail DRAFT exclusion, Apollo
  * ID conflict/confidence guards, atomic internal proposal TXs, deterministic
- * Google Calendar IDs, and safe self-hosted reply-to/BCC routing)
+ * Google Calendar IDs, and safe self-hosted reply-to/BCC routing, and 61-64
+ * Waves 12A-12D + 13A + 13C Migration v2 with historical activities/custom fields
+ * and consent-preserving rollback, mailbox backfill + relationship intel +
+ * reply-routing self-test + PG 18.7 GIN hybrid search (0041) & arpa_cents RBAC,
+ * per-list custom attributes + reversible record merges with 1-click undo +
+ * 104 MCP tools, and canonical subscriptions + quote write-through + exact
+ * multi-currency cohort NDR/GRR waterfall)
  * against real PostgreSQL 18
  * (least-privilege NOSUPERUSER
  * NOBYPASSRLS role, FORCE ROW LEVEL SECURITY) through live loopback HTTP TCP
@@ -138,6 +144,7 @@ import {
   prepareMailboxMessage,
   processInboundReplyIntent,
   runChunkedCsvIngest,
+  runOrgMailboxBackfillTick,
   runOrgMailboxSyncSweep,
   runWorkerTickForOrg,
 } from '../packages/workers/dist/index.js';
@@ -13235,6 +13242,1047 @@ async function main() {
         activeExtraServers.delete(badDomainSrv);
         await selfHostedSrv.close();
         activeExtraServers.delete(selfHostedSrv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 61: Wave 12A Migration v2 End-to-End (Chunked Multi-Entity +
+    // Historical Activities + Custom Fields -> Dry-Run Plan -> Commit ->
+    // Reconciliation + CSV Formula Neutralization -> Consent-Preserving Rollback)
+    // -------------------------------------------------------------------------
+    await runJourney(61, 'Wave 12A Migration v2 chunked activities/custom fields, reconciliation CSV neutralization & consent-preserving rollback', async () => {
+      const j61Org = `org_j61_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j61Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j61Repo = new CrmRepository(appPool);
+      const j61Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j61Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j61Srv);
+      const j61Http = createHttpCaller(j61Srv.baseUrl);
+      const j61Sha = (txt) => createHash('sha256').update(txt, 'utf8').digest('hex');
+
+      try {
+        const preCo = (
+          await j61Http('POST', '/v1/objects/company/records', {
+            orgId: j61Org,
+            body: { name: 'Legacy Pre-Import Co J61', domain_norm: 'existing-j61.example', arr_cents: 100_000, currency: 'USD' },
+          })
+        ).json.record;
+        const prePerson = (
+          await j61Http('POST', '/v1/objects/person/records', {
+            orgId: j61Org,
+            body: {
+              first_name: 'Grace',
+              last_name: 'Hopper',
+              primary_email_norm: 'grace@existing-j61.example',
+              company_id: preCo.id,
+              consent_state: 'unknown',
+            },
+          })
+        ).json.record;
+
+        const jobRes = await j61Http('POST', '/v1/migrations/jobs', {
+          orgId: j61Org,
+          body: {
+            source: 'hubspot',
+            options: {
+              default_pipeline_slug: 'sales',
+              date_format: 'iso',
+              preserve_custom_schema: true,
+              owner_map: { hs_owner_alice: 'alice_ae' },
+              stage_map: { 'Legal Redline': 'negotiation' },
+            },
+          },
+        });
+        assert.equal(jobRes.status, 201, JSON.stringify(jobRes.json));
+        const jobId = jobRes.json.job.id;
+
+        const coCsv = [
+          'Record ID,Name,Domain,Company Owner,Customer ARR,Currency,Segment Tier,Seat Limit,Strategic Flag,Renewal Target',
+          'hs_co_1,Updated Pre-Import Co J61,existing-j61.example,hs_owner_alice,2500,USD,Enterprise,150,true,2026-12-31',
+          'hs_co_2,Acme Robotics J61,acme-j61.example,hs_owner_alice,12000,USD,Enterprise,500,true,2027-01-15',
+          'hs_co_3,Tokyo Systems J61,tokyo-j61.jp,hs_owner_alice,800000,JPY,Mid-Market,80,false,2027-03-01',
+        ].join('\n');
+
+        const badSha = await j61Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, {
+          orgId: j61Org,
+          body: {
+            entity_type: 'company',
+            chunk_index: 0,
+            file_sha256: '0'.repeat(64),
+            row_start: 0,
+            row_count: 3,
+            payload_csv: coCsv,
+          },
+        });
+        assert.equal(badSha.status, 422);
+        assert.equal(badSha.json.error.code, 'CHECKSUM_MISMATCH');
+
+        const peopleCsv = [
+          'Record ID,First Name,Last Name,Email,Billing Email,Job Title,Associated Company IDs,Opted Out of Email,Contact Owner',
+          'hs_p_1,Grace Updated,Hopper,grace@existing-j61.example,,VP Engineering,hs_co_1,true,hs_owner_alice',
+          'hs_p_2,Bob,Optout,bob@acme-j61.example,billing@acme-j61.example,CFO,hs_co_2,true,hs_owner_alice',
+          'hs_p_3,Kenji,Sato,kenji@tokyo-j61.jp,,CTO,hs_co_3,false,hs_owner_alice',
+        ].join('\n');
+
+        const dealsCsv = [
+          'Record ID,Deal Name,Pipeline,Deal Stage,Amount,Currency,Close Date,Associated Company IDs,Associated Contact IDs,Deal Owner',
+          'hs_d_1,Acme Annual Platform J61,sales,Legal Redline,45000,USD,2026-09-30,hs_co_2,hs_p_2,hs_owner_alice',
+          'hs_d_2,Tokyo Enterprise License J61,sales,Closed Won,1500000,JPY,2026-05-15,hs_co_3,hs_p_3,hs_owner_alice',
+        ].join('\n');
+
+        const activitiesCsv = [
+          'hs_object_id,hs_engagement_type,hs_timestamp,hs_email_subject,hs_note_body,hs_task_due_date,hs_task_status,hs_task_priority,hubspot_owner_id,associated_deal_ids,contact_email,company_domain',
+          'hs_act_note_1,NOTE,2026-01-10T11:00:00Z,Security review note,Customer approved SOC2,,,normal,hs_owner_alice,hs_d_1,,',
+          'hs_act_task_1,TASK,2026-01-15T10:00:00Z,Send countersigned order form,Upload PDF,2026-01-25,NOT_STARTED,HIGH,hs_owner_alice,hs_d_1,,',
+          '=1+1,NOTE,2026-01-16T08:00:00Z,Ghost formula note,Should neutralize on CSV export,,,normal,hs_owner_alice,=SUM(A1:A2),,',
+        ].join('\n');
+
+        for (const [entityType, rowCount, csv] of [
+          ['company', 3, coCsv],
+          ['person', 3, peopleCsv],
+          ['deal', 2, dealsCsv],
+          ['activity', 3, activitiesCsv],
+        ]) {
+          const st = await j61Http('POST', `/v1/migrations/jobs/${jobId}/chunks`, {
+            orgId: j61Org,
+            body: {
+              entity_type: entityType,
+              chunk_index: 0,
+              file_sha256: j61Sha(csv),
+              row_start: 0,
+              row_count: rowCount,
+              payload_csv: csv,
+            },
+          });
+          assert.equal(st.status, 201, `${entityType}: ${JSON.stringify(st.json)}`);
+        }
+
+        const planRes = await j61Http('POST', `/v1/migrations/jobs/${jobId}/plan`, { orgId: j61Org, body: {} });
+        assert.equal(planRes.status, 200, JSON.stringify(planRes.json));
+        const plan = planRes.json.plan;
+        assert.equal(plan.staged_chunks, 4);
+        assert.equal(plan.would_create.company, 2);
+        assert.equal(plan.would_update.company, 1);
+        assert.equal(plan.would_create.deal, 2);
+        assert.equal(plan.would_create.activity, 1);
+        assert.equal(plan.would_create.task, 1);
+        assert.equal(plan.orphaned_associations.length, 1);
+        assert.ok(plan.custom_fields_to_register.length >= 4);
+
+        const commitRes = await j61Http('POST', `/v1/migrations/jobs/${jobId}/commit`, {
+          orgId: j61Org,
+          body: { expected_plan_sha256: plan.plan_sha256 },
+        });
+        assert.equal(commitRes.status, 200, JSON.stringify(commitRes.json));
+        assert.equal(commitRes.json.job.status, 'completed');
+        assert.equal(commitRes.json.reconciliation.balanced, true);
+        assert.equal(commitRes.json.reconciliation.deal_pipeline_totals.after.open.USD, 4_500_000);
+        assert.equal(commitRes.json.reconciliation.deal_pipeline_totals.after.won.JPY, 1_500_000);
+        assert.equal(commitRes.json.reconciliation.withdrawn_addresses.after_suppressions, 3);
+
+        // Verify historical occurred_at and inferred custom_fields in PG 18.7
+        await withOrgRead(appPool, j61Org, async (client) => {
+          const act = (
+            await client.query(
+              `SELECT occurred_at::text, actor_id FROM public.crm_activities WHERE source_external_id = 'hs_act_note_1'`,
+            )
+          ).rows[0];
+          assert.ok(act);
+          assert.equal(new Date(act.occurred_at).toISOString(), '2026-01-10T11:00:00.000Z');
+          assert.equal(act.actor_id, 'alice_ae');
+          const fields = (
+            await client.query(
+              `SELECT slug FROM public.crm_field_definitions WHERE slug IN ('segment_tier', 'seat_limit', 'strategic_flag', 'renewal_target')`,
+            )
+          ).rows;
+          assert.equal(fields.length, 4);
+        });
+
+        // Reconciliation JSON + CSV formula neutralization check
+        const recCsv = await j61Http('GET', `/v1/migrations/jobs/${jobId}/reconciliation?format=csv`, { orgId: j61Org });
+        assert.equal(recCsv.status, 200);
+        assert.match(recCsv.headers.get('content-type') ?? '', /text\/csv/);
+        assert.ok(recCsv.text.includes("'=1+1"), `Expected neutralized '=1+1 in CSV:\n${recCsv.text}`);
+        assert.ok(recCsv.text.includes("'=SUM(A1:A2)"), `Expected neutralized '=SUM(A1:A2) in CSV:\n${recCsv.text}`);
+
+        // Consent-preserving rollback reverts imported records while keeping suppressions and withdrawn consent intact
+        const rbRes = await j61Http('POST', `/v1/migrations/jobs/${jobId}/rollback`, {
+          orgId: j61Org,
+          body: { reason: 'Journey 61 consent-preserving rollback' },
+        });
+        assert.equal(rbRes.status, 200, JSON.stringify(rbRes.json));
+        assert.equal(rbRes.json.rollback.status, 'rolled_back');
+        assert.ok(rbRes.json.rollback.preserved_suppressions_count >= 3);
+
+        await withOrgRead(appPool, j61Org, async (client) => {
+          const restoredCo = (
+            await client.query(`SELECT name, arr_cents::text FROM public.crm_companies WHERE id = $1::uuid`, [preCo.id])
+          ).rows[0];
+          assert.equal(restoredCo.name, 'Legacy Pre-Import Co J61');
+          assert.equal(Number(restoredCo.arr_cents), 100_000);
+          const activeDeals = (
+            await client.query(`SELECT count(*)::int AS cnt FROM public.crm_deals WHERE archived_at IS NULL`)
+          ).rows[0].cnt;
+          assert.equal(activeDeals, 0, 'Rolled-back deals must not remain active');
+          const graceRow = (
+            await client.query(`SELECT consent_state FROM public.crm_people WHERE id = $1::uuid`, [prePerson.id])
+          ).rows[0];
+          assert.equal(graceRow.consent_state, 'withdrawn', 'Rollback must never downgrade withdrawn consent');
+          const suppCnt = (
+            await client.query(
+              `SELECT count(*)::int AS cnt FROM public.crm_email_suppressions
+               WHERE email_norm IN ('grace@existing-j61.example', 'bob@acme-j61.example', 'billing@acme-j61.example')`,
+            )
+          ).rows[0].cnt;
+          assert.equal(suppCnt, 3, 'Rollback must preserve all 3 durable email suppressions');
+        });
+
+        return '4 chunks staged/planned/committed (4 custom fields + historical note), CSV formula neutralized, rollback kept 3 suppressions + withdrawn consent';
+      } finally {
+        await j61Srv.close();
+        activeExtraServers.delete(j61Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 62: Wave 12B Mailbox Backfill + Relationship Intel + Reply-Routing
+    // Self-Test & Wave 13A PG 18.7 GIN Hybrid Search (0041) + RBAC arpa_cents
+    // -------------------------------------------------------------------------
+    await runJourney(62, 'Wave 12B backfill/intel/reply-routing probe & Wave 13A PG18 GIN hybrid search + arpa_cents RBAC', async () => {
+      const j62Org = `org_j62_${SUFFIX}`;
+      const j62OtherOrg = `org_j62b_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j62Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      await bootstrapWorkspace(appPool, { orgId: j62OtherOrg, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j62Repo = new CrmRepository(appPool);
+      const j62Phase2 = new CrmPhase2Repository(appPool, j62Repo);
+
+      const probeSent = [];
+      const j62GmailAdapter = {
+        provider: 'gmail',
+        async sync(cursor) {
+          return { messages: [], nextCursor: { ...cursor, syncHealth: 'healthy' } };
+        },
+        async send(input) {
+          const seq = probeSent.length + 1;
+          const rfcMessageId = `<probe.j62.${seq}@j62.example>`;
+          probeSent.push({ ...input, rfcMessageId });
+          return {
+            provider: 'gmail',
+            externalMessageId: `ext_j62_${seq}`,
+            threadId: `thr_j62_${seq}`,
+            rfcMessageId,
+          };
+        },
+      };
+
+      const j62Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j62Repo,
+          mail: createStubMailTransport('resend'),
+          mailboxAdapters: { ...appConfigBase.mailboxAdapters, gmail: j62GmailAdapter },
+          replyToDomain: 'inbound.j62-crm.example',
+        }).app,
+      );
+      activeExtraServers.add(j62Srv);
+      const j62Http = createHttpCaller(j62Srv.baseUrl);
+
+      try {
+        const comp = (
+          await j62Http('POST', '/v1/objects/company/records', {
+            orgId: j62Org,
+            body: { name: 'HeliosCryo J62 Corp', domain_norm: 'helios-j62.example', arr_cents: 12_000_000, currency: 'USD' },
+          })
+        ).json.record;
+        const otherComp = (
+          await j62Http('POST', '/v1/objects/company/records', {
+            orgId: j62OtherOrg,
+            body: { name: 'HeliosCryo J62 Secret Tenant', domain_norm: 'helios-j62b.example' },
+          })
+        ).json.record;
+        const person = (
+          await j62Http('POST', '/v1/objects/person/records', {
+            orgId: j62Org,
+            body: {
+              first_name: 'Elena',
+              last_name: 'Vance',
+              primary_email_norm: 'elena@helios-j62.example',
+              company_id: comp.id,
+              consent_state: 'granted',
+            },
+          })
+        ).json.record;
+        const deal = (
+          await j62Http('POST', '/v1/objects/deal/records', {
+            orgId: j62Org,
+            body: {
+              title: 'Helios J62 Enterprise Annual',
+              stage_slug: 'discovery',
+              amount_cents: 5_432_100,
+              currency: 'USD',
+              company_id: comp.id,
+              primary_person_id: person.id,
+            },
+          })
+        ).json.record;
+        const subCreate = await j62Http('POST', '/v1/subscriptions', {
+          orgId: j62Org,
+          body: {
+            company_id: comp.id,
+            plan_name: 'Helios Enterprise',
+            currency: 'USD',
+            billing_interval: 'annual',
+            status: 'active',
+            current_arr_cents: 12_000_000,
+            current_mrr_cents: 1_000_000,
+            started_on: '2026-01-01',
+            current_term_start: '2026-01-01',
+            current_term_end: '2027-01-01',
+          },
+        });
+        assert.equal(subCreate.status, 201, JSON.stringify(subCreate.json));
+
+        const gmailMb = (
+          await j62Http('POST', '/v1/mailboxes', {
+            orgId: j62Org,
+            body: {
+              email_address: 'alice@j62.example',
+              provider: 'gmail',
+              connect_binding_ref: 'env:J62_GMAIL',
+              privacy_tier: 'full_content',
+              daily_send_cap: 50,
+            },
+          })
+        ).json.mailbox;
+        const smtpMb = (
+          await j62Http('POST', '/v1/mailboxes', {
+            orgId: j62Org,
+            body: {
+              email_address: 'smtp@j62.example',
+              provider: 'imap_smtp',
+              connect_binding_ref: 'env:J62_SMTP',
+              privacy_tier: 'subject_and_metadata',
+            },
+          })
+        ).json.mailbox;
+
+        // 1. Backfill unsupported on imap_smtp (422) + start/pause/resume/run/cancel lifecycle on Gmail
+        const smtpBackfill = await j62Http('POST', `/v1/mailboxes/${smtpMb.id}/backfill`, {
+          orgId: j62Org,
+          body: { window_days: 90 },
+        });
+        assert.equal(smtpBackfill.status, 422);
+        assert.equal(smtpBackfill.json.error.code, 'UNSUPPORTED_BACKFILL_PROVIDER');
+
+        const startBf = await j62Http('POST', `/v1/mailboxes/${gmailMb.id}/backfill`, {
+          orgId: j62Org,
+          body: { window_days: 90, anchor_at: '2027-01-01T00:00:00.000Z', max_messages: 100 },
+        });
+        assert.equal(startBf.status, 202, JSON.stringify(startBf.json));
+        assert.equal(startBf.json.created, true);
+        const bfJobId = startBf.json.job.id;
+
+        const pausedBf = await j62Http('POST', `/v1/mailboxes/${gmailMb.id}/backfill/${bfJobId}/pause`, { orgId: j62Org });
+        assert.equal(pausedBf.status, 200);
+        assert.equal(pausedBf.json.job.status, 'paused');
+
+        const resumedBf = await j62Http('POST', `/v1/mailboxes/${gmailMb.id}/backfill/${bfJobId}/resume`, { orgId: j62Org });
+        assert.equal(resumedBf.status, 200);
+        assert.equal(resumedBf.json.job.status, 'queued');
+
+        const baseMs = Date.parse('2026-12-20T00:00:00.000Z');
+        const bfMessages = [];
+        for (let i = 0; i < 3; i += 1) {
+          bfMessages.push(
+            {
+              id: `j62_out_${i}`,
+              threadId: `j62_th_${i}`,
+              labelIds: ['SENT'],
+              direction: 'outbound',
+              from: 'alice@j62.example',
+              to: ['elena@helios-j62.example'],
+              subject: `Proposal thread ${i}`,
+              bodyText: `Outbound check-in ${i}`,
+              internalDate: String(baseMs + i * 3_600_000),
+            },
+            {
+              id: `j62_in_${i}`,
+              threadId: `j62_th_${i}`,
+              labelIds: ['INBOX'],
+              direction: 'inbound',
+              from: 'elena@helios-j62.example',
+              to: ['alice@j62.example'],
+              subject: `Re: Proposal thread ${i}`,
+              bodyText: `Reply confirmed ${i}`,
+              internalDate: String(baseMs + i * 3_600_000 + 1_800_000),
+            },
+          );
+        }
+        bfMessages.push({
+          id: 'j62_draft_0',
+          threadId: 'j62_th_draft',
+          labelIds: ['DRAFT'],
+          from: 'alice@j62.example',
+          to: ['elena@helios-j62.example'],
+          subject: 'Unsent draft',
+          bodyText: 'Must never import',
+          internalDate: String(baseMs + 99_000),
+        });
+
+        const tick = await runOrgMailboxBackfillTick(
+          { pool: appPool, repo: j62Repo, phase2: j62Phase2, resolveConnectToken: async () => 'tok_j62_gmail' },
+          j62Org,
+          {
+            mailboxId: gmailMb.id,
+            maxPagesPerTick: 2,
+            maxMessagesPerTick: 50,
+            now: () => new Date('2027-01-02T01:00:00.000Z'),
+            fetchImpl: async () =>
+              new Response(JSON.stringify({ messages: bfMessages }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+          },
+        );
+        assert.equal(tick.job.status, 'completed');
+        assert.equal(tick.job.messages_imported, 6);
+
+        const dealRel = await j62Http('GET', `/v1/objects/deal/records/${deal.id}/relationship`, { orgId: j62Org });
+        assert.equal(dealRel.status, 200, JSON.stringify(dealRel.json));
+        assert.ok(dealRel.json.relationship.touch_count >= 6);
+        assert.ok(dealRel.json.relationship.response_rate_bps > 0);
+
+        const startBf2 = await j62Http('POST', `/v1/mailboxes/${gmailMb.id}/backfill`, {
+          orgId: j62Org,
+          body: { window_days: 30 },
+        });
+        assert.equal(startBf2.status, 202);
+        const cancelledBf = await j62Http('POST', `/v1/mailboxes/${gmailMb.id}/backfill/${startBf2.json.job.id}/cancel`, {
+          orgId: j62Org,
+        });
+        assert.equal(cancelledBf.status, 200);
+        assert.equal(cancelledBf.json.job.status, 'cancelled');
+
+        // 2. Reply-routing self-test round-trip
+        const probeRes = await j62Http('POST', `/v1/mailboxes/${gmailMb.id}/verify-reply-routing`, {
+          orgId: j62Org,
+          body: {},
+          extraHeaders: { 'x-connect-access-token': 'tok_j62_gmail' },
+        });
+        assert.equal(probeRes.status, 200, JSON.stringify(probeRes.json));
+        assert.equal(probeRes.json.mode, 'signed_reply_domain');
+        assert.equal(probeRes.json.config_ok, true);
+        assert.equal(probeRes.json.signing_ok, true);
+        assert.equal(probeRes.json.outbound_ok, true);
+        assert.equal(probeRes.json.status, 'sent_awaiting_reply');
+        assert.equal(probeSent.length, 1);
+
+        const rawProbeToken = probeSent[0].headers['X-Archway-Reply-Probe'];
+        const probeDbRow = (
+          await withOrgReadQuery(
+            appPool,
+            j62Org,
+            `SELECT probe_token_hash, checks_json::text AS checks_txt FROM public.crm_mailbox_reply_probes WHERE id = $1::uuid`,
+            [probeRes.json.probe_id],
+          )
+        ).rows[0];
+        assert.match(probeDbRow.probe_token_hash, /^[0-9a-f]{64}$/);
+        assert.equal(probeDbRow.checks_txt.includes(rawProbeToken), false);
+
+        const inboundProbe = await j62Http('POST', '/v1/mail/inbound/reply', {
+          orgId: j62Org,
+          body: {
+            reply_address: probeRes.json.reply_to_address,
+            external_message_id: 'j62_probe_reply_1',
+            in_reply_to: probeSent[0].rfcMessageId,
+            from_email: 'alice@j62.example',
+            to_emails: [probeRes.json.reply_to_address],
+            subject: `Re: ${probeSent[0].subject}`,
+            body_text: 'Loopback confirmed',
+            occurred_at: new Date(Date.now() + 150).toISOString(),
+          },
+        });
+        assert.equal(inboundProbe.status, 200, JSON.stringify(inboundProbe.json));
+        assert.equal(inboundProbe.json.reply_probe_verified, true);
+
+        const routingStatus = await j62Http('GET', `/v1/mailboxes/${gmailMb.id}/reply-routing-status`, { orgId: j62Org });
+        assert.equal(routingStatus.status, 200);
+        assert.equal(routingStatus.json.status, 'verified_round_trip');
+        assert.equal(routingStatus.json.inbound_verified, true);
+        assert.equal(typeof routingStatus.json.round_trip_ms, 'number');
+
+        // 3. Wave 13A PG 18.7 GIN Hybrid Search (0041) + non-admin visibility + RBAC arpa_cents
+        const noOrgCands = await appPool.query(
+          `SELECT * FROM public.crm_hybrid_search_candidate_ids(
+             ARRAY['company']::text[], 'HeliosCryo', 'helioscryo', true, 'admin_1', ARRAY[]::uuid[]
+           )`,
+        );
+        assert.equal(noOrgCands.rows.length, 0, '0041 helper must fail closed without app.org_id');
+
+        const orgCands = await withOrgRead(appPool, j62Org, async (client) => {
+          const r = await client.query(
+            `SELECT object_slug, record_id::text FROM public.crm_hybrid_search_candidate_ids(
+               ARRAY['company']::text[], 'HeliosCryo', 'helioscryo', true, 'admin_1', ARRAY[]::uuid[]
+             )`,
+          );
+          return r.rows;
+        });
+        assert.ok(orgCands.some((r) => r.record_id === comp.id));
+        assert.equal(orgCands.some((r) => r.record_id === otherComp.id), false);
+
+        await withOrgTx(appPool, j62Org, async (client) => {
+          await client.query(
+            `INSERT INTO public.crm_activities
+               (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
+             SELECT $1, 'company', $2::uuid, 'note',
+                    'AntiStarveJ62 private #' || g, 'Secret rep_other note #' || g,
+                    'private', 'person', 'rep_other', now() - (g || ' seconds')::interval
+             FROM generate_series(1, 60) AS g`,
+            [j62Org, comp.id],
+          );
+        });
+        const alicePriv = (
+          await j62Http('POST', '/v1/activities', {
+            orgId: j62Org,
+            actorId: 'rep_alice',
+            role: 'rep',
+            body: {
+              object_slug: 'company',
+              record_id: comp.id,
+              kind: 'note',
+              summary: 'AntiStarveJ62 Alice private note',
+              body_text: 'Visible only to Alice',
+              visibility_level: 'private',
+            },
+          })
+        ).json.activity;
+        const sharedAct = (
+          await j62Http('POST', '/v1/activities', {
+            orgId: j62Org,
+            actorId: 'rep_other',
+            role: 'rep',
+            body: {
+              object_slug: 'company',
+              record_id: comp.id,
+              kind: 'note',
+              summary: 'AntiStarveJ62 workspace shared note',
+              body_text: 'Visible to everyone',
+              visibility_level: 'workspace',
+            },
+          })
+        ).json.activity;
+
+        const hybridRep = await j62Http('POST', '/v1/search/hybrid', {
+          orgId: j62Org,
+          actorId: 'rep_alice',
+          role: 'rep',
+          body: { query: 'AntiStarveJ62', object_slugs: ['activity'], limit: 20 },
+        });
+        assert.equal(hybridRep.status, 200, JSON.stringify(hybridRep.json));
+        const hitIds = hybridRep.json.hits.map((h) => h.record_id);
+        assert.equal(hitIds.length, 2, `Expected 2 visible hits (no private starvation), got ${hitIds.length}`);
+        assert.ok(hitIds.includes(alicePriv.id) && hitIds.includes(sharedAct.id));
+
+        const rbacRes = await j62Http('POST', '/v1/rbac/policies', {
+          orgId: j62Org,
+          body: {
+            slug: 'hide_company_arr_j62',
+            name: 'Hide Company ARR J62',
+            assigned_actor_ids_json: ['rep_hide_arr'],
+            rules_json: {
+              company: { row_scope: 'all', hidden_fields: ['arr_cents'] },
+              deal: { row_scope: 'all' },
+            },
+          },
+        });
+        assert.equal(rbacRes.status, 201, JSON.stringify(rbacRes.json));
+
+        const hideSaas = await j62Http('GET', '/v1/analytics/saas-metrics', {
+          orgId: j62Org,
+          actorId: 'rep_hide_arr',
+          role: 'rep',
+        });
+        assert.equal(hideSaas.status, 200);
+        assert.equal(hideSaas.json.metrics.by_currency[0].active_arr_cents, null);
+        assert.equal(hideSaas.json.metrics.by_currency[0].arpa_cents, null);
+        assert.ok(hideSaas.json.redacted_fields?.includes('arpa_cents'));
+        assert.equal(JSON.stringify(hideSaas.json).includes('12000000'), false);
+
+        const hideRenewals = await j62Http('GET', '/v1/analytics/renewals', {
+          orgId: j62Org,
+          actorId: 'rep_hide_arr',
+          role: 'rep',
+        });
+        assert.equal(hideRenewals.status, 200);
+        assert.equal(hideRenewals.json.renewals.active_arr_cents, null);
+        assert.equal(hideRenewals.json.renewals.by_currency[0].arpa_cents, null);
+        assert.equal(JSON.stringify(hideRenewals.json).includes('12000000'), false);
+
+        return 'backfill 422 smtp + pause/resume/tick/cancel + rel touch>=6, reply probe verified_round_trip, 0041 GIN non-admin 2/2 hits, arpa_cents redacted';
+      } finally {
+        await j62Srv.close();
+        activeExtraServers.delete(j62Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 63: Wave 12C Per-List Custom Attributes + Reversible Record Merge
+    // & 1-Click Undo + Wave 13C 104 MCP Tools
+    // -------------------------------------------------------------------------
+    await runJourney(63, 'Wave 12C list custom attributes, reversible merge + 1-click undo & Wave 13C 104 MCP tools', async () => {
+      const j63Org = `org_j63_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j63Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j63Repo = new CrmRepository(appPool);
+      const j63Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j63Repo,
+          mail: createStubMailTransport('sandbox'),
+        }).app,
+      );
+      activeExtraServers.add(j63Srv);
+      const j63Http = createHttpCaller(j63Srv.baseUrl);
+
+      try {
+        const basePack = JSON.parse(readFileSync(new URL('../packs/b2b-core.crm.json', import.meta.url), 'utf8'));
+        const cfg = await j63Http('PUT', '/v1/config', {
+          orgId: j63Org,
+          body: {
+            pack: {
+              ...basePack,
+              resources: {
+                ...basePack.resources,
+                lists: [
+                  ...(basePack.resources.lists ?? []),
+                  { slug: 'vip_contacts_j63', name: 'VIP Contacts J63', target_object: 'person' },
+                ],
+              },
+            },
+            dryRun: false,
+          },
+        });
+        assert.equal(cfg.status, 200, JSON.stringify(cfg.json));
+
+        const schemaRes = await j63Http('PATCH', '/v1/lists/vip_contacts_j63/attributes', {
+          orgId: j63Org,
+          body: {
+            description: 'Strategic founder contacts',
+            attributes_schema: [
+              { slug: 'priority', label: 'Priority', type: 'select', options: ['P0', 'P1', 'P2'] },
+              { slug: 'rank', label: 'Rank', type: 'number' },
+              { slug: 'exec_aligned', label: 'Exec Aligned', type: 'checkbox' },
+            ],
+          },
+        });
+        assert.equal(schemaRes.status, 200, JSON.stringify(schemaRes.json));
+        assert.equal(schemaRes.json.list.attributes_schema.length, 3);
+
+        const winner = (
+          await j63Http('POST', '/v1/objects/person/records', {
+            orgId: j63Org,
+            body: { first_name: 'Ada', last_name: 'Lovelace', primary_email_norm: 'ada@j63.example', consent_state: 'granted' },
+          })
+        ).json.record;
+        const loser = (
+          await j63Http('POST', '/v1/objects/person/records', {
+            orgId: j63Org,
+            body: { first_name: 'Ada', last_name: 'Duplicate', primary_email_norm: 'ada-dup@j63.example', consent_state: 'withdrawn' },
+          })
+        ).json.record;
+        const childAct = (
+          await j63Http('POST', '/v1/activities', {
+            orgId: j63Org,
+            body: { object_slug: 'person', record_id: loser.id, kind: 'note', summary: 'Loser contact note J63' },
+          })
+        ).json.activity;
+        const childTask = (
+          await j63Http('POST', '/v1/tasks', {
+            orgId: j63Org,
+            body: { object_slug: 'person', record_id: loser.id, title: 'Follow up with loser J63' },
+          })
+        ).json.task;
+
+        assert.equal(
+          (await j63Http('POST', '/v1/lists/vip_contacts_j63/entries', { orgId: j63Org, body: { record_id: winner.id } })).status,
+          201,
+        );
+        assert.equal(
+          (await j63Http('POST', '/v1/lists/vip_contacts_j63/entries', { orgId: j63Org, body: { record_id: loser.id } })).status,
+          201,
+        );
+
+        const badPatch = await j63Http('PATCH', `/v1/lists/vip_contacts_j63/entries/${winner.id}`, {
+          orgId: j63Org,
+          body: { entry_values: { priority: 'P99' } },
+        });
+        assert.equal(badPatch.status, 422);
+
+        assert.equal(
+          (
+            await j63Http('PATCH', `/v1/lists/vip_contacts_j63/entries/${winner.id}`, {
+              orgId: j63Org,
+              body: { entry_values: { priority: 'P0', rank: 2, exec_aligned: true } },
+            })
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await j63Http('PATCH', `/v1/lists/vip_contacts_j63/entries/${loser.id}`, {
+              orgId: j63Org,
+              body: { entry_values: { priority: 'P0', rank: 1, exec_aligned: false } },
+            })
+          ).status,
+          200,
+        );
+
+        const filteredEntries = await j63Http(
+          'GET',
+          '/v1/lists/vip_contacts_j63/entries?filter_attr=priority&filter_value=P0&sort_by=attr:rank&sort_dir=asc',
+          { orgId: j63Org },
+        );
+        assert.equal(filteredEntries.status, 200, JSON.stringify(filteredEntries.json));
+        assert.deepEqual(
+          filteredEntries.json.entries.map((e) => e.record_id),
+          [loser.id, winner.id],
+        );
+
+        // Merge loser into winner, inspect merge history, then 1-click undo preserving withdrawn consent!
+        const mergeRes = await j63Http('POST', '/v1/objects/person/merge', {
+          orgId: j63Org,
+          body: { winner_id: winner.id, loser_id: loser.id, reason: 'Journey 63 duplicate contact merge' },
+        });
+        assert.equal(mergeRes.status, 200, JSON.stringify(mergeRes.json));
+        assert.ok(mergeRes.json.merge_id);
+        assert.equal(mergeRes.json.undoable, true);
+        const mergeId = mergeRes.json.merge_id;
+
+        const listMerges = await j63Http('GET', '/v1/records/merges?object_slug=person', { orgId: j63Org });
+        assert.equal(listMerges.status, 200);
+        assert.equal(listMerges.json.merges.length, 1);
+        assert.equal(listMerges.json.merges[0].id, mergeId);
+        assert.equal(listMerges.json.merges[0].status, 'applied');
+
+        const undoRes = await j63Http('POST', `/v1/records/merges/${mergeId}/undo`, {
+          orgId: j63Org,
+          body: { reason: 'Undo duplicate merge J63' },
+        });
+        assert.equal(undoRes.status, 200, JSON.stringify(undoRes.json));
+        assert.equal(undoRes.json.status, 'undone');
+        assert.equal(undoRes.json.restored_winner, true);
+        assert.equal(undoRes.json.restored_loser, true);
+
+        await withOrgRead(appPool, j63Org, async (client) => {
+          const actAfter = (await client.query(`SELECT record_id FROM public.crm_activities WHERE id = $1::uuid`, [childAct.id])).rows[0];
+          const taskAfter = (await client.query(`SELECT record_id FROM public.crm_tasks WHERE id = $1::uuid`, [childTask.id])).rows[0];
+          assert.equal(actAfter.record_id, loser.id);
+          assert.equal(taskAfter.record_id, loser.id);
+          const loserAfter = (
+            await client.query(`SELECT consent_state, archived_at FROM public.crm_people WHERE id = $1::uuid`, [loser.id])
+          ).rows[0];
+          assert.equal(loserAfter.archived_at, null);
+          assert.equal(loserAfter.consent_state, 'withdrawn', 'Undo merge must preserve withdrawn consent');
+          const supp = (
+            await client.query(`SELECT count(*)::int AS cnt FROM public.crm_email_suppressions WHERE email_norm = 'ada-dup@j63.example'`)
+          ).rows[0].cnt;
+          assert.equal(supp, 1, 'Undo merge must preserve durable email suppression');
+        });
+
+        // Wave 13C: POST /v1/mcp tools/list returns exact 104 tools and invokes Wave 12 read tool
+        const mcpList = await j63Http('POST', '/v1/mcp', {
+          orgId: j63Org,
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+        });
+        assert.equal(mcpList.status, 200, JSON.stringify(mcpList.json));
+        const mcpTools = mcpList.json.result.tools;
+        assert.equal(mcpTools.length, 104);
+        assert.equal(mcpTools.filter((t) => t.annotations?.readOnlyHint === true).length, 48);
+        assert.equal(mcpTools.filter((t) => t.annotations?.requiresActionLedgerWarrant === true).length, 11);
+
+        const mcpCall = await j63Http('POST', '/v1/mcp', {
+          orgId: j63Org,
+          body: {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'crm_list_record_merges', arguments: { object_slug: 'person' } },
+          },
+        });
+        assert.equal(mcpCall.status, 200, JSON.stringify(mcpCall.json));
+        const structured = mcpCall.json.result.structuredContent;
+        assert.ok(structured && typeof structured === 'object' && !Array.isArray(structured));
+        assert.deepEqual(JSON.parse(mcpCall.json.result.content[0].text), structured);
+        assert.equal(structured.merges[0].id, mergeId);
+        assert.equal(structured.merges[0].status, 'undone');
+
+        return 'list attrs filter/sort verified, person merge+undo restored links & kept withdrawn consent, /v1/mcp listed 104 tools (48 RO/11 warrant) + crm_list_record_merges ok';
+      } finally {
+        await j63Srv.close();
+        activeExtraServers.delete(j63Srv);
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Journey 64: Wave 12D Canonical Subscriptions, Quote Write-Through & Exact
+    // Multi-Currency Cohort NDR/GRR Waterfall
+    // -------------------------------------------------------------------------
+    await runJourney(64, 'Wave 12D canonical subscriptions, quote write-through & exact multi-currency cohort NDR/GRR', async () => {
+      const j64Org = `org_j64_${SUFFIX}`;
+      await bootstrapWorkspace(appPool, { orgId: j64Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
+      const j64Repo = new CrmRepository(appPool);
+      const j64Srv = await startLoopbackAppServer(
+        createCrmApp({
+          ...appConfigBase,
+          repo: j64Repo,
+          mail: createStubMailTransport('resend'),
+        }).app,
+      );
+      activeExtraServers.add(j64Srv);
+      const j64Http = createHttpCaller(j64Srv.baseUrl);
+
+      try {
+        const compAlpha = (
+          await j64Http('POST', '/v1/objects/company/records', { orgId: j64Org, body: { name: 'Alpha J64 Inc', currency: 'USD' } })
+        ).json.record;
+        const compBeta = (
+          await j64Http('POST', '/v1/objects/company/records', { orgId: j64Org, body: { name: 'Beta J64 Inc', currency: 'USD' } })
+        ).json.record;
+        const compGamma = (
+          await j64Http('POST', '/v1/objects/company/records', { orgId: j64Org, body: { name: 'Gamma J64 New Logo', currency: 'USD' } })
+        ).json.record;
+        const compTokyo = (
+          await j64Http('POST', '/v1/objects/company/records', { orgId: j64Org, body: { name: 'Tokyo J64 KK', currency: 'JPY' } })
+        ).json.record;
+        const compQuote = (
+          await j64Http('POST', '/v1/objects/company/records', { orgId: j64Org, body: { name: 'Helios Quote J64', currency: 'USD' } })
+        ).json.record;
+
+        const subAlpha = (
+          await j64Http('POST', '/v1/subscriptions', {
+            orgId: j64Org,
+            body: {
+              company_id: compAlpha.id,
+              plan_name: 'Alpha Enterprise',
+              currency: 'USD',
+              billing_interval: 'annual',
+              status: 'active',
+              current_arr_cents: 10_000_000,
+              current_mrr_cents: 833_333,
+              started_on: '2026-01-01',
+              current_term_start: '2026-01-01',
+              current_term_end: '2027-01-01',
+            },
+          })
+        ).json.subscription;
+        const subBeta = (
+          await j64Http('POST', '/v1/subscriptions', {
+            orgId: j64Org,
+            body: {
+              company_id: compBeta.id,
+              plan_name: 'Beta Core',
+              currency: 'USD',
+              billing_interval: 'annual',
+              status: 'active',
+              current_arr_cents: 10_000_000,
+              current_mrr_cents: 833_333,
+              started_on: '2026-01-01',
+              current_term_start: '2026-01-01',
+              current_term_end: '2027-01-01',
+            },
+          })
+        ).json.subscription;
+        const subGamma = await j64Http('POST', '/v1/subscriptions', {
+          orgId: j64Org,
+          body: {
+            company_id: compGamma.id,
+            plan_name: 'Gamma Growth',
+            currency: 'USD',
+            billing_interval: 'annual',
+            status: 'active',
+            current_arr_cents: 5_000_000,
+            current_mrr_cents: 416_667,
+            started_on: '2026-03-15',
+            current_term_start: '2026-03-15',
+            current_term_end: '2027-03-15',
+          },
+        });
+        assert.equal(subGamma.status, 201);
+        const subTokyo = (
+          await j64Http('POST', '/v1/subscriptions', {
+            orgId: j64Org,
+            body: {
+              company_id: compTokyo.id,
+              plan_name: 'Tokyo Annual',
+              currency: 'JPY',
+              billing_interval: 'annual',
+              status: 'active',
+              current_arr_cents: 1_200_000,
+              current_mrr_cents: 100_000,
+              started_on: '2026-01-01',
+              current_term_start: '2026-01-01',
+              current_term_end: '2027-01-01',
+            },
+          })
+        ).json.subscription;
+
+        // Alpha: +$40k expansion -> -$20k contraction -> flat renewal (+ overlap rejection)
+        assert.equal(
+          (
+            await j64Http('POST', `/v1/subscriptions/${subAlpha.id}/revisions`, {
+              orgId: j64Org,
+              body: { event_type: 'expansion', effective_from: '2026-02-01', currency: 'USD', new_arr_cents: 14_000_000, new_mrr_cents: 1_166_667 },
+            })
+          ).status,
+          201,
+        );
+        const overlap = await j64Http('POST', `/v1/subscriptions/${subAlpha.id}/revisions`, {
+          orgId: j64Org,
+          body: { event_type: 'expansion', effective_from: '2026-01-15', currency: 'USD', new_arr_cents: 15_000_000, new_mrr_cents: 1_250_000 },
+        });
+        assert.equal(overlap.status, 422);
+        assert.equal(overlap.json.error.code, 'EFFECTIVE_DATE_OVERLAP');
+        assert.equal(
+          (
+            await j64Http('POST', `/v1/subscriptions/${subAlpha.id}/revisions`, {
+              orgId: j64Org,
+              body: { event_type: 'contraction', effective_from: '2026-03-01', currency: 'USD', new_arr_cents: 12_000_000, new_mrr_cents: 1_000_000 },
+            })
+          ).status,
+          201,
+        );
+        assert.equal(
+          (
+            await j64Http('POST', `/v1/subscriptions/${subAlpha.id}/revisions`, {
+              orgId: j64Org,
+              body: {
+                event_type: 'renewal',
+                effective_from: '2026-04-01',
+                currency: 'USD',
+                new_arr_cents: 12_000_000,
+                new_mrr_cents: 1_000_000,
+                new_term_start: '2026-04-01',
+                new_term_end: '2027-04-01',
+              },
+            })
+          ).status,
+          201,
+        );
+
+        // Beta: -$100k churn -> +$80k reactivation
+        const churnRes = await j64Http('POST', `/v1/subscriptions/${subBeta.id}/revisions`, {
+          orgId: j64Org,
+          body: { event_type: 'churn', effective_from: '2026-02-15', currency: 'USD', new_arr_cents: 0, new_mrr_cents: 0, churn_reason_code: 'budget' },
+        });
+        assert.equal(churnRes.status, 201);
+        assert.equal(churnRes.json.subscription.status, 'churned');
+        const reactRes = await j64Http('POST', `/v1/subscriptions/${subBeta.id}/revisions`, {
+          orgId: j64Org,
+          body: { event_type: 'reactivation', effective_from: '2026-05-01', currency: 'USD', new_arr_cents: 8_000_000, new_mrr_cents: 666_667 },
+        });
+        assert.equal(reactRes.status, 201);
+        assert.equal(reactRes.json.subscription.status, 'active');
+
+        // Tokyo JPY: +¥300,000 expansion -> 125% NDR
+        assert.equal(
+          (
+            await j64Http('POST', `/v1/subscriptions/${subTokyo.id}/revisions`, {
+              orgId: j64Org,
+              body: { event_type: 'expansion', effective_from: '2026-03-01', currency: 'JPY', new_arr_cents: 1_500_000, new_mrr_cents: 125_000 },
+            })
+          ).status,
+          201,
+        );
+
+        // Quote acceptance write-through ($2,500 one_time + $1,200/yr + $100/mo -> $2,400 ARR canonical subscription)
+        const qDeal = (
+          await j64Http('POST', '/v1/objects/deal/records', {
+            orgId: j64Org,
+            body: { title: 'Helios Quote Deal J64', company_id: compQuote.id, stage_slug: 'proposal', amount_cents: 380_000, currency: 'USD' },
+          })
+        ).json.record;
+        const quote = (
+          await j64Http('POST', `/v1/deals/${qDeal.id}/quotes`, {
+            orgId: j64Org,
+            body: {
+              title: 'Helios Mixed Quote J64',
+              currency: 'USD',
+              recipient_email: 'cfo@helios-j64.example',
+              line_items: [
+                { name: 'Onboarding Setup', sku: 'SETUP-64', quantity: 1, unit_price_cents: 250_000, billing_interval: 'one_time' },
+                { name: 'Core Annual', sku: 'CORE-64', quantity: 1, unit_price_cents: 120_000, billing_interval: 'annual' },
+                { name: 'Add-on Monthly', sku: 'ADD-64', quantity: 1, unit_price_cents: 10_000, billing_interval: 'monthly' },
+              ],
+            },
+          })
+        ).json.quote;
+        await withOrgTx(appPool, j64Org, (client) =>
+          client.query(`UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1::uuid`, [quote.id]),
+        );
+        const tok = (
+          await j64Http('POST', '/v1/portals/tokens', {
+            orgId: j64Org,
+            body: { kind: 'quote_room', target_object_slug: 'quote', target_record_id: quote.id },
+          })
+        ).json.token;
+        const acceptRes = await j64Http('POST', `/v1/public/quotes/${encodeURIComponent(tok)}/accept`, {
+          unauth: true,
+          body: { signer_name: 'Nadia Park', signer_email: 'cfo@helios-j64.example', mark_deal_won: true },
+        });
+        assert.equal(acceptRes.status, 200, JSON.stringify(acceptRes.json));
+
+        const qSubs = await j64Http('GET', `/v1/subscriptions?company_id=${compQuote.id}`, { orgId: j64Org });
+        assert.equal(qSubs.status, 200);
+        assert.equal(qSubs.json.total_count, 1);
+        assert.equal(qSubs.json.subscriptions[0].current_arr_cents, 240_000);
+        const qSubDetail = await j64Http('GET', `/v1/subscriptions/${qSubs.json.subscriptions[0].id}`, { orgId: j64Org });
+        assert.equal(qSubDetail.json.revisions[0].one_time_cents, 250_000);
+        assert.equal(qSubDetail.json.revisions[0].source_quote_id, quote.id);
+
+        // Exact multi-currency ARR movement waterfall & cohort NDR/GRR
+        const metricsRes = await j64Http(
+          'GET',
+          '/v1/analytics/saas-metrics?start_date=2026-01-01&end_date=2026-06-30&cohort_grain=quarter',
+          { orgId: j64Org },
+        );
+        assert.equal(metricsRes.status, 200, JSON.stringify(metricsRes.json));
+        const usd = metricsRes.json.metrics.by_currency.find((b) => b.currency === 'USD');
+        const jpy = metricsRes.json.metrics.by_currency.find((b) => b.currency === 'JPY');
+        assert.ok(usd && jpy, 'USD and JPY buckets must both be present and separated');
+        assert.equal(usd.beginning_arr_cents, 20_000_000);
+        assert.equal(usd.new_arr_cents, 5_000_000);
+        assert.equal(usd.expansion_arr_cents, 4_000_000);
+        assert.equal(usd.reactivation_arr_cents, 8_000_000);
+        assert.equal(usd.contraction_arr_cents, 2_000_000);
+        assert.equal(usd.churn_arr_cents, 10_000_000);
+        assert.equal(usd.ending_arr_cents, 25_000_000);
+        assert.equal(
+          usd.beginning_arr_cents +
+            usd.new_arr_cents +
+            usd.expansion_arr_cents +
+            usd.reactivation_arr_cents -
+            usd.contraction_arr_cents -
+            usd.churn_arr_cents,
+          usd.ending_arr_cents,
+          'USD ARR waterfall must telescope exactly',
+        );
+        assert.equal(usd.net_new_arr_cents, usd.ending_arr_cents - usd.beginning_arr_cents);
+        assert.equal(usd.ndr_bps, 10_000);
+
+        assert.equal(jpy.beginning_arr_cents, 1_200_000);
+        assert.equal(jpy.expansion_arr_cents, 300_000);
+        assert.equal(jpy.ending_arr_cents, 1_500_000);
+        assert.equal(jpy.ndr_bps, 12_500);
+        assert.equal(jpy.grr_bps, 10_000);
+
+        return 'USD exact waterfall ($200k->$250k, 100% NDR), JPY isolated (¥1.2M->¥1.5M, 125% NDR/100% GRR), quote write-through=$2,400 ARR (+$2,500 one-time)';
+      } finally {
+        await j64Srv.close();
+        activeExtraServers.delete(j64Srv);
       }
     });
 

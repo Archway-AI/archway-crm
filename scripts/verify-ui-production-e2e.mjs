@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 /**
- * Production-backed 14-Flow Headless Chromium E2E Release Gate for Archway CRM.
+ * Production-backed 15-Flow Headless Chromium E2E Release Gate for Archway CRM.
  *
- * Boots a real isolated PostgreSQL 18 database (all 38 migrations + least-privilege
+ * Boots a real isolated PostgreSQL 18 database (all 41 migrations + least-privilege
  * NOSUPERUSER NOBYPASSRLS role with FORCE ROW LEVEL SECURITY), a real loopback HTTP
  * crm-api server, a local loopback Apollo stub server, a real production Next.js
  * `apps/app` server with `CRM_API_URL` configured (ZERO preview/sample mode fallback),
  * AND a real compiled Astro `apps/portals` server (`dist/server/entry.mjs`). Drives
- * 14 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
+ * 15 real operator + buyer end-to-end flows (including Flow 12 continuous golden-path
  * founder lineage from empty org through CSV import, deal, quote, warrant approval,
  * Astro buyer signature, won deal, forecast, and logical pg_dump/psql restore
  * reconciliation, Flow 13 JPY buyer-room deal protection, mixed SaaS annual+setup
- * Astro portal billing labels, and Ask stage_move approval in /today, plus Flow 14
+ * Astro portal billing labels, and Ask stage_move approval in /today, Flow 14
  * multi-page Ask pipeline accuracy, mixed JPY/USD artifact rendering, and canonical
- * SaaS ARR / one-time deal separation in live UI) through headless
+ * SaaS ARR / one-time deal separation in live UI, and Flow 15 Wave 12-13 UI:
+ * canonical Subscriptions & Cohort NDR on /reports, global ? Radix keyboard
+ * shortcuts modal, Migration Studio v2 & Merge History drawer on /directory/company,
+ * and historical mailbox backfill + reply-routing self-test on /governance?section=mailboxes)
+ * through headless
  * Chromium via portable Apache-2.0 `playwright-core` (default) with optional
  * `gstack/browse` fallback.
  *
@@ -172,6 +176,7 @@ const ORG_ID = `org_uiprod_${SUFFIX}`;
 const GOLDEN_ORG_ID = `org_uiprod_golden_${SUFFIX}`;
 const R8_ORG_ID = `org_uiprod_r8_${SUFFIX}`;
 const R9_ORG_ID = `org_uiprod_r9_${SUFFIX}`;
+const W13_ORG_ID = `org_uiprod_w13_${SUFFIX}`;
 const STATIC_TOKEN = `uiprod_static_${randomBytes(24).toString('hex')}`;
 const STANDALONE_AUTH_SECRET = `uiprod_auth_${randomBytes(24).toString('hex')}`;
 const SESSION_SECRET = `uiprod_sess_${randomBytes(24).toString('hex')}`;
@@ -472,6 +477,10 @@ async function runB(...args) {
       await page.locator(String(rest[0])).first().click({ timeout: 15000 });
       return '';
     }
+    case 'press': {
+      await page.keyboard.press(String(rest[0] ?? ''));
+      return '';
+    }
     case 'js': {
       const val = await page.evaluate(String(rest[0] ?? ''));
       return val === undefined || val === null ? '' : String(val).trim();
@@ -692,6 +701,7 @@ async function main() {
   let goldenApiServer;
   let r8ApiServer;
   let r9ApiServer;
+  let w13ApiServer;
   let apolloStub;
   let nextChild;
   let portalsChild;
@@ -700,6 +710,7 @@ async function main() {
   let r8NextChild;
   let r8PortalsChild;
   let r9NextChild;
+  let w13NextChild;
   let activeRestoreDbName = null;
   let activeRestoreDumpFile = null;
   let cleanupPromise = null;
@@ -725,6 +736,12 @@ async function main() {
       } else if (browserSessionStarted) {
         await runB('goto', 'about:blank').catch(() => {});
         await runB('closetab').catch(() => {});
+      }
+      await killChildCleanly(w13NextChild);
+      w13NextChild = undefined;
+      if (w13ApiServer) {
+        await new Promise((resolve) => w13ApiServer.close(() => resolve()));
+        w13ApiServer = undefined;
       }
       await killChildCleanly(r9NextChild);
       r9NextChild = undefined;
@@ -3675,6 +3692,335 @@ async function main() {
           if (r9ApiServer) {
             await new Promise((resolve) => r9ApiServer.close(() => resolve()));
             r9ApiServer = undefined;
+          }
+        }
+      },
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 15: Live Wave 12-13 UI: Subscriptions & Cohort NDR (/reports),
+    // Keyboard Shortcuts Modal / Migration Studio v2 / Merge History (/directory/company),
+    // and Mailbox Backfill + Reply-Routing Self-Test (/governance?section=mailboxes)
+    // -------------------------------------------------------------------------
+    await runStep(
+      15,
+      'Wave 12-13 live UI: Subscriptions & Cohort NDR, ? shortcuts modal, Migration Studio v2, Merge History & Mailbox Backfill/Routing',
+      async () => {
+        const w13Boot = await bootstrapWorkspace(appPool, {
+          orgId: W13_ORG_ID,
+          env: { CRM_SEED_DEMO_RECORDS: '0' },
+        });
+        assert.equal(w13Boot.ok, true);
+        assert.equal(w13Boot.seededDemoRecords, false);
+
+        const w13StaticToken = `uiprod_w13_static_${randomBytes(24).toString('hex')}`;
+        const w13AuthSecret = `uiprod_w13_auth_${randomBytes(24).toString('hex')}`;
+        const w13SessionSecret = `uiprod_w13_sess_${randomBytes(24).toString('hex')}`;
+        const w13AdminEmail = 'founder@w13-flow15.test';
+        const w13AdminPassword = 'WaveThirteenFlow15!Strong';
+        const w13AppPort = await findFreePort();
+        const w13AppBaseUrl = `http://127.0.0.1:${w13AppPort}`;
+        const w13ApiStatusLog = [];
+
+        let w13ApiFetch = null;
+        w13ApiServer = http.createServer(
+          getRequestListener(async (request, env) => {
+            if (!w13ApiFetch) return new Response('Initializing', { status: 503 });
+            const res = await w13ApiFetch(request, env);
+            const u = new URL(request.url);
+            w13ApiStatusLog.push({ method: request.method, path: u.pathname, status: res.status });
+            return res;
+          }),
+        );
+        await new Promise((resolve, reject) => {
+          w13ApiServer.once('error', reject);
+          w13ApiServer.listen(0, '127.0.0.1', resolve);
+        });
+        const w13ApiAddr = w13ApiServer.address();
+        if (!w13ApiAddr || typeof w13ApiAddr === 'string') {
+          throw new Error('Failed to bind Flow 15 crm-api loopback port');
+        }
+        const w13ApiBaseUrl = `http://127.0.0.1:${w13ApiAddr.port}`;
+
+        const w13Repo = new CrmRepository(appPool);
+        const w13Mail = createStubMailTransport();
+        const { app: w13App } = createCrmApp({
+          repo: w13Repo,
+          mail: w13Mail,
+          events: new ConnectionsEventEmitter(),
+          mailFrom: 'quotes@w13-flow15.test',
+          replyToDomain: 'inbound.w13-flow15.test',
+          replySigningSecret: 'w13_flow15_reply_secret_32_bytes_min',
+          portalSigningSecret: 'w13_flow15_portal_secret_32_bytes_min',
+          standaloneAuthSecret: w13AuthSecret,
+          publicBaseUrl: w13ApiBaseUrl,
+          portalsBaseUrl: w13AppBaseUrl,
+          appBaseUrl: w13AppBaseUrl,
+          auth: {
+            standaloneToken: w13StaticToken,
+            defaultOrgId: W13_ORG_ID,
+          },
+        });
+        w13ApiFetch = w13App.fetch;
+
+        const w13ApiCall = async (method, apiPath, { body, bearer = w13StaticToken, unauth = false } = {}) => {
+          const headers = { 'x-archway-org-id': W13_ORG_ID };
+          if (!unauth) {
+            if (bearer) headers.authorization = `Bearer ${bearer}`;
+            if (bearer === w13StaticToken) {
+              headers['x-archway-actor-id'] = 'w13_flow15_admin';
+              headers['x-archway-role'] = 'admin';
+            }
+          }
+          if (body !== undefined) headers['content-type'] = 'application/json';
+          const res = await fetch(`${w13ApiBaseUrl}${apiPath}`, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          const json = await res.json().catch(() => null);
+          return { status: res.status, json };
+        };
+
+        try {
+          const w13Setup = await w13ApiCall('POST', '/v1/auth/standalone/setup', {
+            unauth: true,
+            body: {
+              email: w13AdminEmail,
+              display_name: 'Wave 13 Founder',
+              password: w13AdminPassword,
+            },
+          });
+          assert.equal(w13Setup.status, 201, JSON.stringify(w13Setup.json));
+          w13ApiStatusLog.length = 0;
+
+          // Seed live companies, canonical subscription + expansion revision (for /reports Subscriptions & Cohort NDR),
+          // 1 reversible company merge (for Merge History drawer), and 1 active Gmail mailbox (for Backfill + Reply-Routing card).
+          const alphaCo = (
+            await w13ApiCall('POST', '/v1/objects/company/records', {
+              body: { name: 'Alpha Flow15 Cloud', domain_norm: 'alpha-f15.test', currency: 'USD', arr_cents: 12_000_000 },
+            })
+          ).json.record;
+          const betaWinner = (
+            await w13ApiCall('POST', '/v1/objects/company/records', {
+              body: { name: 'Beta Flow15 Primary', domain_norm: 'beta-f15.test', currency: 'USD' },
+            })
+          ).json.record;
+          const betaLoser = (
+            await w13ApiCall('POST', '/v1/objects/company/records', {
+              body: { name: 'Beta Flow15 Duplicate', domain_norm: 'beta-dup-f15.test', currency: 'USD' },
+            })
+          ).json.record;
+
+          const subCreate = await w13ApiCall('POST', '/v1/subscriptions', {
+            body: {
+              company_id: alphaCo.id,
+              plan_name: 'Enterprise Annual Plan',
+              currency: 'USD',
+              billing_interval: 'annual',
+              status: 'active',
+              current_arr_cents: 12_000_000,
+              current_mrr_cents: 1_000_000,
+              started_on: '2026-01-01',
+              current_term_start: '2026-01-01',
+              current_term_end: '2027-01-01',
+            },
+          });
+          assert.equal(subCreate.status, 201, JSON.stringify(subCreate.json));
+          const subRev = await w13ApiCall('POST', `/v1/subscriptions/${subCreate.json.subscription.id}/revisions`, {
+            body: {
+              event_type: 'expansion',
+              effective_from: '2026-02-15',
+              currency: 'USD',
+              new_arr_cents: 15_000_000,
+              new_mrr_cents: 1_250_000,
+            },
+          });
+          assert.equal(subRev.status, 201, JSON.stringify(subRev.json));
+
+          const mergeSeed = await w13ApiCall('POST', '/v1/objects/company/merge', {
+            body: { winner_id: betaWinner.id, loser_id: betaLoser.id, reason: 'Flow 15 merge history fixture' },
+          });
+          assert.equal(mergeSeed.status, 200, JSON.stringify(mergeSeed.json));
+
+          const mbSeed = await w13ApiCall('POST', '/v1/mailboxes', {
+            body: {
+              email_address: 'founder@w13-flow15.test',
+              provider: 'gmail',
+              connect_binding_ref: 'env:W13_FLOW15_GMAIL',
+              privacy_tier: 'subject_and_metadata',
+              daily_send_cap: 50,
+            },
+          });
+          assert.equal(mbSeed.status, 201, JSON.stringify(mbSeed.json));
+
+          w13NextChild = spawn(
+            path.join(APP_DIR, 'node_modules/.bin/next'),
+            ['start', '-H', '127.0.0.1', '-p', String(w13AppPort)],
+            {
+              cwd: APP_DIR,
+              env: {
+                ...process.env,
+                NODE_ENV: 'production',
+                CRM_API_URL: w13ApiBaseUrl,
+                ARCHWAY_CRM_API_URL: w13ApiBaseUrl,
+                CRM_PUBLIC_API_URL: w13ApiBaseUrl,
+                CRM_APP_URL: w13AppBaseUrl,
+                ARCHWAY_CRM_ORG_ID: W13_ORG_ID,
+                ARCHWAY_CRM_SESSION_SECRET: w13SessionSecret,
+                ARCHWAY_PREVIEW_MODE: '0',
+                ARCHWAY_CRM_ALLOW_UNAUTHENTICATED_LOCAL: '0',
+                ARCHWAY_CONSOLE_URL: '',
+                ARCHWAY_CONSOLE_ISSUER: '',
+                ARCHWAY_CONSOLE_COOKIE_KEYS: '',
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          w13NextChild.stderr?.on('data', (chunk) => {
+            nextStderrLines.push(`[w13-next] ${chunk.toString('utf8')}`);
+          });
+          await waitForHttp(`${w13AppBaseUrl}/api/health`, 25000);
+
+          await runB('console', '--clear');
+          await runB('network', '--clear');
+
+          // Sign into Flow 15 isolated workspace
+          await runB('goto', `${w13AppBaseUrl}/sign-in`);
+          await waitForJs(
+            `Boolean(document.querySelector('input[name="email"]:not([disabled])') && document.body.innerText.includes('Sign in to CRM'))`,
+            'Flow 15 /sign-in ready',
+          );
+          await runB('fill', 'input[name="email"]', w13AdminEmail);
+          await runB('fill', 'input[name="password"]', w13AdminPassword);
+          await runB('click', 'button[type="submit"]');
+          await waitForJs(`location.pathname !== '/sign-in' && location.pathname.startsWith('/')`, 'Flow 15 login redirect');
+          await runB('wait', '--load');
+          await assertNoPreviewMode('w13-flow15');
+
+          // 1. /reports?tab=renewals -> canonical Subscriptions & Cohort NDR panel with live $150,000 ARR data
+          await runB('goto', `${w13AppBaseUrl}/reports?tab=renewals`);
+          await waitForJs(
+            `(() => {
+              const panel = document.querySelector('[data-testid="subscriptions-ndr-panel"]');
+              const t = panel?.innerText ?? '';
+              return Boolean(panel) &&
+                t.includes('Canonical SaaS ARR, Waterfall & Cohort NDR') &&
+                t.includes('$150,000') &&
+                t.includes('Alpha Flow15 Cloud');
+            })()`,
+            'Flow 15 /reports?tab=renewals renders live canonical Subscriptions & Cohort NDR data',
+            25000,
+          );
+          await snap('23-prod-w13-reports-subscriptions-ndr.png');
+
+          // 2. /directory/company -> ? opens Radix Keyboard Shortcuts modal with Directory + List Entries Grid, Escape closes
+          await runB('goto', `${w13AppBaseUrl}/directory/company`);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Alpha Flow15 Cloud') && Boolean(document.querySelector('button[aria-label="More"]'));
+            })()`,
+            'Flow 15 /directory/company hydrated with seeded records',
+            25000,
+          );
+          await runB('js', `(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); document.body.focus(); })()`);
+          await runB('press', '?');
+          await waitForJs(
+            `(() => {
+              const dlg = document.querySelector('[role="dialog"][aria-modal="true"]');
+              const t = dlg?.textContent ?? '';
+              return Boolean(dlg) &&
+                t.includes('Keyboard shortcuts') &&
+                t.includes('Directory') &&
+                t.includes('List Entries Grid');
+            })()`,
+            'Flow 15 ? opens Radix Keyboard Shortcuts modal with Directory and List Entries Grid sections',
+          );
+          await snap('24-prod-w13-keyboard-shortcuts-modal.png');
+          await runB('press', 'Escape');
+          await waitForJs(
+            `!document.querySelector('[role="dialog"][aria-modal="true"]')`,
+            'Flow 15 Escape closes Radix Keyboard Shortcuts modal cleanly',
+          );
+
+          // 3. Merge History drawer on /directory/company shows live reversible merge entry
+          await runB('click', 'button[aria-label="More"]');
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Merge History / Undo')))`,
+            'Flow 15 More menu exposes Merge History / Undo',
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Merge History / Undo'));
+              if (!btn) throw new Error('Merge History / Undo button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Merge history & undo') && t.includes('Beta Flow15 Primary');
+            })()`,
+            'Flow 15 Merge History drawer renders live applied company merge',
+          );
+          await snap('25-prod-w13-merge-history-drawer.png');
+
+          // 4. /directory/company?task=import -> Import dialog + Migration Studio v2 dialog
+          await runB('goto', `${w13AppBaseUrl}/directory/company?task=import`);
+          await waitForJs(
+            `Boolean([...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Open Migration Studio')))`,
+            'Flow 15 ?task=import opens Import dialog with Open Migration Studio action',
+            20000,
+          );
+          await runB(
+            'js',
+            `(() => {
+              const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Open Migration Studio'));
+              if (!btn) throw new Error('Open Migration Studio button not found');
+              btn.click();
+            })()`,
+          );
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Migration Studio') && t.includes('Multi-Entity Incumbent Importer');
+            })()`,
+            'Flow 15 Migration Studio v2 dialog opens cleanly from ?task=import',
+          );
+          await snap('26-prod-w13-migration-studio-v2.png');
+
+          // 5. /governance?section=mailboxes -> Historical backfill window & Test Reply Routing controls
+          await runB('goto', `${w13AppBaseUrl}/governance?section=mailboxes`);
+          await waitForJs(
+            `(() => {
+              const t = document.body?.innerText ?? '';
+              return t.includes('Historical backfill & reply-routing check') &&
+                t.includes('Historical backfill window') &&
+                t.includes('Start 90d backfill') &&
+                t.includes('Test Reply Routing');
+            })()`,
+            'Flow 15 /governance?section=mailboxes renders backfill and reply-routing self-test controls',
+            25000,
+          );
+          await snap('27-prod-w13-governance-mailbox-backfill-routing.png');
+
+          const w13Console = stripUntrustedEnvelope(await runB('console', '--errors'));
+          assert.ok(
+            !w13Console || w13Console.includes('(no console errors)'),
+            `Unexpected browser console errors in Flow 15:\n${w13Console}`,
+          );
+          const w13Unexpected5xx = w13ApiStatusLog.filter((e) => e.status >= 500);
+          assert.deepEqual(w13Unexpected5xx, [], `Unexpected Flow 15 crm-api 5xx: ${JSON.stringify(w13Unexpected5xx)}`);
+
+          return '/reports Subscriptions & Cohort NDR ($150k), ? Radix shortcuts modal + Esc, Merge History drawer, Migration Studio v2, and /governance?section=mailboxes backfill & reply-routing controls verified (0 console/5xx)';
+        } finally {
+          await killChildCleanly(w13NextChild);
+          w13NextChild = undefined;
+          if (w13ApiServer) {
+            await new Promise((resolve) => w13ApiServer.close(() => resolve()));
+            w13ApiServer = undefined;
           }
         }
       },
