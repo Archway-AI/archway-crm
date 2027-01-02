@@ -91,12 +91,7 @@ services:
         case "$$CRM_APP_PASSWORD" in
           ""|*[!A-Za-z0-9._~-]*) echo "CRM_APP_PASSWORD must use URL-safe characters [A-Za-z0-9._~-]+ (e.g. openssl rand -hex 24)" >&2; exit 1 ;;
         esac
-        SEED_FLAG="$$(printf '%s' "$$CRM_SEED_DEMO_RECORDS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-        case "$$SEED_FLAG" in
-          ""|0|false) SEED_DEMO="0" ;;
-          1|true) SEED_DEMO="1" ;;
-          *) echo "CRM_SEED_DEMO_RECORDS must be '0', '1', 'false', or 'true'" >&2; exit 1 ;;
-        esac
+        SEED_DEMO="$$(node --input-type=module -e "import { parseSeedDemoRecordsFlag } from './packages/db/dist/seed.js'; process.stdout.write(parseSeedDemoRecordsFlag(process.env.CRM_SEED_DEMO_RECORDS) ? '1' : '0')")"
         DATABASE_URL="postgres://crm_admin:$$POSTGRES_ADMIN_PASSWORD@postgres:5432/archway_crm" node packages/cli/dist/index.js migrate
         if [ "$$SEED_DEMO" = "1" ]; then
           DATABASE_URL="postgres://crm_app:$$CRM_APP_PASSWORD@postgres:5432/archway_crm" node packages/cli/dist/index.js seed --org "$$ARCHWAY_CRM_ORG_ID"
@@ -144,7 +139,7 @@ services:
       MICROSOFT_OAUTH_CLIENT_SECRET: ${MICROSOFT_OAUTH_CLIENT_SECRET:-}
       ARCHWAY_CONNECTIONS_URL: ${ARCHWAY_CONNECTIONS_URL:-}
       ARCHWAY_CONNECTIONS_WEBHOOK_SECRET: ${ARCHWAY_CONNECTIONS_WEBHOOK_SECRET:-}
-      CRM_DISABLE_AUTOMATED_OUTBOUND: ${CRM_DISABLE_AUTOMATED_OUTBOUND:-0}
+      CRM_DISABLE_AUTOMATED_OUTBOUND: ${CRM_DISABLE_AUTOMATED_OUTBOUND:-1}
       CRM_PUBLIC_BASE_URL: ${CRM_PUBLIC_BASE_URL:-${CRM_PUBLIC_API_URL:-http://127.0.0.1:4201}}
       CRM_PORTALS_URL: ${CRM_PORTALS_URL:-${PORTALS_URL:-http://127.0.0.1:4321}}
       PORTALS_URL: ${CRM_PORTALS_URL:-${PORTALS_URL:-http://127.0.0.1:4321}}
@@ -190,7 +185,7 @@ services:
       DATABASE_URL: postgres://crm_app:${CRM_APP_PASSWORD:?set CRM_APP_PASSWORD}@postgres:5432/archway_crm
       CRM_VAULT_MASTER_KEY: ${CRM_VAULT_MASTER_KEY:-}
       ARCHWAY_ACTION_LEDGER_API_KEY: ${ARCHWAY_ACTION_LEDGER_API_KEY:-}
-      CRM_DISABLE_AUTOMATED_OUTBOUND: ${CRM_DISABLE_AUTOMATED_OUTBOUND:-0}
+      CRM_DISABLE_AUTOMATED_OUTBOUND: ${CRM_DISABLE_AUTOMATED_OUTBOUND:-1}
       CRM_PUBLIC_BASE_URL: ${CRM_PUBLIC_BASE_URL:-${CRM_PUBLIC_API_URL:-http://127.0.0.1:4201}}
       CRM_PORTALS_URL: ${CRM_PORTALS_URL:-${PORTALS_URL:-http://127.0.0.1:4321}}
       PORTALS_URL: ${CRM_PORTALS_URL:-${PORTALS_URL:-http://127.0.0.1:4321}}

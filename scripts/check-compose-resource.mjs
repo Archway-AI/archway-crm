@@ -50,6 +50,13 @@ for (const composeFile of composeFiles) {
       for (const svc of ['crm-api', 'crm-worker', 'crm-app', 'crm-portals']) {
         assert.equal(services[svc]?.image, `ghcr.io/archway-ai/${svc}:2.7.0`, `${composeFile}:${svc} image`);
       }
+      for (const svc of ['crm-api', 'crm-worker']) {
+        assert.equal(
+          services[svc]?.environment?.CRM_DISABLE_AUTOMATED_OUTBOUND,
+          '1',
+          `${composeFile}:${svc} should default CRM_DISABLE_AUTOMATED_OUTBOUND to 1`,
+        );
+      }
     }
   }
 }
