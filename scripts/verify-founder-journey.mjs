@@ -13,7 +13,7 @@
  * P0/P1 browser CSV identity & currency preservation, secondary-email opt-out
  * enforcement, Apollo confidence, quote pricing parity, atomic chunked imports,
  * SES uncertain initial quote delivery, terminal quote guards, won_at UTC
- * anchoring, MCP 2025-06-18 object structuredContent & 94/94 Zod provenance,
+ * anchoring, MCP 2025-06-18 object structuredContent & 104/104 Zod provenance,
  * SDK cursor pagination, and strict OpenAPI contracts, 53-56 Astra Round 8
  * P0/P1 buyer-room deal protection, unified SaaS billing intervals, typed Ask
  * proposal execution & exactly-once receipts, reliable inbound opt-out &
@@ -10616,9 +10616,9 @@ async function main() {
     });
 
     // -------------------------------------------------------------------------
-    // Journey 52: R7 P1-2 + P1-4 MCP 2025-06-18 Object structuredContent, 94/94 Zod Provenance, SDK Cursor & Strict OpenAPI
+    // Journey 52: R7 P1-2 + P1-4 MCP 2025-06-18 Object structuredContent, 104/104 Zod Provenance, SDK Cursor & Strict OpenAPI
     // -------------------------------------------------------------------------
-    await runJourney(52, 'R7 P1-2 + P1-4 MCP object structuredContent, 94/94 Zod provenance, SDK iterateRecords & OpenAPI', async () => {
+    await runJourney(52, 'R7 P1-2 + P1-4 MCP object structuredContent, 104/104 Zod provenance, SDK iterateRecords & OpenAPI', async () => {
       const j52Org = `org_j52_${SUFFIX}`;
       await bootstrapWorkspace(appPool, { orgId: j52Org, env: { CRM_SEED_DEMO_RECORDS: '0' } });
       const j52Repo = new CrmRepository(appPool);
@@ -10631,8 +10631,8 @@ async function main() {
       const j52Http = createHttpCaller(j52Srv.baseUrl);
 
       try {
-        // 1. P1-2a: Verify 94/94 MCP tools carry Zod provenance (isZodDerivedMcpInputSchema)
-        assert.equal(CRM_MCP_TOOLS.length, 94, `Expected 94 MCP tools, got ${CRM_MCP_TOOLS.length}`);
+        // 1. P1-2a: Verify 104/104 MCP tools carry Zod provenance (isZodDerivedMcpInputSchema)
+        assert.equal(CRM_MCP_TOOLS.length, 104, `Expected 104 MCP tools, got ${CRM_MCP_TOOLS.length}`);
         for (const tool of CRM_MCP_TOOLS) {
           assert.equal(
             isZodDerivedMcpInputSchema(tool.inputSchema),
@@ -10888,7 +10888,7 @@ async function main() {
         assert.equal(notFoundRes.status, 404);
         validateStrict(getRespSchema('GET', '/v1/objects/{slug}/records/{id}', 404), notFoundRes.json, 'GET 404 ErrorEnvelope');
 
-        return `94/94 Zod MCP provenance, object structuredContent (history+memories), SDK iterateRecords (7 rows/${sdkPageCalls} pages), scoped web-funnel=null+OpenAPI valid`;
+        return `104/104 Zod MCP provenance, object structuredContent (history+memories), SDK iterateRecords (7 rows/${sdkPageCalls} pages), scoped web-funnel=null+OpenAPI valid`;
       } finally {
         await j52Srv.close();
         activeExtraServers.delete(j52Srv);

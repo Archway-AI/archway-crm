@@ -7,11 +7,14 @@ import {
   createPipelineStageRequestSchema,
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
+  createSubscriptionRequestSchema,
   deletePipelineRequestSchema,
   deletePipelineStageRequestSchema,
   enrichRecordRequestSchema,
   enrichmentPolicyUpsertSchema,
   mergeRecordsRequestSchema,
+  mergeSnapshotStatusSchema,
+  migrationV2JobStatusSchema,
   publicTrackerIngestSchema,
   quoteLineItemInputSchema,
   replacePipelineStagesRequestSchema,
@@ -19,8 +22,11 @@ import {
   simulateActionRequestSchema,
   slugSchema,
   ssoProviderUpsertSchema,
+  subscriptionStatusSchema,
   teamUpsertSchema,
   territoryRuleUpsertSchema,
+  undoRecordMergeRequestSchema,
+  updateListSchemaRequestSchema,
   updatePipelineRequestSchema,
   updatePipelineStageRequestSchema,
   upsertEmailTemplateSchema,
@@ -678,7 +684,7 @@ const SEQUENCE_STEP_ZOD = mcpZ.object({
 
 /**
  * Runtime Zod definitions for all MCP tools that do not already map 1:1 to a single
- * `@archwayai/crm-contracts` request schema, ensuring 94/94 MCP tools derive their
+ * `@archwayai/crm-contracts` request schema, ensuring 104/104 MCP tools derive their
  * `inputSchema` via `zodToMcpInputSchema(...)`.
  */
 export const MCP_TOOL_ZOD_SCHEMAS: Record<string, ZodSchemaLike> = {
@@ -1198,4 +1204,73 @@ export const MCP_TOOL_ZOD_SCHEMAS: Record<string, ZodSchemaLike> = {
       ...unwrapZodObjectShape(deletePipelineStageRequestSchema),
     }),
   ]),
+
+  // Wave 12 tools unified onto runtime Zod schemas (104/104 Zod provenance).
+  crm_get_pipeline_stage_deals: mcpZ.object({
+    pipeline_slug: slugSchema.describe('Pipeline slug.'),
+    stage_slug: slugSchema.describe('Stage slug within pipeline_slug.'),
+    limit: mcpZ.number().int().min(1).max(200).optional(),
+    cursor: mcpZ.string().max(1024).optional(),
+    sort: mcpZ.enum(['amount_desc', 'updated_desc']).optional(),
+    owner_id: mcpZ.string().max(160).optional(),
+    q: mcpZ.string().max(200).optional(),
+    rotting_only: mcpZ.boolean().optional(),
+  }),
+  crm_get_saas_metrics: mcpZ.object({
+    start_date: mcpZ
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .describe('Start date (YYYY-MM-DD, defaults to current fiscal quarter start).')
+      .optional(),
+    end_date: mcpZ
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .describe('End date (YYYY-MM-DD, defaults to today UTC).')
+      .optional(),
+    cohort_grain: mcpZ.enum(['month', 'quarter']).optional(),
+    currency: mcpZ
+      .string()
+      .regex(/^[A-Z]{3}$/)
+      .describe('Optional 3-letter uppercase ISO-4217 target currency code.')
+      .optional(),
+  }),
+  crm_list_subscriptions: mcpZ.object({
+    company_id: mcpZ.string().uuid().optional(),
+    status: subscriptionStatusSchema.optional(),
+    currency: mcpZ
+      .string()
+      .regex(/^[A-Z]{3}$/)
+      .optional(),
+    renewing_within_days: mcpZ.number().int().min(0).max(3650).optional(),
+    limit: mcpZ.number().int().min(1).max(200).optional(),
+    cursor: mcpZ.string().max(1024).optional(),
+  }),
+  crm_create_subscription: mcpZ.object({
+    ...unwrapZodObjectShape(createSubscriptionRequestSchema),
+    warrant_token: PIPELINE_WARRANT_TOKEN_OPT_ZOD,
+  }),
+  crm_list_record_merges: mcpZ.object({
+    object_slug: slugSchema.optional(),
+    record_id: mcpZ.string().uuid().optional(),
+    status: mergeSnapshotStatusSchema.optional(),
+    limit: mcpZ.number().int().min(1).max(100).optional(),
+  }),
+  crm_undo_record_merge: mcpZ.object({
+    merge_id: mcpZ.string().uuid().describe('UUID of the reversible merge snapshot to undo.'),
+    ...unwrapZodObjectShape(undoRecordMergeRequestSchema),
+  }),
+  crm_update_list_attributes: mcpZ.object({
+    slug: slugSchema.describe('Curated list slug.'),
+    ...unwrapZodObjectShape(updateListSchemaRequestSchema),
+  }),
+  crm_list_migration_jobs: mcpZ.object({
+    status: migrationV2JobStatusSchema.optional(),
+    limit: mcpZ.number().int().min(1).max(100).optional(),
+  }),
+  crm_get_migration_reconciliation: mcpZ.object({
+    job_id: mcpZ.string().uuid().describe('UUID of the Migration v2 job.'),
+  }),
+  crm_get_mailbox_reply_routing_status: mcpZ.object({
+    mailbox_id: mcpZ.string().uuid().describe('UUID of the connected rep mailbox.'),
+  }),
 };

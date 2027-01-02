@@ -311,6 +311,264 @@ PYTHON_METHOD_CALLS: Dict[str, Callable[[ArchwayCrmClient], Any]] = {
     "update_portal_branding": lambda c: c.update_portal_branding({"accent_color": "#111111"}),
     "get_gtm_scoring_policy": lambda c: c.get_gtm_scoring_policy(),
     "update_gtm_scoring_policy": lambda c: c.update_gtm_scoring_policy({"tier1_min_score": 75}),
+
+    # Wave12Mixin
+    "get_pipeline_stage_deals": lambda c: c.get_pipeline_stage_deals("new_business", "discovery", limit=25, sort="amount_desc"),
+    "list_record_merges": lambda c: c.list_record_merges(object_slug="company", status="applied", limit=20),
+    "undo_record_merge": lambda c: c.undo_record_merge("merge_1", reason="incorrect match", force=False),
+    "list_lists": lambda c: c.list_lists(),
+    "get_list": lambda c: c.get_list("vip_accounts"),
+    "update_list_attributes": lambda c: c.update_list_attributes(
+        "vip_accounts", [{"slug": "tier", "label": "Tier", "type": "text"}], name="VIP Accounts"
+    ),
+    "list_list_entries": lambda c: c.list_list_entries("vip_accounts", sort_by="score", sort_dir="desc"),
+    "upsert_list_entry": lambda c: c.upsert_list_entry("vip_accounts", "co_1", entry_values={"tier": "gold"}),
+    "patch_list_entry_values": lambda c: c.patch_list_entry_values("vip_accounts", "co_1", {"tier": "platinum"}, mode="merge"),
+    "delete_list_entry": lambda c: c.delete_list_entry("vip_accounts", "co_1"),
+    "list_migration_jobs": lambda c: c.list_migration_jobs(status="completed", limit=10),
+    "create_migration_job": lambda c: c.create_migration_job("hubspot", options={"default_pipeline_slug": "sales"}),
+    "get_migration_job": lambda c: c.get_migration_job("job_1"),
+    "upload_migration_chunk": lambda c: c.upload_migration_chunk(
+        "job_1",
+        {
+            "entity_type": "company",
+            "chunk_index": 0,
+            "file_sha256": "a" * 64,
+            "row_start": 1,
+            "row_count": 1,
+            "payload_csv": "name,domain\nAcme,acme.test\n",
+        },
+    ),
+    "plan_migration_job": lambda c: c.plan_migration_job("job_1", {"preserve_custom_schema": True}),
+    "commit_migration_job": lambda c: c.commit_migration_job(
+        "job_1", chunk_limit=50, expected_plan_sha256="b" * 64
+    ),
+    "get_migration_reconciliation": lambda c: c.get_migration_reconciliation("job_1", format="json"),
+    "rollback_migration_job": lambda c: c.rollback_migration_job("job_1", dry_run=True, reason="revert"),
+    "get_saas_metrics": lambda c: c.get_saas_metrics(
+        start_date="2026-01-01", end_date="2026-12-31", cohort_grain="quarter", currency="USD"
+    ),
+    "list_subscriptions": lambda c: c.list_subscriptions(status="active", currency="USD", limit=20),
+    "create_subscription": lambda c: c.create_subscription(
+        {
+            "company_id": "co_1",
+            "plan_name": "Enterprise Annual",
+            "currency": "USD",
+            "billing_interval": "annual",
+            "current_arr_cents": 1200000,
+            "current_mrr_cents": 100000,
+            "started_on": "2026-01-01",
+            "current_term_start": "2026-01-01",
+            "current_term_end": "2026-12-31",
+        }
+    ),
+    "get_subscription": lambda c: c.get_subscription("sub_1"),
+    "create_subscription_revision": lambda c: c.create_subscription_revision(
+        "sub_1",
+        {
+            "event_type": "expansion",
+            "effective_from": "2026-06-01",
+            "currency": "USD",
+            "new_arr_cents": 1800000,
+            "new_mrr_cents": 150000,
+        },
+    ),
+    "verify_mailbox_reply_routing": lambda c: c.verify_mailbox_reply_routing("mb_1", ttl_minutes=15),
+    "get_mailbox_reply_routing_status": lambda c: c.get_mailbox_reply_routing_status("mb_1"),
+    "start_mailbox_backfill": lambda c: c.start_mailbox_backfill("mb_1", 90, max_messages=500),
+    "get_mailbox_backfill_status": lambda c: c.get_mailbox_backfill_status("mb_1"),
+    "pause_mailbox_backfill": lambda c: c.pause_mailbox_backfill("mb_1", "bf_1"),
+    "resume_mailbox_backfill": lambda c: c.resume_mailbox_backfill("mb_1", "bf_1"),
+    "cancel_mailbox_backfill": lambda c: c.cancel_mailbox_backfill("mb_1", "bf_1"),
+
+    # PlatformExtendedMixin
+    "get_auth_me": lambda c: c.get_auth_me(),
+    "list_standalone_users": lambda c: c.list_standalone_users(),
+    "create_standalone_user": lambda c: c.create_standalone_user({"email": "rep@acme.test", "name": "Rep", "role": "rep"}),
+    "list_pending_warrants": lambda c: c.list_pending_warrants(status="pending", limit=20),
+    "get_warrant": lambda c: c.get_warrant("act_1"),
+    "approve_warrant": lambda c: c.approve_warrant("act_1"),
+    "reject_warrant": lambda c: c.reject_warrant("act_1", reason="not ready"),
+    "get_config": lambda c: c.get_config(),
+    "put_config": lambda c: c.put_config({"dryRun": True, "pack": {}}),
+    "get_today_briefing": lambda c: c.get_today_briefing(),
+    "get_metadata": lambda c: c.get_metadata(),
+    "get_pipeline_board": lambda c: c.get_pipeline_board(stage_limit=25, sort="amount_desc"),
+    "get_pipeline_board_by_slug": lambda c: c.get_pipeline_board_by_slug("new_business", stage_limit=25),
+    "request_deal_stage_approval": lambda c: c.request_deal_stage_approval("deal_1", {"target_stage_slug": "closed_won"}),
+    "upsert_record": lambda c: c.upsert_record("company", "domain", "acme.test", {"name": "Acme"}),
+    "batch_upsert_records": lambda c: c.batch_upsert_records("company", {"unique_field": "domain", "records": [{"name": "Acme"}]}),
+    "get_record_history": lambda c: c.get_record_history("deal", "deal_1", field="stage_slug"),
+    "compose_record_email": lambda c: c.compose_record_email("deal", "deal_1", {"to": "buyer@acme.test", "subject": "Hi", "text": "Hello"}),
+    "list_record_documents": lambda c: c.list_record_documents("deal", "deal_1"),
+    "attach_record_document": lambda c: c.attach_record_document("deal", "deal_1", {"title": "MSA", "doc_kind": "msa", "storage_ref": "s3://doc"}),
+    "enrich_record": lambda c: c.enrich_record("company", "co_1", {"domain": "acme.test", "apply_fields": False}),
+    "execute_composite": lambda c: c.execute_composite({"operations": []}),
+    "create_record_link": lambda c: c.create_record_link({"from_object": "person", "from_id": "p1", "to_object": "deal", "to_id": "d1"}),
+    "delete_record_link": lambda c: c.delete_record_link("lnk_1"),
+    "create_activity": lambda c: c.create_activity({"object_slug": "deal", "record_id": "deal_1", "kind": "note", "summary": "Called"}),
+    "create_task": lambda c: c.create_task({"title": "Follow up", "object_slug": "deal", "record_id": "deal_1"}),
+    "update_task": lambda c: c.update_task("task_1", {"status": "done"}),
+    "run_bulk_job": lambda c: c.run_bulk_job({"object_slug": "deal", "operations": []}),
+    "import_csv": lambda c: c.import_csv({"object_slug": "company", "csv_text": "name\nAcme\n", "dry_run": True}),
+    "import_csv_chunked": lambda c: c.import_csv_chunked({"object_slug": "company", "chunk_index": 0, "csv_text": "name\nAcme\n", "file_sha256": "b" * 64}),
+    "list_csv_import_manifests": lambda c: c.list_csv_import_manifests(object_slug="company", limit=10),
+    "rollback_csv_import_manifest": lambda c: c.rollback_csv_import_manifest("man_1", {"dry_run": True}),
+    "import_migrate": lambda c: c.import_migrate({"source": "hubspot", "dry_run": True}),
+    "route_inbound_lead": lambda c: c.route_inbound_lead({"email": "lead@acme.test", "company_name": "Acme"}),
+    "create_quote": lambda c: c.create_quote("deal_1", {"title": "Quote v1", "currency": "USD", "line_items": []}),
+    "decide_quote": lambda c: c.decide_quote("quote_1", {"decision": "approve"}),
+    "issue_quote": lambda c: c.issue_quote("quote_1", {"recipient_email": "buyer@acme.test"}),
+    "list_quote_signers": lambda c: c.list_quote_signers("quote_1"),
+    "update_deal_milestone": lambda c: c.update_deal_milestone("deal_1", "ms_1", {"status": "completed"}),
+    "list_products": lambda c: c.list_products(),
+    "create_product": lambda c: c.create_product({"sku": "PLAT-ANNUAL", "name": "Platform Annual", "unit_price_cents": 100000}),
+    "list_price_books": lambda c: c.list_price_books(),
+    "create_price_book": lambda c: c.create_price_book({"slug": "std", "name": "Standard", "currency": "USD"}),
+    "preview_quote_price": lambda c: c.preview_quote_price({"items": [{"sku": "PLAT-ANNUAL", "quantity": 1}]}),
+    "list_fx_rates": lambda c: c.list_fx_rates(),
+    "upsert_fx_rate": lambda c: c.upsert_fx_rate({"from_currency": "EUR", "to_currency": "USD", "rate_micros": 1100000}),
+    "upsert_forecast_quota": lambda c: c.upsert_forecast_quota({"quarter": "2027-Q1", "target_cents": 50000000}),
+    "record_deal_attribution": lambda c: c.record_deal_attribution("deal_1", {"channel": "organic", "campaign": "launch"}),
+    "get_web_funnel_analytics": lambda c: c.get_web_funnel_analytics(),
+    "capture_pipeline_snapshot": lambda c: c.capture_pipeline_snapshot({"snapshot_date": "2027-01-01"}),
+    "get_pipeline_waterfall": lambda c: c.get_pipeline_waterfall({"from_date": "2026-12-01", "to_date": "2027-01-01"}),
+    "reorder_report_widgets": lambda c: c.reorder_report_widgets({"widget_slugs": ["w1"]}),
+    "preview_dashboard_digest": lambda c: c.preview_dashboard_digest("exec"),
+    "list_mailboxes": lambda c: c.list_mailboxes(),
+    "create_mailbox": lambda c: c.create_mailbox({"provider": "bcc", "email_address": "rep@acme.test"}),
+    "connect_imap_mailbox": lambda c: c.connect_imap_mailbox({"email_address": "rep@acme.test", "imap_host": "imap.acme.test"}),
+    "sync_mailbox": lambda c: c.sync_mailbox("mb_1"),
+    "send_mailbox_email": lambda c: c.send_mailbox_email("mb_1", {"to": "buyer@acme.test", "subject": "Hi", "text": "Hello"}),
+    "list_calendars": lambda c: c.list_calendars(),
+    "upsert_calendar": lambda c: c.upsert_calendar({"provider": "google", "timezone": "UTC"}),
+    "list_cadences": lambda c: c.list_cadences(),
+    "enroll_cadence": lambda c: c.enroll_cadence({"sequence_slug": "seq_1", "person_id": "p1"}),
+    "advance_cadence": lambda c: c.advance_cadence("cad_1"),
+    "list_starter_packs": lambda c: c.list_starter_packs(),
+    "apply_starter_pack": lambda c: c.apply_starter_pack("b2b_saas"),
+    "list_portal_tokens": lambda c: c.list_portal_tokens(kind="lead_form"),
+    "revoke_portal_token": lambda c: c.revoke_portal_token("pt_1"),
+    "compile_nl_filter": lambda c: c.compile_nl_filter({"object_slug": "deal", "query": "open deals over 50k"}),
+    "list_memories": lambda c: c.list_memories(object_slug="deal", record_id="deal_1", limit=10),
+    "create_memory": lambda c: c.create_memory({"object_slug": "deal", "record_id": "deal_1", "category": "objection", "summary": "Needs SOC2"}),
+    "search_apollo_prospects": lambda c: c.search_apollo_prospects({"q_organization_domains": ["acme.test"]}),
+    "enrich_apollo_prospects": lambda c: c.enrich_apollo_prospects({"confirm_credits": False, "people": []}),
+    "list_webhooks": lambda c: c.list_webhooks(),
+    "create_webhook": lambda c: c.create_webhook({"url": "https://hooks.acme.test/crm", "events": ["crm_deal_won"]}),
+    "update_webhook": lambda c: c.update_webhook("wh_1", {"enabled": False}),
+    "delete_webhook": lambda c: c.delete_webhook("wh_1"),
+    "list_webhook_deliveries": lambda c: c.list_webhook_deliveries(status="failed", limit=10),
+    "replay_webhook_delivery": lambda c: c.replay_webhook_delivery("del_1"),
+    "test_webhook": lambda c: c.test_webhook("wh_1"),
+    "list_slack_deliveries": lambda c: c.list_slack_deliveries(limit=10),
+    "list_worker_specs": lambda c: c.list_worker_specs(),
+    "run_rotting_sweep": lambda c: c.run_rotting_sweep({"dry_run": True}),
+    "get_delivery_health": lambda c: c.get_delivery_health(limit=20),
+    "resolve_cadence_dispatch": lambda c: c.resolve_cadence_dispatch("cad_1", 0, {"action": "release"}),
+    "retry_buyer_outbox_item": lambda c: c.retry_buyer_outbox_item("eff_1"),
+    "confirm_buyer_outbox_sent": lambda c: c.confirm_buyer_outbox_sent("eff_1", {"provider_message_id": "msg_1"}),
+    "confirm_quote_delivery_sent": lambda c: c.confirm_quote_delivery_sent("quote_1", {"provider_message_id": "msg_2"}),
+    "release_quote_delivery_for_retry": lambda c: c.release_quote_delivery_for_retry("quote_1", {"reason": "not sent"}),
+    "list_agent_principals": lambda c: c.list_agent_principals(),
+    "create_agent_principal": lambda c: c.create_agent_principal({"slug": "scout", "display_name": "Scout", "allowed_tools": []}),
+    "update_agent_principal": lambda c: c.update_agent_principal("ag_1", {"autonomy_rung": "human_approved"}),
+    "trigger_agent_kill_switch": lambda c: c.trigger_agent_kill_switch({"reason": "audit"}),
+    "classify_reply": lambda c: c.classify_reply({"from_email": "buyer@acme.test", "subject": "Re: Quote", "body_text": "Yes"}),
+    "ingest_transcript": lambda c: c.ingest_transcript({"deal_id": "deal_1", "transcript_text": "We like the annual plan"}),
+    "get_agent_brief": lambda c: c.get_agent_brief("deal", "deal_1"),
+    "infer_magic_fields": lambda c: c.infer_magic_fields("deal", "deal_1"),
+    "list_agent_proposals": lambda c: c.list_agent_proposals(status="pending", limit=20),
+    "decide_agent_proposal": lambda c: c.decide_agent_proposal("prop_1", {"decision": "approve"}),
+    "run_agent_eval_suite": lambda c: c.run_agent_eval_suite({"mode": "deterministic"}),
+    "get_backfill_job": lambda c: c.get_backfill_job("job_1"),
+    "rename_filesystem_path": lambda c: c.rename_filesystem_path("knowledge/workspace/icp.md", {"new_path": "knowledge/workspace/icp-v2.md"}),
+    "list_playbooks": lambda c: c.list_playbooks(limit=20),
+    "get_admin_quotas": lambda c: c.get_admin_quotas(),
+    "update_admin_quotas": lambda c: c.update_admin_quotas({"max_requests_per_minute": 600}),
+}
+
+# Documented, justified allowlist of OpenAPI 3.1 /v1/* routes intentionally excluded from the
+# authenticated CRM SDK client surface. Kept in exact lockstep with packages/sdk/test/openapi-sdk-parity.test.mjs.
+NON_SDK_ROUTE_ALLOWLIST: Dict[str, str] = {
+    # Unauthenticated public buyer portal, form, estimator, tracker, booking, unsubscribe & webhook routes
+    "GET /v1/public/unsubscribe/{token}": "Public unauthenticated email unsubscribe landing route",
+    "POST /v1/public/unsubscribe/{token}": "Public RFC 8058 one-click unsubscribe callback",
+    "GET /v1/public/track/open/{token}": "Public HMAC-signed 1x1 open-tracking pixel",
+    "GET /v1/public/track/click/{token}": "Public HMAC-signed link click redirect",
+    "GET /v1/public/forms/{token}": "Public unauthenticated website lead form config",
+    "POST /v1/public/forms/{token}/submit": "Public unauthenticated website lead form submission",
+    "GET /v1/public/tracker/{token}/archway.js": "Public browser tracking script asset",
+    "POST /v1/public/tracker/{token}/events": "Public browser intent event ingestion",
+    "GET /v1/public/estimator/{token}": "Public interactive pricing estimator config",
+    "POST /v1/public/estimator/{token}/submit": "Public interactive pricing estimator submission",
+    "GET /v1/public/bookings/{token}": "Public booking portal metadata",
+    "POST /v1/public/bookings/{token}": "Public booking slot reservation",
+    "GET /v1/public/bookings/{token}/slots": "Public booking free-busy slot lookup",
+    "GET /v1/public/quotes/{token}": "Public Buyer Quote Room read payload",
+    "GET /v1/public/quotes/{token}/pdf": "Public Buyer Quote Room PDF download",
+    "POST /v1/public/quotes/{token}/accept": "Public Buyer Quote Room e-signature acceptance",
+    "POST /v1/public/quotes/{token}/checkout": "Public Buyer Quote Room settlement intent",
+    "POST /v1/public/quotes/{token}/documents": "Public Buyer Quote Room buyer document upload",
+    "GET /v1/public/quotes/{token}/documents/{docId}/download": "Public Buyer Quote Room document download",
+    "POST /v1/public/quotes/{token}/comments": "Public Buyer Quote Room comment submission",
+    "POST /v1/public/quotes/{token}/milestones/{milestoneId}": "Public Buyer Quote Room milestone toggle",
+    "POST /v1/public/slack/interactions/{orgId}": "Inbound HMAC-verified Slack interactive callback",
+    "POST /v1/public/webhooks/transcripts/{orgId}/{provider}": "Inbound HMAC-verified public transcript webhook",
+
+    # Inbound third-party webhooks & OAuth browser redirect callback
+    "POST /v1/commerce/payments/webhook": "Inbound HMAC-verified Commerce/Stripe settlement webhook",
+    "POST /v1/mail/inbound/bcc": "Inbound Cloudflare Email Routing bcc+ webhook",
+    "POST /v1/mail/inbound/reply": "Inbound Cloudflare Email Routing reply+ webhook",
+    "POST /v1/mail/webhooks/resend": "Inbound Svix-signed Resend delivery webhook",
+    "GET /v1/oauth/{provider}/callback": "Browser OAuth 2.0 PKCE redirect callback",
+
+    # Interactive HTML docs, full markdown dump & raw SSE streams
+    "GET /v1/docs": "Interactive HTML OpenAPI explorer UI",
+    "GET /v1/llms-full.txt": "Full plain-text LLM specification bundle (agent discovery alias)",
+    "GET /v1/events/stream": "Raw Server-Sent Events (SSE) persistent stream",
+    "POST /v1/agent/ask/stream": "Raw Server-Sent Events (SSE) Ask streaming endpoint",
+
+    # Unauthenticated standalone browser login/setup flow
+    "GET /v1/auth/standalone/status": "Pre-login standalone setup status check",
+    "POST /v1/auth/standalone/setup": "Initial standalone browser admin bootstrap",
+    "POST /v1/auth/standalone/login": "Standalone browser email/password login",
+
+    # First-party Next.js 1-RTT UI page bootstrap bundles
+    "GET /v1/shell": "First-party Next.js navigation shell badge bundle",
+    "GET /v1/ask/bootstrap": "First-party Next.js /ask 1-RTT page bootstrap",
+    "GET /v1/governance/bootstrap": "First-party Next.js /governance 1-RTT page bootstrap",
+    "GET /v1/inbox/bootstrap": "First-party Next.js /inbox 1-RTT page bootstrap",
+    "GET /v1/catalog/bootstrap": "First-party Next.js /catalog 1-RTT page bootstrap",
+    "GET /v1/reports/bootstrap": "First-party Next.js /reports 1-RTT page bootstrap",
+
+    # RFC 7644 SCIM 2.0 IdP protocol endpoints (invoked by Okta/Entra, not CRM SDKs)
+    "POST /v1/scim/v2/Users": "SCIM 2.0 IdP user provisioning protocol endpoint",
+    "PATCH /v1/scim/v2/Users/{id}": "SCIM 2.0 IdP PatchOp protocol endpoint",
+    "DELETE /v1/scim/v2/Users/{id}": "SCIM 2.0 IdP deprovisioning protocol endpoint",
+    "GET /v1/scim/v2/Groups": "SCIM 2.0 IdP groups protocol endpoint",
+
+    # Archway Estate & Flows internal service-to-service ingestion / catalog hooks
+    "GET /v1/extensions/manifest": "Archway Flows internal extension manifest",
+    "GET /v1/extensions/templates": "Archway Flows internal workflow template catalog",
+    "POST /v1/estate/commerce/order": "Archway Estate Commerce service-to-service ingestion hook",
+    "POST /v1/estate/subscriptions/renewal": "Archway Estate Subscriptions service-to-service ingestion hook",
+    "POST /v1/estate/helpdesk/ticket": "Archway Estate Helpdesk service-to-service ingestion hook",
+    "POST /v1/cdp/cohort-sync": "Archway Connections CDP service-to-service cohort sync hook",
+
+    # Streaming raw flat-file exports & internal tracking ingestion
+    "POST /v1/objects/{slug}/export.csv": "Streaming RFC 4180 CSV file export download",
+    "GET /v1/analytics/snapshots/export.ndjson": "Streaming NDJSON pipeline snapshot export",
+    "GET /v1/audit/export.jsonl": "Streaming JSONL audit log export",
+    "POST /v1/email-tracking/events": "Internal email open/click tracking collector hook",
+
+    # Exact REST aliases already covered by canonical SDK methods
+    "GET /v1/objects/{slug}/records/{id}/context": "Alias of GET /v1/objects/{slug}/records/{id}/360 (covered by get_record_360)",
+    "DELETE /v1/agents/leases/{objectSlug}/{recordId}": "Alias of POST /v1/agents/leases/release (covered by release_lease)",
+    "GET /v1/config/export": "Estate alias of GET /v1/config (covered by get_config)",
+    "POST /v1/config/plan": "Estate alias of PUT /v1/config?dryRun=true (covered by put_config)",
+    "POST /v1/config/apply": "Estate alias of PUT /v1/config (covered by put_config)",
+    "POST /v1/cadences/enroll-reviewed": "Alias of POST /v1/cadences/enroll-batch (covered by enroll_cadence_batch)",
 }
 
 
@@ -334,7 +592,7 @@ class OpenApiAndTsParityTests(unittest.TestCase):
         self.assertEqual(missing_in_python, [], f"TS SDK methods missing from Python SDK: {missing_in_python}")
         self.assertEqual(extra_in_python, [], f"Python SDK methods missing from TS SDK: {extra_in_python}")
         self.assertEqual(len(py_methods), len(self.ts_methods))
-        self.assertEqual(len(py_methods), 205)
+        self.assertEqual(len(py_methods), 339)
 
     def test_100_percent_python_sdk_routes_exist_in_openapi_3_1(self) -> None:
         client = ArchwayCrmClient("https://api.crm.archwayai.com", "tok_parity", org_id="org_parity")
@@ -381,7 +639,90 @@ class OpenApiAndTsParityTests(unittest.TestCase):
                         verified_templates.add(f"{http_method} {matched_template}")
 
         self.assertEqual(unmatched, [], "Python SDK methods referencing routes absent from OpenAPI 3.1:\n" + "\n".join(unmatched))
-        self.assertGreaterEqual(len(verified_templates), 195)
+
+        # Bidirectional parity: every OpenAPI 3.1 /v1/* operation must be covered by a Python SDK method
+        # OR explicitly justified in NON_SDK_ROUTE_ALLOWLIST.
+        all_v1_ops: Set[str] = set()
+        for route_path, methods in self.openapi_paths.items():
+            if not route_path.startswith("/v1/") or not isinstance(methods, dict):
+                continue
+            for method in methods:
+                upper = method.upper()
+                if upper in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+                    all_v1_ops.add(f"{upper} {route_path}")
+
+        uncovered = sorted(op for op in all_v1_ops if op not in verified_templates and op not in NON_SDK_ROUTE_ALLOWLIST)
+        self.assertEqual(
+            uncovered,
+            [],
+            "Found OpenAPI /v1/* operations missing from Python SDK (add methods or justify in NON_SDK_ROUTE_ALLOWLIST):\n"
+            + "\n".join(uncovered),
+        )
+
+        stale = sorted(op for op in NON_SDK_ROUTE_ALLOWLIST if op not in all_v1_ops)
+        self.assertEqual(stale, [], "Stale NON_SDK_ROUTE_ALLOWLIST entries not in OpenAPI 3.1:\n" + "\n".join(stale))
+
+        redundant = sorted(op for op in NON_SDK_ROUTE_ALLOWLIST if op in verified_templates)
+        self.assertEqual(
+            redundant,
+            [],
+            "NON_SDK_ROUTE_ALLOWLIST entries already covered by Python SDK methods:\n" + "\n".join(redundant),
+        )
+
+        for op, reason in NON_SDK_ROUTE_ALLOWLIST.items():
+            self.assertGreaterEqual(len(reason.strip()), 10, f"Allowlist entry {op} needs a clear justification")
+
+        self.assertEqual(
+            len(verified_templates) + len(NON_SDK_ROUTE_ALLOWLIST) - 1,  # -1 for GET /healthz (non-/v1)
+            len(all_v1_ops),
+        )
+
+    def test_migration_reconciliation_csv_returns_text(self) -> None:
+        client = ArchwayCrmClient("https://api.crm.archwayai.com", "tok_parity", org_id="org_parity")
+        csv_body = "entity_type,row_number,reason\ncompany,4,ambiguous_domain\n"
+
+        def fake_send_with_headers(method: str, url: str, data: bytes | None, headers: Dict[str, str]):
+            parsed = urllib.parse.urlsplit(url)
+            self.assertEqual(method, "GET")
+            self.assertEqual(parsed.path, "/v1/migrations/jobs/job_1/reconciliation")
+            self.assertEqual(urllib.parse.parse_qs(parsed.query).get("format"), ["csv"])
+            return 200, csv_body.encode("utf-8"), {"content-type": "text/csv; charset=utf-8"}
+
+        with mock.patch.object(client, "_send_with_headers", side_effect=fake_send_with_headers):
+            out = client.get_migration_reconciliation("job_1", format="csv")
+        self.assertEqual(out, csv_body)
+
+    def test_commit_migration_job_matches_contract_schema(self) -> None:
+        client = ArchwayCrmClient("https://api.crm.archwayai.com", "tok_parity", org_id="org_parity")
+        captured: Dict[str, Any] = {}
+
+        def fake_send_with_headers(method: str, url: str, data: bytes | None, headers: Dict[str, str]):
+            captured["method"] = method
+            captured["path"] = urllib.parse.urlsplit(url).path
+            captured["body"] = json.loads(data.decode("utf-8")) if data else None
+            return 200, b'{"ok": true, "job": {"id": "job_1", "status": "completed"}}', {}
+
+        with mock.patch.object(client, "_send_with_headers", side_effect=fake_send_with_headers):
+            client.commit_migration_job(
+                "job_1",
+                chunk_limit=25,
+                expected_plan_sha256="c" * 64,
+                warrant_token="war_v1.valid_token",
+            )
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], "/v1/migrations/jobs/job_1/commit")
+        self.assertEqual(
+            captured["body"],
+            {
+                "chunk_limit": 25,
+                "expected_plan_sha256": "c" * 64,
+                "warrant_token": "war_v1.valid_token",
+            },
+        )
+        with self.assertRaises(TypeError):
+            client.commit_migration_job("job_1", apply_schema_changes=True)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            client.commit_migration_job("job_1", confirm_ambiguous_matches=True)  # type: ignore[call-arg]
 
 
 if __name__ == "__main__":

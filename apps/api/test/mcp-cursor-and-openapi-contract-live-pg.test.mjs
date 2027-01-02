@@ -425,7 +425,7 @@ describe(
     it('4.2: executes live MCP tools (including crm_enroll_cadence) using payloads matching live tools/list inputSchemas', async () => {
       const listRpc = await callMcp('tools/list', {}, 200);
       const tools = listRpc.result.tools;
-      assert.equal(tools.length, 94);
+      assert.equal(tools.length, 104);
       const enrollTool = tools.find((t) => t.name === 'crm_enroll_cadence');
       assert.deepEqual([...enrollTool.inputSchema.required].sort(), [
         'cadence_slug',

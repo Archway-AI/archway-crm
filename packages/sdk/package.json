@@ -1,7 +1,7 @@
 {
   "name": "@archwayai/crm-sdk",
   "version": "2.7.0",
-  "description": "Zero-dependency TypeScript SDK and webhook verifier for Archway CRM (REST, 94-tool MCP, sequence lifecycle controls, real-time notifications, full RBAC, durable worker heartbeats, live IMAP/SMTP/CalDAV runtime, public HMAC transcript webhooks, Deal Desk Autopilot, Buyer Deal Room 2.0, Estate signals, eval promotion bench, custom analytics, multi-agent leases, and Idempotency-Key retries).",
+  "description": "Zero-dependency TypeScript SDK and webhook verifier for Archway CRM (REST, 104-tool MCP, Wave 11-12 Migration v2, canonical SaaS metrics & subscriptions, reversible merges, typed list attributes, mailbox backfill & reply-routing verification, sequence lifecycle controls, real-time notifications, full RBAC, durable worker heartbeats, live IMAP/SMTP/CalDAV runtime, public HMAC transcript webhooks, Deal Desk Autopilot, Buyer Deal Room 2.0, Estate signals, eval promotion bench, custom analytics, multi-agent leases, and Idempotency-Key retries).",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {

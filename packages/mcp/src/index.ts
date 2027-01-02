@@ -12,6 +12,7 @@ import { dispatchAgentsKbGovernanceTool } from './tools/agents-kb-governance.js'
 import { CORE_MCP_TOOLS, CRM_MCP_PROMPTS, CRM_MCP_RESOURCES } from './tools/catalog.js';
 import { dispatchMailInboxCadencesTool } from './tools/mail-inbox-cadences.js';
 import { dispatchRecordsAndRevenueTool } from './tools/records-and-revenue.js';
+import { CRM_WAVE12_MCP_TOOLS, handleWave12McpTool } from './tools/wave12-tools.js';
 import { CRM_V24_MCP_TOOLS, handleV24McpTool } from './v24-tools.js';
 import { CRM_V25_PIPELINE_MCP_TOOLS, handleV25PipelineMcpTool } from './v25-pipeline-tools.js';
 
@@ -19,6 +20,7 @@ export * from './ledger.js';
 export * from './local-ledger.js';
 export * from './v24-tools.js';
 export * from './v25-pipeline-tools.js';
+export * from './tools/wave12-tools.js';
 export {
   assertQuoteIssuable,
   deliverQuoteProposalEmail,
@@ -41,6 +43,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     const zodSchema = MCP_TOOL_ZOD_SCHEMAS[tool.name];
     return zodSchema ? { ...tool, inputSchema: zodToMcpInputSchema(zodSchema) } : tool;
   }),
+  ...CRM_WAVE12_MCP_TOOLS,
 ];
 
 const MCP_TOOL_BY_NAME = new Map<string, McpToolDefinition>(CRM_MCP_TOOLS.map((t) => [t.name, t]));
@@ -316,6 +319,9 @@ async function dispatchTool(
 
   const v25PipelineResult = await handleV25PipelineMcpTool(runtime, ctx, name, args);
   if (v25PipelineResult !== undefined) return v25PipelineResult;
+
+  const wave12Handled = await handleWave12McpTool(runtime, ctx, name, args);
+  if (wave12Handled.handled) return wave12Handled.result;
 
   throw new CrmDomainError(404, 'UNKNOWN_TOOL', `Unknown MCP tool '${name}'`);
 }

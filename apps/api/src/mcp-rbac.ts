@@ -42,6 +42,21 @@ function omitHiddenKeysDeep(value: unknown, hidden: ReadonlySet<string>): unknow
   );
 }
 
+function isAmountDescCursor(cursor: unknown): boolean {
+  if (typeof cursor !== 'string' || !cursor) return false;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).s === 'amount_desc'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function assertRecordWritableAndValidate(
   deps: RbacEnforcementDeps,
   actor: ActorContext,
@@ -342,8 +357,10 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
         sort: opts?.sort ?? (amountHidden ? 'updated_desc' : 'amount_desc'),
         rbacScope,
       });
+      const scrubCursor = amountHidden && isAmountDescCursor(page.next_cursor);
       return {
         ...page,
+        ...(scrubCursor ? { next_cursor: null, has_more: false } : {}),
         deals: filterAndMaskPipelineStageDeals(page.deals, policy, ctx.actorId, ctx.teamIds ?? []),
       };
     },

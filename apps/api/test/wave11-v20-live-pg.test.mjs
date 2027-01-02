@@ -441,7 +441,7 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
         }),
       )
     ).json();
-    assert.equal(mcpList.result.tools.length, 94);
+    assert.equal(mcpList.result.tools.length, 104);
 
     const mcpTplCall = await (
       await app.fetch(

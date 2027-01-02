@@ -141,7 +141,7 @@ function maskHydratedListEntry(
   return masked;
 }
 
-function sanitizeRepointedJson(
+export function sanitizeRepointedJson(
   repointedJson: Record<string, unknown>,
   policy: EffectiveRolePolicy,
   objectSlug: string,

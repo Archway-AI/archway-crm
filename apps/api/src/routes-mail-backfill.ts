@@ -103,7 +103,7 @@ function isAgentActor(actor: ActorContext): boolean {
   return actor.actorKind === 'agent' || Boolean(actor.agentPrincipal);
 }
 
-function assertMailboxPermission(
+export function assertMailboxPermission(
   actor: ActorContext,
   mailbox: Record<string, unknown>,
   action: string,
@@ -125,7 +125,7 @@ function assertMailboxPermission(
   }
 }
 
-function evaluateReplyRoutingConfig(
+export function evaluateReplyRoutingConfig(
   actor: ActorContext,
   mailbox: Record<string, unknown>,
   deps: Pick<MailBackfillRoutesDeps, 'configuredReplyToDomain' | 'replySigningSecret' | 'shadowEnabled'>,
@@ -191,7 +191,7 @@ function evaluateReplyRoutingConfig(
   return { mode, configOk, signingOk, replyToAddress, remediationSteps };
 }
 
-function buildRoutingStatusPayload(
+export function buildRoutingStatusPayload(
   mailboxId: string,
   evalOut: ReturnType<typeof evaluateReplyRoutingConfig>,
   probe: MailboxReplyProbeRow | null,

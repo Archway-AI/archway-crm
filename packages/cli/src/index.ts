@@ -14,9 +14,11 @@ import {
 } from '@archwayai/crm-db';
 import { formatCliOutput, type CliOutputFormat } from './v23-formatters.js';
 import { runCliImportCommand } from './cli-import-v2.js';
+import { runCliDoctorCommand, runCliMcpConfigCommand } from './cli-devex.js';
 
 export * from './v23-formatters.js';
 export * from './cli-import-v2.js';
+export * from './cli-devex.js';
 
 function emitFormatted(data: unknown, flags: Record<string, string | boolean>): void {
   const rawFmt = typeof flags.format === 'string' ? flags.format.toLowerCase() : 'json';
@@ -98,6 +100,14 @@ const needsPersonToken = (command: string): string =>
 
 export async function runCli(argv: string[]): Promise<number> {
   const { command, args, flags } = parseArgs(argv);
+
+  if (command === 'doctor') {
+    return runCliDoctorCommand(flags, { resolveApiUrl });
+  }
+
+  if (command === 'mcp-config') {
+    return runCliMcpConfigCommand(flags, { resolveApiUrl });
+  }
 
   if (command === 'validate') {
     const file = args[0];
@@ -1506,6 +1516,8 @@ export async function runCli(argv: string[]): Promise<number> {
         'gtm <export|diff|apply|capture|buckets|revivals|evidence|dream|threading|simulate|sweep> [args] [--out file] [--exit-code] [--apply] [--dry-run] [--api-url <url>] [--token <token>]',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
         'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
+        'doctor [--api-url <url>] [--database-url <appUrl>] [--format pretty|json]',
+        'mcp-config --client claude|cursor|codex|http [--api-url <url>] [--token <token>] [--transport stdio|http] [--org <orgId>]',
       ],
     },
     flags,

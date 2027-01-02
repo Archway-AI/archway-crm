@@ -344,7 +344,7 @@ function makeRealisticRuntime() {
   });
 }
 
-describe('MCP 2025-06-18 structuredContent object contract and 94/94 Zod schema provenance (Round 7 P1-2)', () => {
+describe('MCP 2025-06-18 structuredContent object contract and 104/104 Zod schema provenance (Round 7 P1-2)', () => {
   const adminCtx = {
     orgId: 'org_mcp_2025_contract',
     actorId: 'admin_1',
@@ -353,8 +353,8 @@ describe('MCP 2025-06-18 structuredContent object contract and 94/94 Zod schema 
     role: 'admin',
   };
 
-  it('proves ALL 94 registered MCP tools derive their inputSchema from a runtime Zod schema', async () => {
-    assert.equal(CRM_MCP_TOOLS.length, 94, `expected 94 MCP tools, got ${CRM_MCP_TOOLS.length}`);
+  it('proves ALL 104 registered MCP tools derive their inputSchema from a runtime Zod schema', async () => {
+    assert.equal(CRM_MCP_TOOLS.length, 104, `expected 104 MCP tools, got ${CRM_MCP_TOOLS.length}`);
 
     const missingProvenance = [];
     for (const tool of CRM_MCP_TOOLS) {
@@ -384,13 +384,13 @@ describe('MCP 2025-06-18 structuredContent object contract and 94/94 Zod schema 
       TypeError,
     );
 
-    // tools/list returns all 94 tools with object schemas
+    // tools/list returns all 104 tools with object schemas
     const listRes = await handleCrmMcpRequest(makeRealisticRuntime(), adminCtx, {
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/list',
     });
-    assert.equal(listRes.result.tools.length, 94);
+    assert.equal(listRes.result.tools.length, 104);
   });
 
   it('wraps crm_get_record_history and crm_list_deal_memories bare arrays into semantic MCP 2025-06-18 object envelopes', async () => {
@@ -466,7 +466,7 @@ describe('MCP 2025-06-18 structuredContent object contract and 94/94 Zod schema 
     }
   });
 
-  it('invokes ALL 94 tools via tools/call and verifies every structuredContent is a plain JSON object matching content[0].text', async () => {
+  it('invokes ALL 104 tools via tools/call and verifies every structuredContent is a plain JSON object matching content[0].text', async () => {
     const runtime = makeRealisticRuntime();
     let id = 1000;
 

@@ -1,6 +1,8 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createPlatformExtendedSdkMethods } from './platform-extended.js';
 import { createV24SdkMethods } from './v24.js';
 import { createV25SdkMethods } from './v25.js';
+import { createWave12SdkMethods } from './wave12.js';
 
 export interface CrmClientConfig {
   baseUrl: string;
@@ -740,8 +742,18 @@ export function createCrmClient(cfg: CrmClientConfig) {
     ...createV25SdkMethods(<T>(method: string, path: string, body?: unknown) =>
       request<T>(method, path, body !== undefined ? { body } : {}),
     ),
+    ...createWave12SdkMethods(<T>(
+      method: string,
+      path: string,
+      opts?: { body?: unknown; expectText?: boolean },
+    ) => request<T>(method, path, opts ?? {})),
+    ...createPlatformExtendedSdkMethods(<T>(method: string, path: string, body?: unknown) =>
+      request<T>(method, path, body !== undefined ? { body } : {}),
+    ),
   };
 }
 
 export * from './v24.js';
 export * from './v25.js';
+export * from './wave12.js';
+export * from './platform-extended.js';
