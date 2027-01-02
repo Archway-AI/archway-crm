@@ -640,6 +640,26 @@ class PlatformExtendedMixin:
         path = f"/v1/ops/delivery-health/quotes/{_segment(quote_id)}/release-for-retry"
         return self._ext_write("POST", path, payload or {}, idempotency_key)
 
+    def confirm_outbound_mail_delivery_sent(
+        self,
+        intent_key: str,
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
+        path = f"/v1/ops/delivery-health/outbound-mail/{_segment(intent_key)}/confirm-sent"
+        return self._ext_write("POST", path, payload, idempotency_key)
+
+    def release_outbound_mail_delivery_for_retry(
+        self,
+        intent_key: str,
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
+        path = f"/v1/ops/delivery-health/outbound-mail/{_segment(intent_key)}/release-for-retry"
+        return self._ext_write("POST", path, payload, idempotency_key)
+
     # -- Agent principals, proposals, evals, filesystem, playbooks & quotas
 
     def list_agent_principals(self) -> Json:

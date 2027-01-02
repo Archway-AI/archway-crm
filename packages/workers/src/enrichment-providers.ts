@@ -839,6 +839,9 @@ export interface ApolloEnrichTarget {
 
 export type ApolloEnrichmentDisposition =
   | 'verified'
+  | 'probable_employment_change'
+  | 'employer_conflict'
+  | 'ambiguous_identity'
   | 'probable'
   | 'low_confidence'
   | 'conflicting'
@@ -858,6 +861,11 @@ export interface ApolloEnrichmentProvenance {
   email_confidence?: number | null;
   apollo_id_matched?: boolean;
   low_confidence_email_withheld?: boolean;
+  requires_review?: boolean;
+  prior_domain?: string | null;
+  returned_domain?: string | null;
+  candidate_email?: string | null;
+  candidate_company?: ApolloProspectItem['company'];
   matchedBy: ApolloIdentityAnchor[];
   matchingInputs: string[];
   reason: string;
@@ -880,6 +888,9 @@ export interface ApolloEnrichedPersonMatch {
       | 'email_mismatch'
       | 'linkedin_url_mismatch'
       | 'domain_mismatch'
+      | 'employer_domain_changed'
+      | 'employer_conflict'
+      | 'ambiguous_identity'
       | 'attribute_conflict';
   };
   first_name: string | null;
@@ -1218,6 +1229,12 @@ function parseApolloEnrichedPerson(
       confidenceLabel?: string | null;
       emailConfidence?: number | null;
       apolloIdMatched?: boolean;
+      requiresReview?: boolean;
+      priorDomain?: string | null;
+      returnedDomain?: string | null;
+      candidateEmail?: string | null;
+      candidateCompany?: ApolloProspectItem['company'];
+      matchedBy?: ApolloIdentityAnchor[];
       identityConflict?: ApolloEnrichedPersonMatch['identity_conflict'];
     } = {},
   ): ApolloEnrichedPersonMatch => ({
@@ -1234,7 +1251,12 @@ function parseApolloEnrichedPerson(
         ? { email_confidence: extra.emailConfidence }
         : {}),
       ...(extra.apolloIdMatched ? { apollo_id_matched: true } : {}),
-      matchedBy: [],
+      ...(extra.requiresReview ? { requires_review: true } : {}),
+      ...(extra.priorDomain !== undefined ? { prior_domain: extra.priorDomain } : {}),
+      ...(extra.returnedDomain !== undefined ? { returned_domain: extra.returnedDomain } : {}),
+      ...(extra.candidateEmail !== undefined ? { candidate_email: extra.candidateEmail } : {}),
+      ...(extra.candidateCompany !== undefined ? { candidate_company: extra.candidateCompany } : {}),
+      matchedBy: extra.matchedBy ?? [],
       matchingInputs,
       reason,
     },
@@ -1335,8 +1357,9 @@ function parseApolloEnrichedPerson(
   const domainConflict = Boolean(targetDomain && returnedDomain && targetDomain !== returnedDomain);
 
   if (hasHardKeyConfirmation) {
-    // Separate record-identity matching (e.g. apollo_id) from returned attribute & confidence verification.
+    // Separate record-identity matching (e.g. apollo_id) from returned attribute, employer, & confidence verification.
     const bothNamePartsConflict = firstNameConflict && lastNameConflict;
+    const singleNamePartConflict = firstNameConflict !== lastNameConflict;
     const nameAndDomainConflict = (firstNameConflict || lastNameConflict) && domainConflict;
     if (nameAndDomainConflict || bothNamePartsConflict) {
       return rejectedResult(
@@ -1363,6 +1386,65 @@ function parseApolloEnrichedPerson(
         confidenceLabel: confidenceInfo.confidenceLabel,
         emailConfidence: confidenceInfo.emailConfidence,
         apolloIdMatched,
+      });
+    }
+    if (domainConflict) {
+      const samePersonNameConfirmed =
+        (apolloIdMatched || linkedinMatched) &&
+        !firstNameConflict &&
+        !lastNameConflict &&
+        (firstNameMatched || lastNameMatched);
+      const withholdCandidateEmail = Boolean(email && confidenceInfo.isLowEmailConfidence);
+      if (samePersonNameConfirmed) {
+        return rejectedResult('probable_employment_change', 'employer_domain_changed_requires_review', {
+          confidence: confidenceInfo.confidence,
+          confidenceLabel: confidenceInfo.confidenceLabel,
+          emailConfidence: confidenceInfo.emailConfidence,
+          apolloIdMatched,
+          requiresReview: true,
+          priorDomain: targetDomain,
+          returnedDomain,
+          candidateEmail: withholdCandidateEmail ? null : email,
+          candidateCompany: company,
+          matchedBy,
+          identityConflict: {
+            expected_apollo_id: fallbackApolloId,
+            returned_apollo_id: returnedApolloId,
+            reason: 'employer_domain_changed',
+          },
+        });
+      }
+      return rejectedResult('employer_conflict', 'employer_domain_conflict_requires_review', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        emailConfidence: confidenceInfo.emailConfidence,
+        apolloIdMatched,
+        requiresReview: true,
+        priorDomain: targetDomain,
+        returnedDomain,
+        candidateEmail: withholdCandidateEmail ? null : email,
+        candidateCompany: company,
+        matchedBy,
+        identityConflict: {
+          expected_apollo_id: fallbackApolloId,
+          returned_apollo_id: returnedApolloId,
+          reason: 'employer_conflict',
+        },
+      });
+    }
+    if (singleNamePartConflict) {
+      return rejectedResult('ambiguous_identity', 'partial_name_conflict_requires_review', {
+        confidence: confidenceInfo.confidence,
+        confidenceLabel: confidenceInfo.confidenceLabel,
+        emailConfidence: confidenceInfo.emailConfidence,
+        apolloIdMatched,
+        requiresReview: true,
+        matchedBy,
+        identityConflict: {
+          expected_apollo_id: fallbackApolloId,
+          returned_apollo_id: returnedApolloId,
+          reason: 'ambiguous_identity',
+        },
       });
     }
   } else {

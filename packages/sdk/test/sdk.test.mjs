@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { describe, it } from 'node:test';
-import { createCrmClient, verifyArchwayWebhookSignature } from '../dist/index.js';
+import {
+  createCrmClient,
+  PaginationCursorLoopError,
+  PaginationLimitExceededError,
+  verifyArchwayWebhookSignature,
+} from '../dist/index.js';
 
 describe('@archwayai/crm-sdk', () => {
   it('retries 503 writes with the original body and Idempotency-Key and tracks agent budget headers', async () => {
@@ -264,30 +269,115 @@ describe('@archwayai/crm-sdk', () => {
     assert.equal(requests.at(-1).path, '/v1/inbox/threads?limit=25&cursor=cur_inbox_1&status=open&assignee=mine');
   });
 
-  it('respects maxPages safety cap on iterateRecords when server keeps returning nextCursor', async () => {
-    let calls = 0;
-    const client = createCrmClient({
+  it('exhausts cursors beyond 100 pages (5,001 and 25,001 records), guards repeating cursors with PaginationCursorLoopError, and enforces explicit maxPages with resumable PaginationLimitExceededError or allowTruncate', async () => {
+    for (const totalRecords of [5_001, 25_001]) {
+      const pageSize = 50;
+      let calls = 0;
+      const fullClient = createCrmClient({
+        baseUrl: 'https://api.crm.archwayai.com',
+        token: 'acrm_ag.org_demo.abc123',
+        fetchImpl: async (_url, init) => {
+          calls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          const start = body.cursor ? Number(body.cursor.sort_value) : 0;
+          const end = Math.min(totalRecords, start + pageSize);
+          const rows = [];
+          for (let i = start; i < end; i += 1) {
+            rows.push({ id: `rec_${i}` });
+          }
+          const nextCursor = end < totalRecords ? { sort_value: end, record_id: `rec_${end}` } : null;
+          return Response.json({ ok: true, rows, nextCursor });
+        },
+      });
+      let count = 0;
+      let lastId = null;
+      for await (const row of fullClient.iterateRecords('company', { limit: pageSize })) {
+        count += 1;
+        lastId = row.id;
+      }
+      assert.equal(count, totalRecords, `must yield all ${totalRecords} records without silent truncation`);
+      assert.equal(lastId, `rec_${totalRecords - 1}`);
+      assert.equal(calls, Math.ceil(totalRecords / pageSize));
+    }
+
+    let limitCalls = 0;
+    const limitClient = createCrmClient({
       baseUrl: 'https://api.crm.archwayai.com',
       token: 'acrm_ag.org_demo.abc123',
-      fetchImpl: async () => {
-        calls += 1;
+      fetchImpl: async (_url, init) => {
+        limitCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const pageIdx = body.cursor ? Number(body.cursor.sort_value) : 1;
+        const hasMore = pageIdx < 5;
         return Response.json({
           ok: true,
-          rows: [{ id: `row_${calls}` }],
-          nextCursor: { sort_value: calls, record_id: `00000000-0000-4000-8000-00000000000${calls}` },
+          rows: [{ id: `row_${pageIdx}` }],
+          nextCursor: hasMore
+            ? { sort_value: pageIdx + 1, record_id: `00000000-0000-4000-8000-00000000000${pageIdx + 1}` }
+            : null,
         });
       },
     });
 
-    const ids = [];
-    for await (const row of client.iterateRecords('company', { limit: 1, maxPages: 3 })) {
-      ids.push(row.id);
+    const partialIds = [];
+    let caughtLimit = null;
+    try {
+      for await (const row of limitClient.iterateRecords('company', { limit: 1, maxPages: 3 })) {
+        partialIds.push(row.id);
+      }
+    } catch (err) {
+      caughtLimit = err;
     }
-    assert.equal(calls, 3);
-    assert.deepEqual(ids, ['row_1', 'row_2', 'row_3']);
+    assert.ok(caughtLimit instanceof PaginationLimitExceededError);
+    assert.equal(caughtLimit.code, 'PAGINATION_LIMIT_EXCEEDED');
+    assert.equal(caughtLimit.maxPages, 3);
+    assert.equal(caughtLimit.pagesFetched, 3);
+    assert.equal(caughtLimit.itemsYielded, 3);
+    assert.deepEqual(caughtLimit.nextCursor, {
+      sort_value: 4,
+      record_id: '00000000-0000-4000-8000-000000000004',
+    });
+    assert.deepEqual(partialIds, ['row_1', 'row_2', 'row_3']);
+    assert.equal(limitCalls, 3);
+
+    for await (const row of limitClient.iterateRecords('company', {
+      limit: 1,
+      cursor: caughtLimit.nextCursor,
+    })) {
+      partialIds.push(row.id);
+    }
+    assert.deepEqual(partialIds, ['row_1', 'row_2', 'row_3', 'row_4', 'row_5']);
+
+    const truncIds = [];
+    for await (const row of limitClient.iterateRecords('company', {
+      limit: 1,
+      maxPages: 2,
+      allowTruncate: true,
+    })) {
+      truncIds.push(row.id);
+    }
+    assert.deepEqual(truncIds, ['row_1', 'row_2']);
+
+    let invalidCalls = 0;
+    const invalidClient = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: async () => {
+        invalidCalls += 1;
+        return Response.json({ ok: true, rows: [], nextCursor: null });
+      },
+    });
+    for (const badMaxPages of [1.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(async () => {
+        for await (const _row of invalidClient.iterateRecords('company', { maxPages: badMaxPages })) {
+          // should reject before fetching
+        }
+      }, RangeError);
+    }
+    assert.equal(invalidCalls, 0, 'invalid maxPages must fail closed before any HTTP request');
   });
 
-  it('stops iterateRecords immediately on echoed initial cursor or key-reordered duplicate cursor', async () => {
+  it('throws PaginationCursorLoopError on echoed initial cursor, key-reordered duplicate cursor, or cursor cycle', async () => {
     const initialCursor = { record_id: '00000000-0000-4000-8000-000000000010', sort_value: 42 };
     let echoCalls = 0;
     const echoClient = createCrmClient({
@@ -304,9 +394,11 @@ describe('@archwayai/crm-sdk', () => {
     });
 
     const echoIds = [];
-    for await (const row of echoClient.iterateRecords('deal', { cursor: initialCursor, limit: 10, maxPages: 5 })) {
-      echoIds.push(row.id);
-    }
+    await assert.rejects(async () => {
+      for await (const row of echoClient.iterateRecords('deal', { cursor: initialCursor, limit: 10 })) {
+        echoIds.push(row.id);
+      }
+    }, (err) => err instanceof PaginationCursorLoopError && err.pagesFetched === 1 && err.itemsYielded === 1);
     assert.equal(echoCalls, 1);
     assert.deepEqual(echoIds, ['echo_1']);
 
@@ -320,12 +412,12 @@ describe('@archwayai/crm-sdk', () => {
       {
         ok: true,
         rows: [{ id: 'p2' }],
-        nextCursor: { record_id: '00000000-0000-4000-8000-000000000020', sort_value: 100 },
+        nextCursor: { sort_value: 200, record_id: '00000000-0000-4000-8000-000000000021' },
       },
       {
         ok: true,
-        rows: [{ id: 'p3_unreachable' }],
-        nextCursor: null,
+        rows: [{ id: 'p3' }],
+        nextCursor: { record_id: '00000000-0000-4000-8000-000000000020', sort_value: 100 },
       },
     ];
     const reorderClient = createCrmClient({
@@ -338,11 +430,47 @@ describe('@archwayai/crm-sdk', () => {
     });
 
     const reorderIds = [];
-    for await (const row of reorderClient.iterateRecords('deal', { limit: 1, maxPages: 5 })) {
-      reorderIds.push(row.id);
-    }
-    assert.equal(reorderCalls, 2);
-    assert.deepEqual(reorderIds, ['p1', 'p2']);
+    await assert.rejects(async () => {
+      for await (const row of reorderClient.iterateRecords('deal', { limit: 1 })) {
+        reorderIds.push(row.id);
+      }
+    }, (err) => err instanceof PaginationCursorLoopError && err.pagesFetched === 3 && err.itemsYielded === 3);
+    assert.equal(reorderCalls, 3);
+    assert.deepEqual(reorderIds, ['p1', 'p2', 'p3']);
+  });
+
+  it('forwards caller-supplied idempotencyKey header on composeRecordEmail (string and options forms)', async () => {
+    const seen = [];
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'tok_compose',
+      fetchImpl: async (url, init) => {
+        seen.push({
+          url: String(url),
+          headers: init?.headers,
+          body: JSON.parse(String(init?.body ?? '{}')),
+        });
+        return Response.json({ ok: true, provider: 'ses', providerMessageId: 'ses_1' }, { status: 201 });
+      },
+    });
+
+    await client.composeRecordEmail(
+      'deal',
+      'deal_1',
+      { to_email: 'buyer@acme.test', subject: 'Hello', text: 'Body' },
+      'idem-compose-str-1',
+    );
+    await client.composeRecordEmail(
+      'deal',
+      'deal_1',
+      { to_email: 'buyer@acme.test', subject: 'Hello', text: 'Body' },
+      { idempotencyKey: 'idem-compose-opt-2' },
+    );
+
+    assert.equal(seen[0].headers['idempotency-key'], 'idem-compose-str-1');
+    assert.equal('idempotencyKey' in seen[0].body, false);
+    assert.equal(seen[1].headers['idempotency-key'], 'idem-compose-opt-2');
+    assert.equal('idempotencyKey' in seen[1].body, false);
   });
 
   it('encodes each segment in renameFilesystemPath and rejects traversal or empty paths', async () => {

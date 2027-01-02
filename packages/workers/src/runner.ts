@@ -328,6 +328,7 @@ export async function runWorkerTickForOrg(
       rateLimited: false,
       retryAfterAt: null,
       timeBudgetExceeded: false,
+      budget_exceeded: false,
       elapsedMs: 0,
       relationshipsRecomputed: 0,
       job: null,

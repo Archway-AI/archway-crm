@@ -44,6 +44,10 @@ const {
   executeUndoMerge,
 } = require('../src/components/MergeHistoryDrawer.tsx');
 
+const {
+  formatMergeErrorMessage,
+} = require('../src/components/DuplicateMergeDialog.tsx');
+
 const { crmSearch } = require('../src/components/crm-search.ts');
 const proxyRoute = require('../src/app/api/crm/[...path]/route.ts');
 
@@ -301,6 +305,24 @@ describe('Wave 12C UI: ListAttributeEditorDrawer, ListEntriesGrid, MultiValueChi
     );
     assert.equal(alreadyOut.ok, false);
     assert.equal(alreadyOut.alreadyUndone, true);
+
+    // Wave 15B P0-5: formatMergeErrorMessage explains 409 MERGE_COMMERCIAL_DEPENDENCY clearly
+    const depMsg = formatMergeErrorMessage(409, {
+      code: 'MERGE_COMMERCIAL_DEPENDENCY',
+      message: 'Blocked',
+      details: {
+        blocking_quotes: [
+          { id: 'q1', version_num: 1, status: 'sent', has_active_buyer_room: true },
+          { id: 'q2', version_num: 2, status: 'accepted', has_active_buyer_room: false },
+        ],
+        blocking_subscriptions: [{ id: 's1', plan_name: 'Enterprise Annual', status: 'active' }],
+      },
+    });
+    assert.match(depMsg, /commercial dependencies/i);
+    assert.match(depMsg, /2 blocking quotes \(sent\/accepted\)/);
+    assert.match(depMsg, /1 active buyer room/);
+    assert.match(depMsg, /1 linked subscription/);
+    assert.match(depMsg, /Keep that deal as the survivor/);
   });
 
   it('Cmd+K crmSearch exposes all 5 instant founder actions cleanly in Do group', async () => {

@@ -6,7 +6,13 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from archway_crm import ArchwayCrmClient, ArchwayCrmError, __version__
+from archway_crm import (
+    ArchwayCrmClient,
+    ArchwayCrmError,
+    ArchwayPaginationError,
+    ArchwayPaginationLimitError,
+    __version__,
+)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -294,36 +300,100 @@ class RequestTests(ClientTestCase):
             ],
         )
 
-    def test_iter_records_respects_max_pages(self):
+    def test_iter_records_exhausts_beyond_100_pages_5001_and_25001(self):
+        for total_records in (5001, 25001):
+            page_size = 50
+            calls = [0]
+
+            def responder(req, total=total_records, size=page_size, counter=calls):
+                counter[0] += 1
+                cursor = (req["body"] or {}).get("cursor")
+                start = int(cursor["sort_value"]) if cursor else 0
+                end = min(total, start + size)
+                rows = [{"id": f"rec_{i}"} for i in range(start, end)]
+                next_cursor = {"sort_value": end, "record_id": f"rec_{end}"} if end < total else None
+                return (200, {"ok": True, "rows": rows, "nextCursor": next_cursor})
+
+            with mock.patch.object(
+                self.crm,
+                "query_records",
+                side_effect=lambda slug, **kw: responder({"body": kw})[1],
+            ):
+                count = 0
+                last_id = None
+                for row in self.crm.iter_records("company", limit=page_size):
+                    count += 1
+                    last_id = row["id"]
+                self.assertEqual(count, total_records)
+                self.assertEqual(last_id, f"rec_{total_records - 1}")
+                self.assertEqual(calls[0], (total_records + page_size - 1) // page_size)
+
+    def test_iter_records_respects_max_pages_with_resumable_error_and_allow_truncate(self):
         self.reply(
-            (200, {"ok": True, "rows": [{"id": "c1"}], "nextCursor": {"sort_value": 1, "record_id": "id1"}}),
-            (200, {"ok": True, "rows": [{"id": "c2"}], "nextCursor": {"sort_value": 2, "record_id": "id2"}}),
-            (200, {"ok": True, "rows": [{"id": "c3"}], "nextCursor": {"sort_value": 3, "record_id": "id3"}}),
+            (200, {"ok": True, "rows": [{"id": "c1"}], "nextCursor": {"sort_value": 2, "record_id": "id2"}}),
+            (200, {"ok": True, "rows": [{"id": "c2"}], "nextCursor": {"sort_value": 3, "record_id": "id3"}}),
+            (200, {"ok": True, "rows": [{"id": "c3"}], "nextCursor": None}),
         )
-        rows = list(self.crm.iter_records("company", limit=1, max_pages=2))
-        self.assertEqual([r["id"] for r in rows], ["c1", "c2"])
+        collected = []
+        with self.assertRaises(ArchwayPaginationLimitError) as ctx:
+            for row in self.crm.iter_records("company", limit=1, max_pages=2):
+                collected.append(row["id"])
+        err = ctx.exception
+        self.assertEqual(err.code, "PAGINATION_LIMIT_EXCEEDED")
+        self.assertEqual(err.max_pages, 2)
+        self.assertEqual(err.pages_fetched, 2)
+        self.assertEqual(err.items_yielded, 2)
+        self.assertEqual(err.next_cursor, {"sort_value": 3, "record_id": "id3"})
+        self.assertEqual(collected, ["c1", "c2"])
         self.assertEqual(len(self.server.seen), 2)
 
-    def test_iter_records_stops_on_echoed_initial_or_reordered_cursor(self):
+        # Resume cleanly with err.next_cursor
+        for row in self.crm.iter_records("company", limit=1, cursor=err.next_cursor):
+            collected.append(row["id"])
+        self.assertEqual(collected, ["c1", "c2", "c3"])
+
+        # Explicit allow_truncate=True stops cleanly without raising
+        self.server.seen.clear()
+        self.server.replies.clear()
+        self.reply(
+            (200, {"ok": True, "rows": [{"id": "t1"}], "nextCursor": {"sort_value": 2, "record_id": "id2"}}),
+            (200, {"ok": True, "rows": [{"id": "t2"}], "nextCursor": {"sort_value": 3, "record_id": "id3"}}),
+        )
+        rows = list(self.crm.iter_records("company", limit=1, max_pages=2, allow_truncate=True))
+        self.assertEqual([r["id"] for r in rows], ["t1", "t2"])
+        self.assertEqual(len(self.server.seen), 2)
+
+    def test_iter_records_raises_on_echoed_initial_or_reordered_cursor_loop(self):
         initial_cursor = {"record_id": "id1", "sort_value": 42}
         self.reply(
             (200, {"ok": True, "rows": [{"id": "r1"}], "nextCursor": {"sort_value": 42, "record_id": "id1"}}),
             (200, {"ok": True, "rows": [{"id": "r2_unreachable"}], "nextCursor": None}),
         )
-        rows = list(self.crm.iter_records("deal", cursor=initial_cursor, limit=10, max_pages=5))
-        self.assertEqual([r["id"] for r in rows], ["r1"])
+        seen_rows = []
+        with self.assertRaises(ArchwayPaginationError) as ctx1:
+            for row in self.crm.iter_records("deal", cursor=initial_cursor, limit=10):
+                seen_rows.append(row["id"])
+        self.assertEqual(ctx1.exception.code, "PAGINATION_CURSOR_LOOP")
+        self.assertEqual(ctx1.exception.pages_fetched, 1)
+        self.assertEqual(ctx1.exception.items_yielded, 1)
+        self.assertEqual(seen_rows, ["r1"])
         self.assertEqual(len(self.server.seen), 1)
 
         self.server.seen.clear()
         self.server.replies.clear()
         self.reply(
             (200, {"ok": True, "rows": [{"id": "p1"}], "nextCursor": {"sort_value": 100, "record_id": "id2"}}),
-            (200, {"ok": True, "rows": [{"id": "p2"}], "nextCursor": {"record_id": "id2", "sort_value": 100}}),
-            (200, {"ok": True, "rows": [{"id": "p3_unreachable"}], "nextCursor": None}),
+            (200, {"ok": True, "rows": [{"id": "p2"}], "nextCursor": {"sort_value": 200, "record_id": "id3"}}),
+            (200, {"ok": True, "rows": [{"id": "p3"}], "nextCursor": {"record_id": "id2", "sort_value": 100}}),
         )
-        rows2 = list(self.crm.iter_records("deal", limit=1, max_pages=5))
-        self.assertEqual([r["id"] for r in rows2], ["p1", "p2"])
-        self.assertEqual(len(self.server.seen), 2)
+        seen_rows2 = []
+        with self.assertRaises(ArchwayPaginationError) as ctx2:
+            for row in self.crm.iter_records("deal", limit=1):
+                seen_rows2.append(row["id"])
+        self.assertEqual(ctx2.exception.pages_fetched, 3)
+        self.assertEqual(ctx2.exception.items_yielded, 3)
+        self.assertEqual(seen_rows2, ["p1", "p2", "p3"])
+        self.assertEqual(len(self.server.seen), 3)
 
 
 class FailureTests(ClientTestCase):

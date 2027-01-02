@@ -325,6 +325,22 @@ export function buildErrorRemediation(code: string, details?: unknown): AgentErr
         action: 'reconcile_before_retrying',
         hint: 'A prior request with this Idempotency-Key may have committed, but its durable receipt could not be saved. Read the target resource to confirm whether the change landed before issuing a fresh Idempotency-Key.',
       };
+    case 'EMAIL_DELIVERY_UNCERTAIN':
+    case 'DELIVERY_UNCERTAIN':
+      return {
+        action: 'reconcile_outbound_mail_intent',
+        hint: 'An outbound email dispatch has an uncertain delivery status on a non-idempotent transport. Inspect provider delivery logs, then confirm delivery or release for retry via /v1/ops/delivery-health/outbound-mail/{intentKey}/confirm-sent or /release-for-retry before retrying.',
+      };
+    case 'MERGE_COMMERCIAL_DEPENDENCY':
+      return {
+        action: 'resolve_commercial_dependencies_or_swap_survivor',
+        hint: 'The deal being archived has active quotes, buyer rooms, pending signers, or linked subscriptions. Keep that deal as the survivor, or void/resolve its commercial dependencies before merging.',
+      };
+    case 'DEAL_ARCHIVED_OR_MERGED':
+      return {
+        action: 'target_active_survivor_deal',
+        hint: 'The quote belongs to a deal that has been archived or merged. Inspect the survivor deal before issuing or accepting a replacement quote.',
+      };
     case 'MAILBOX_SEND_DELIVERY_UNCERTAIN':
     case 'MAILBOX_DELIVERY_PERSISTENCE_UNCERTAIN':
       return {

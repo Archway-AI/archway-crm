@@ -50,6 +50,48 @@ export function distinctRecords(first: unknown, second: unknown) {
     !!second.trim() && first.trim().toLowerCase() !== second.trim().toLowerCase();
 }
 
+export interface MergeApiErrorShape {
+  code?: string;
+  message?: string;
+  details?: {
+    blocking_quotes?: Array<{ id?: string; version_num?: number; status?: string; has_active_buyer_room?: boolean; has_pending_signers?: boolean }>;
+    blocking_subscriptions?: Array<{ id?: string; plan_name?: string; status?: string }>;
+    active_buyer_room_token_ids?: string[];
+  };
+}
+
+export function formatMergeErrorMessage(status: number, error?: MergeApiErrorShape | null): string {
+  if (status === 409 && error?.code === 'MERGE_COMMERCIAL_DEPENDENCY') {
+    const quotes = Array.isArray(error.details?.blocking_quotes) ? error.details!.blocking_quotes : [];
+    const subs = Array.isArray(error.details?.blocking_subscriptions) ? error.details!.blocking_subscriptions : [];
+    const directRooms = Array.isArray(error.details?.active_buyer_room_token_ids)
+      ? error.details!.active_buyer_room_token_ids.length
+      : 0;
+    const summaryParts: string[] = [];
+    if (quotes.length > 0) {
+      const statuses = [...new Set(quotes.map((q) => q.status).filter(Boolean))].join('/');
+      summaryParts.push(
+        `${quotes.length} blocking quote${quotes.length === 1 ? '' : 's'}${statuses ? ` (${statuses})` : ''}`,
+      );
+    }
+    const activeRooms = quotes.filter((q) => q.has_active_buyer_room).length + directRooms;
+    if (activeRooms > 0) {
+      summaryParts.push(`${activeRooms} active buyer room${activeRooms === 1 ? '' : 's'}`);
+    }
+    if (subs.length > 0) {
+      summaryParts.push(`${subs.length} linked subscription${subs.length === 1 ? '' : 's'}`);
+    }
+    if (summaryParts.length > 0) {
+      return `Merge blocked due to commercial dependencies on the archived deal (${summaryParts.join(', ')}). Keep that deal as the survivor, or void/resolve its active quotes, buyer rooms, and subscriptions before merging.`;
+    }
+    return (
+      error.message ??
+      'Merge blocked: the deal being archived has active quotes, buyer rooms, or linked subscriptions. Swap which deal is kept or resolve those dependencies first.'
+    );
+  }
+  return error?.message ?? `Merge failed (${status}).`;
+}
+
 function displayVal(val: unknown, kind: FieldSpec['kind'], currency: unknown): string {
   if (val === null || val === undefined || String(val).trim() === '') return 'Empty';
   if (kind === 'money') return formatCurrencyCents(Number(val), String(currency ?? ''));
@@ -201,10 +243,10 @@ export function DuplicateMergeDialog({
         winnerId?: string;
         loserId?: string;
         redirectRecorded?: boolean;
-        error?: { message?: string };
+        error?: MergeApiErrorShape;
       };
       if (!res.ok || !json.ok || json.winnerId !== winnerId || json.loserId !== loserId || !json.redirectRecorded) {
-        setErrorMsg(json.error?.message ?? `Merge failed (${res.status}).`);
+        setErrorMsg(formatMergeErrorMessage(res.status, json.error));
         return;
       }
       // Keep the local owner label paired with the selected assignment after confirmation.

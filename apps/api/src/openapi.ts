@@ -2141,6 +2141,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
           acknowledged_unadvanced_count: { type: 'integer', minimum: 0 },
           pending_buyer_effects_count: { type: 'integer', minimum: 0 },
           dead_letter_buyer_effects_count: { type: 'integer', minimum: 0 },
+          uncertain_quote_deliveries_count: { type: 'integer', minimum: 0 },
+          uncertain_outbound_mail_intents_count: { type: 'integer', minimum: 0 },
           unhealthy_mailboxes_count: { type: 'integer', minimum: 0 },
           pending_approvals_count: { type: 'integer', minimum: 0 },
           consent_suppressed_people_count: { type: 'integer', minimum: 0 },
@@ -2173,6 +2175,8 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
           }),
         },
         buyer_effects: anyArr,
+        uncertain_quote_deliveries: anyArr,
+        uncertain_outbound_mail_intents: anyArr,
         mailboxes: anyArr,
         pending_approvals: anyArr,
         upcoming_cadences: anyArr,
@@ -2238,6 +2242,26 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         quote: anyObj,
       },
       ['ok', 'already_resolved', 'quote'],
+    ),
+    OutboundMailDeliveryConfirmSentRequest: obj(
+      {
+        provider_message_id: { type: ['string', 'null'], maxLength: 512 },
+        reason: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+      { required: ['reason'], additionalProperties: false },
+    ),
+    OutboundMailDeliveryReleaseRequest: obj(
+      {
+        reason: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+      { required: ['reason'], additionalProperties: false },
+    ),
+    OutboundMailDeliveryReconcileEnvelope: envelope(
+      {
+        already_resolved: { type: 'boolean' },
+        intent: anyObj,
+      },
+      ['ok', 'already_resolved', 'intent'],
     ),
     McpRpcResponse: obj(
       {
@@ -5199,6 +5223,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     params: [{ name: 'quoteId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
     body: 'QuoteDeliveryReleaseRequest',
     response: 'QuoteDeliveryReconcileEnvelope',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/outbound-mail/{intentKey}/confirm-sent', {
+    tags: ['System'],
+    summary: 'Confirm an uncertain outbound compose-email intent as delivered in provider logs and transition state to completed',
+    params: [{ name: 'intentKey', in: 'path', required: true, schema: { type: 'string', minLength: 1, maxLength: 256 } }],
+    body: 'OutboundMailDeliveryConfirmSentRequest',
+    response: 'OutboundMailDeliveryReconcileEnvelope',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/ops/delivery-health/outbound-mail/{intentKey}/release-for-retry', {
+    tags: ['System'],
+    summary: 'Release an uncertain outbound compose-email intent for explicit retry after operator verifies non-delivery in provider logs',
+    params: [{ name: 'intentKey', in: 'path', required: true, schema: { type: 'string', minLength: 1, maxLength: 256 } }],
+    body: 'OutboundMailDeliveryReleaseRequest',
+    response: 'OutboundMailDeliveryReconcileEnvelope',
     errors: ['400', '403', '404', '409', '422'],
   });
 

@@ -956,7 +956,17 @@ export function registerAuthAndIdempotencyMiddleware(app: ApiApp, appCtx: CrmApp
               };
 
               const captured = await captureCacheableIdempotentResponse(c.res);
-              if (captured) {
+              // Do not cache 409 delivery-uncertain state-machine guard responses so operator
+              // reconciliation (confirm-sent / release-for-retry) immediately takes effect on retry.
+              const isTransientUncertainGuard =
+                status === 409 &&
+                captured !== null &&
+                /"(?:EMAIL_DELIVERY_UNCERTAIN|QUOTE_DELIVERY_UNCERTAIN|MAILBOX_SEND_DELIVERY_UNCERTAIN|DELIVERY_UNCERTAIN)"/.test(
+                  captured.responseBody,
+                );
+              if (isTransientUncertainGuard) {
+                shouldRelease = true;
+              } else if (captured) {
                 try {
                   completed = await restIdempotency.complete(actor.orgId, {
                     actorScope,
