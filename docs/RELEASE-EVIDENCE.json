@@ -31,19 +31,19 @@
   "rls_tenant_tables": 111,
   "public_tables": 112,
   "openapi": {
-    "paths": 318,
-    "operations": 382,
-    "v1_operations": 376,
-    "schemas": 463,
-    "v1_json_2xx_operations": 360,
-    "strict_multi_key_2xx_operations": 360,
+    "paths": 326,
+    "operations": 391,
+    "v1_operations": 385,
+    "schemas": 476,
+    "v1_json_2xx_operations": 369,
+    "strict_multi_key_2xx_operations": 369,
     "mcp_rpc_2xx_operations": 0,
     "ok_only_2xx_operations": 0,
     "ok_envelope_2xx_operations": 0,
-    "hosted_raw_bytes": 431621,
-    "hosted_gzip_bytes": 51168,
-    "local_raw_bytes": 431549,
-    "local_gzip_bytes": 51145
+    "hosted_raw_bytes": 444022,
+    "hosted_gzip_bytes": 52443,
+    "local_raw_bytes": 443950,
+    "local_gzip_bytes": 52415
   },
   "mcp": {
     "total_tools": 94,
@@ -60,8 +60,8 @@
     "browser_e2e_lines": 3711
   },
   "module_lines": {
-    "app.ts": 14254,
-    "repository.ts": 9375,
+    "app.ts": 14263,
+    "repository.ts": 9552,
     "route.ts": 4595,
     "phase4.ts": 126
   },

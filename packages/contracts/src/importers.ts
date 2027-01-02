@@ -13,6 +13,52 @@ export { isValidIsoCurrency, parseMoneyCents, parseMoneyCentsDetailed, type Pars
 
 export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo';
 
+export type MigrationImportSource = MigrationSource | 'generic';
+
+export type InferredCustomFieldType = 'text' | 'number' | 'date' | 'boolean' | 'select';
+
+export interface InferredCustomFieldMetadata {
+  object_slug: 'company' | 'person' | 'deal';
+  slug: string;
+  label: string;
+  inferred_field_type: InferredCustomFieldType;
+  sample_values: string[];
+  non_null_count: number;
+  options?: string[];
+}
+
+export type ParsedIncumbentActivityKind = 'note' | 'call' | 'email' | 'meeting' | 'task' | 'task_done';
+
+export interface ParsedIncumbentActivity {
+  source_row_number: number;
+  source_external_id: string | null;
+  kind: ParsedIncumbentActivityKind;
+  summary: string;
+  body_text: string | null;
+  occurred_at: string | null;
+  due_at: string | null;
+  task_status: 'open' | 'completed' | 'cancelled';
+  task_priority: 'low' | 'normal' | 'high' | 'urgent';
+  owner_raw: string | null;
+  owner_id: string | null;
+  contact_external_id: string | null;
+  contact_external_ids: string[];
+  contact_email: string | null;
+  company_external_id: string | null;
+  company_external_ids: string[];
+  company_domain: string | null;
+  deal_external_id: string | null;
+  deal_external_ids: string[];
+}
+
+export interface ParsedIncumbentActivitiesResult<S extends MigrationImportSource = MigrationImportSource> {
+  source: S;
+  activities: ParsedIncumbentActivity[];
+  unmappedOwners: string[];
+  conflicts: MigrationParseConflict[];
+  warnings: string[];
+}
+
 export type MigrationNumberFormat = 'auto' | 'us' | 'eu';
 
 export type MigrationDateFormat = 'auto' | 'iso' | 'mdy' | 'dmy';
@@ -43,7 +89,7 @@ export type MigrationParseConflictCode =
   | 'AMBIGUOUS_DATE_FORMAT';
 
 export interface MigrationParseConflict {
-  object: 'company' | 'person' | 'deal';
+  object: 'company' | 'person' | 'deal' | 'activity' | 'task';
   reason:
     | 'invalid_currency'
     | 'currency_conflict'
@@ -73,14 +119,16 @@ export interface MigrationParseConflict {
   action: 'skipped';
 }
 
-export interface NormalizedMigrationBundle {
-  source: MigrationSource;
+export interface NormalizedMigrationBundle<S extends MigrationImportSource = MigrationSource> {
+  source: S;
   companies: Array<Record<string, unknown>>;
   people: Array<Record<string, unknown>>;
   deals: Array<Record<string, unknown>>;
   listAssignments: Array<{ listSlug: string; listName: string; email: string }>;
   won_revenue_by_quarter: Record<string, Record<string, number>>;
   unattributed_won_cents: number;
+  unmappedOwners: string[];
+  inferredCustomFields: InferredCustomFieldMetadata[];
   conflicts: MigrationParseConflict[];
   warnings: string[];
 }
@@ -106,6 +154,12 @@ export interface ParseIncumbentOptions {
   numberFormat?: MigrationNumberFormat;
   dateFormat?: MigrationDateFormat;
   stageMap?: Readonly<Record<string, string>>;
+  ownerMap?: Readonly<Record<string, string>>;
+  pipelineMap?: Readonly<Record<string, string>>;
+  preserveCustomSchema?: boolean;
+  columnMaps?: Readonly<
+    Partial<Record<'company' | 'person' | 'deal' | 'activity' | 'list', Readonly<Record<string, string>>>>
+  >;
   confirmAmbiguousMatches?: boolean;
   /**
    * When true (used by CrmPhase4Repository.executeIncumbentMigration), amounts without an explicit
@@ -823,7 +877,7 @@ export function sortWonRevenueByQuarter(
 
 function parseProbabilityBps(
   row: Record<string, unknown>,
-  source: MigrationSource,
+  source: MigrationImportSource,
   dealTitle: string,
   warnings: string[],
 ): number | undefined {
@@ -1550,20 +1604,149 @@ function firstPresentValue(row: Record<string, unknown>, keys: readonly string[]
   return undefined;
 }
 
+function lookupCaseInsensitiveMap(
+  raw: string | undefined,
+  map?: Readonly<Record<string, string>>,
+): string | undefined {
+  if (!raw || !map) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (Object.hasOwn(map, trimmed)) {
+    const exact = map[trimmed]?.trim();
+    if (exact) return exact;
+  }
+  const lower = trimmed.toLowerCase();
+  for (const [k, v] of Object.entries(map)) {
+    if (k.trim().toLowerCase() === lower) {
+      const val = v.trim();
+      if (val) return val;
+    }
+  }
+  return undefined;
+}
+
+const SYNTHETIC_CUSTOM_FIELD_SLUGS = new Set([
+  'secondary_domains',
+  'secondary_emails',
+  'annual_revenue_cents',
+  'estimated_arr_cents',
+  'external_refs',
+  'source_owner_id',
+  'employee_count',
+  'city',
+  'state',
+  'country',
+  'lifecycle_stage',
+  'lead_status',
+  'deal_type',
+  'description',
+]);
+
+const INFER_BOOL_RE = /^(?:true|false|yes|no)$/i;
+const INFER_NUM_RE = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/;
+const INFER_ISO_TS_RE = /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function humanizeFieldLabel(slug: string, rawHeader?: string): string {
+  const cleanedRaw = rawHeader?.trim();
+  if (cleanedRaw && cleanedRaw.length <= 128) return cleanedRaw;
+  return slug
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+    .slice(0, 128) || slug;
+}
+
+function inferCustomFieldType(
+  values: readonly string[],
+  dateFormat: MigrationDateFormat,
+): { fieldType: InferredCustomFieldType; options?: string[] } {
+  if (values.length === 0) return { fieldType: 'text' };
+  if (values.every((v) => INFER_BOOL_RE.test(v))) {
+    return { fieldType: 'boolean' };
+  }
+  if (
+    values.every((v) => {
+      if (!INFER_NUM_RE.test(v)) return false;
+      const n = Number(v.replaceAll(',', ''));
+      return Number.isFinite(n);
+    })
+  ) {
+    return { fieldType: 'number' };
+  }
+  if (
+    values.every((v) => {
+      if (INFER_ISO_TS_RE.test(v)) {
+        return parseImportDate(v.slice(0, 10), 'iso').ok;
+      }
+      const parsed = parseImportDate(v, dateFormat);
+      return parsed.ok && Boolean(parsed.date);
+    })
+  ) {
+    return { fieldType: 'date' };
+  }
+  const distinct = [...new Set(values)];
+  const maxLen = distinct.reduce((m, v) => Math.max(m, v.length), 0);
+  if (
+    values.length >= 2 &&
+    distinct.length >= 2 &&
+    distinct.length <= 15 &&
+    maxLen <= 48 &&
+    (values.length > distinct.length || distinct.length <= 3)
+  ) {
+    return { fieldType: 'select', options: distinct.sort((a, b) => a.localeCompare(b)) };
+  }
+  return { fieldType: 'text' };
+}
+
+function buildInferredCustomFields(
+  acc: Map<string, { objectSlug: 'company' | 'person' | 'deal'; slug: string; rawHeader?: string; values: string[] }>,
+  dateFormat: MigrationDateFormat,
+): InferredCustomFieldMetadata[] {
+  const out: InferredCustomFieldMetadata[] = [];
+  const entries = [...acc.values()].sort((a, b) =>
+    a.objectSlug !== b.objectSlug ? a.objectSlug.localeCompare(b.objectSlug) : a.slug.localeCompare(b.slug),
+  );
+  for (const entry of entries) {
+    if (entry.values.length === 0) continue;
+    if (!/^[a-z][a-z0-9_]{0,62}$/.test(entry.slug)) continue;
+    const { fieldType, options } = inferCustomFieldType(entry.values, dateFormat);
+    const sampleValues: string[] = [];
+    const seenSamples = new Set<string>();
+    for (const v of entry.values) {
+      if (seenSamples.has(v)) continue;
+      seenSamples.add(v);
+      sampleValues.push(v.slice(0, 120));
+      if (sampleValues.length >= 5) break;
+    }
+    out.push({
+      object_slug: entry.objectSlug,
+      slug: entry.slug,
+      label: humanizeFieldLabel(entry.slug, entry.rawHeader),
+      inferred_field_type: fieldType,
+      sample_values: sampleValues,
+      non_null_count: entry.values.length,
+      ...(options ? { options } : {}),
+    });
+  }
+  return out;
+}
+
 /**
- * Deterministic one-click migration normalizer for Salesforce, HubSpot, Folk, Attio, and Apollo CRM exports.
+ * Deterministic one-click migration normalizer for Salesforce, HubSpot, Folk, Attio, Apollo, and Generic CRM exports.
  * Preserves field presence for non-destructive partial re-imports, maps operational consent states,
- * separates prospect annual revenue from customer ARR, and preserves unknown columns in `custom_fields`.
+ * applies owner/pipeline/stage maps, infers custom field metadata, separates prospect annual revenue
+ * from customer ARR, and preserves unknown columns in `custom_fields`.
  */
-export function parseIncumbentCrmExport(
-  source: MigrationSource,
+export function parseIncumbentCrmExport<S extends MigrationImportSource = MigrationSource>(
+  source: S,
   files: {
     companiesCsv?: string;
     peopleCsv?: string;
     dealsCsv?: string;
   },
   opts: ParseIncumbentOptions = {},
-): NormalizedMigrationBundle {
+): NormalizedMigrationBundle<S> {
   const defaultPipeline = opts.defaultPipelineSlug?.trim() || 'sales';
   const numberFormat: MigrationNumberFormat = opts.numberFormat ?? 'auto';
   const dateFormat: MigrationDateFormat = opts.dateFormat ?? 'auto';
@@ -1573,15 +1756,62 @@ export function parseIncumbentCrmExport(
   const listAssignments: Array<{ listSlug: string; listName: string; email: string }> = [];
   const wonRevenueByQuarterRaw: Record<string, Record<string, number>> = {};
   let unattributedWonCents = 0;
+  const unmappedOwnersSet = new Set<string>();
+  const customFieldAcc = new Map<
+    string,
+    { objectSlug: 'company' | 'person' | 'deal'; slug: string; rawHeader?: string; values: string[] }
+  >();
   const conflicts: MigrationParseConflict[] = [];
   const warnings: string[] = [];
+
+  const recordCustomFieldSample = (
+    objectSlug: 'company' | 'person' | 'deal',
+    slug: string,
+    rawVal: unknown,
+    rawHeader?: string,
+  ) => {
+    if (SYNTHETIC_CUSTOM_FIELD_SLUGS.has(slug)) return;
+    const strVal = rawVal === undefined || rawVal === null ? '' : String(rawVal).trim();
+    if (!strVal) return;
+    const key = `${objectSlug}:${slug}`;
+    let entry = customFieldAcc.get(key);
+    if (!entry) {
+      entry = { objectSlug, slug, rawHeader, values: [] };
+      customFieldAcc.set(key, entry);
+    }
+    entry.values.push(strVal);
+  };
+
+  const resolveMappedOwner = (
+    explicitOwnerId: string | undefined,
+    sourceOwnerId: string | undefined,
+  ): { ownerId?: string; sourceOwnerId?: string } => {
+    const rawCandidate = sourceOwnerId || explicitOwnerId;
+    if (!rawCandidate) return {};
+    const mapped = lookupCaseInsensitiveMap(rawCandidate, opts.ownerMap);
+    if (mapped) {
+      return { ownerId: mapped, sourceOwnerId: rawCandidate };
+    }
+    const hasOwnerMap = Boolean(opts.ownerMap && Object.keys(opts.ownerMap).length > 0);
+    if (explicitOwnerId && !hasOwnerMap) {
+      return { ownerId: explicitOwnerId, sourceOwnerId: rawCandidate };
+    }
+    unmappedOwnersSet.add(rawCandidate);
+    return {
+      ...(explicitOwnerId ? { ownerId: explicitOwnerId } : {}),
+      sourceOwnerId: rawCandidate,
+    };
+  };
 
   const parseStrictMigrationCsv = (
     csvText: string,
     object: 'company' | 'person' | 'deal',
     fileField: 'companies_csv' | 'people_csv' | 'deals_csv',
   ) => {
-    const parsed = parseCsvRecords(csvText, 'raw_import');
+    const colMap = opts.columnMaps?.[object]
+      ? { ...opts.columnMaps[object] }
+      : undefined;
+    const parsed = parseCsvRecords(csvText, 'raw_import', colMap, { dateFormat });
     if (parsed.fatalError) {
       throw new CsvMalformedError(parsed.fatalError.message, parsed.fatalError.line, {
         ...(parsed.fatalError.details ?? {}),
@@ -1596,6 +1826,7 @@ export function parseIncumbentCrmExport(
         conflicts.push({
           object,
           reason: 'malformed_csv_row',
+          source_row_number: err.sourceRowNumber,
           line: err.line,
           message: err.message,
           matched_ids: [],
@@ -1689,9 +1920,18 @@ export function parseIncumbentCrmExport(
       }
       let currency = companyCurrencyRes.currency;
 
+      const rawHeaderByNorm = new Map<string, string>();
+      for (const entry of companyRawEntries) {
+        if (!rawHeaderByNorm.has(entry.normalizedHeader)) {
+          rawHeaderByNorm.set(entry.normalizedHeader, entry.rawHeader);
+        }
+      }
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
-        if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
+        if (!knownKeys.has(k) && v !== undefined && v !== '') {
+          customFields[k] = v;
+          recordCustomFieldSample('company', k, v, rawHeaderByNorm.get(k));
+        }
       }
       if (secondaryDomains.length > 0) {
         customFields.secondary_domains = secondaryDomains;
@@ -1877,7 +2117,10 @@ export function parseIncumbentCrmExport(
       const state = firstNonEmpty(r, ['state']) || undefined;
       const country = firstNonEmpty(r, ['country']) || undefined;
       const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
-      const sourceOwnerId = firstNonEmpty(r, companyOwnerKeys) || undefined;
+      const rawSourceOwnerId = firstNonEmpty(r, companyOwnerKeys) || undefined;
+      const ownerResolved = resolveMappedOwner(explicitOwnerId, rawSourceOwnerId);
+      const resolvedOwnerId = ownerResolved.ownerId;
+      const sourceOwnerId = ownerResolved.sourceOwnerId;
 
       const presentFields: string[] = [];
       if (name) presentFields.push('name');
@@ -1890,10 +2133,11 @@ export function parseIncumbentCrmExport(
       if (city) presentFields.push('city');
       if (state) presentFields.push('state');
       if (country) presentFields.push('country');
-      if (explicitOwnerId) presentFields.push('owner_id');
+      if (resolvedOwnerId) presentFields.push('owner_id');
       if (sourceOwnerId) presentFields.push('source_owner_id');
 
       companies.push({
+        source_row_number: sourceRowNumber,
         name: name || undefined,
         ...(extId ? { external_id: extId } : {}),
         domain_norm: domain,
@@ -1912,7 +2156,7 @@ export function parseIncumbentCrmExport(
         ...(city ? { city } : {}),
         ...(state ? { state } : {}),
         ...(country ? { country } : {}),
-        ...(explicitOwnerId ? { owner_id: explicitOwnerId } : {}),
+        ...(resolvedOwnerId ? { owner_id: resolvedOwnerId } : {}),
         ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
@@ -1960,6 +2204,7 @@ export function parseIncumbentCrmExport(
 
     for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
       const r = parsed.rows[rowIdx]!;
+      const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
       const rawEntries = parsed.rawRows[rowIdx] ?? [];
       const identities = extractContactEmailIdentitiesFromRow(r, rawEntries);
       const email = identities.primaryEmail ?? undefined;
@@ -1995,7 +2240,10 @@ export function parseIncumbentCrmExport(
       const lifecycleStage = firstNonEmpty(r, ['lifecyclestage', 'lifecycle_stage']) || undefined;
       const leadStatus = firstNonEmpty(r, ['hs_lead_status', 'lead_status', 'leadstatus']) || undefined;
       const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
-      const sourceOwnerId = firstNonEmpty(r, personOwnerKeys) || undefined;
+      const rawSourceOwnerId = firstNonEmpty(r, personOwnerKeys) || undefined;
+      const ownerResolved = resolveMappedOwner(explicitOwnerId, rawSourceOwnerId);
+      const resolvedOwnerId = ownerResolved.ownerId;
+      const sourceOwnerId = ownerResolved.sourceOwnerId;
       const companyDomain = extractFirstDomain(
         firstNonEmpty(r, [
           'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
@@ -2046,10 +2294,17 @@ export function parseIncumbentCrmExport(
         }
       }
 
+      const personRawHeaderByNorm = new Map<string, string>();
+      for (const entry of rawEntries) {
+        if (!personRawHeaderByNorm.has(entry.normalizedHeader)) {
+          personRawHeaderByNorm.set(entry.normalizedHeader, entry.rawHeader);
+        }
+      }
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
         if (!knownKeys.has(k) && !isConsentImportColumn(k) && !isRecognizedEmailColumn(k) && v !== undefined && v !== '') {
           customFields[k] = v;
+          recordCustomFieldSample('person', k, v, personRawHeaderByNorm.get(k));
         }
       }
       if (secondaryEmails.length > 0) {
@@ -2068,7 +2323,7 @@ export function parseIncumbentCrmExport(
       if (title) presentFields.push('title');
       if (lifecycleStage) presentFields.push('lifecycle_stage');
       if (leadStatus) presentFields.push('lead_status');
-      if (explicitOwnerId) presentFields.push('owner_id');
+      if (resolvedOwnerId) presentFields.push('owner_id');
       if (sourceOwnerId) presentFields.push('source_owner_id');
       if (companyDomain) presentFields.push('company_domain');
       if (companyName) presentFields.push('company_name');
@@ -2076,6 +2331,7 @@ export function parseIncumbentCrmExport(
       if (consentState) presentFields.push('consent_state');
 
       people.push({
+        source_row_number: sourceRowNumber,
         first_name: firstName || undefined,
         last_name: lastName || undefined,
         ...(extId ? { external_id: extId } : {}),
@@ -2085,7 +2341,7 @@ export function parseIncumbentCrmExport(
         title,
         ...(lifecycleStage ? { lifecycle_stage: lifecycleStage } : {}),
         ...(leadStatus ? { lead_status: leadStatus } : {}),
-        ...(explicitOwnerId ? { owner_id: explicitOwnerId } : {}),
+        ...(resolvedOwnerId ? { owner_id: resolvedOwnerId } : {}),
         ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
@@ -2151,7 +2407,8 @@ export function parseIncumbentCrmExport(
       }
       const extId = firstNonEmpty(r, dealExtIdKeys);
 
-      const rawPipeline = firstNonEmpty(r, ['pipeline', 'pipeline_slug', 'deal_pipeline']);
+      const rawPipelineInput = firstNonEmpty(r, ['pipeline', 'pipeline_slug', 'deal_pipeline']);
+      const rawPipeline = lookupCaseInsensitiveMap(rawPipelineInput, opts.pipelineMap) ?? rawPipelineInput;
       let explicitCsvPipeline: string | undefined;
       let fallbackFromInvalidPipeline = false;
       if (rawPipeline) {
@@ -2312,7 +2569,10 @@ export function parseIncumbentCrmExport(
       const dealType = firstNonEmpty(r, ['dealtype', 'deal_type']) || undefined;
       const description = firstNonEmpty(r, ['description', 'deal_description']) || undefined;
       const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
-      const sourceOwnerId = firstNonEmpty(r, dealOwnerKeys) || undefined;
+      const rawSourceOwnerId = firstNonEmpty(r, dealOwnerKeys) || undefined;
+      const ownerResolved = resolveMappedOwner(explicitOwnerId, rawSourceOwnerId);
+      const resolvedOwnerId = ownerResolved.ownerId;
+      const sourceOwnerId = ownerResolved.sourceOwnerId;
 
       const companyDomain = extractFirstDomain(
         firstNonEmpty(r, ['company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains']),
@@ -2407,9 +2667,18 @@ export function parseIncumbentCrmExport(
         continue;
       }
 
+      const dealRawHeaderByNorm = new Map<string, string>();
+      for (const entry of dealRawEntries) {
+        if (!dealRawHeaderByNorm.has(entry.normalizedHeader)) {
+          dealRawHeaderByNorm.set(entry.normalizedHeader, entry.rawHeader);
+        }
+      }
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
-        if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
+        if (!knownKeys.has(k) && v !== undefined && v !== '') {
+          customFields[k] = v;
+          recordCustomFieldSample('deal', k, v, dealRawHeaderByNorm.get(k));
+        }
       }
 
       const pipelineSlug =
@@ -2427,7 +2696,7 @@ export function parseIncumbentCrmExport(
       if (closeDate !== undefined) presentFields.push('close_date');
       if (dealType !== undefined) presentFields.push('deal_type');
       if (description !== undefined) presentFields.push('description');
-      if (explicitOwnerId !== undefined) presentFields.push('owner_id');
+      if (resolvedOwnerId !== undefined) presentFields.push('owner_id');
       if (sourceOwnerId !== undefined) presentFields.push('source_owner_id');
       if (companyDomain !== undefined) presentFields.push('company_domain');
       if (companyName !== undefined) presentFields.push('company_name');
@@ -2450,6 +2719,7 @@ export function parseIncumbentCrmExport(
       }
 
       deals.push({
+        source_row_number: sourceRowNumber,
         title,
         ...(extId ? { external_id: extId } : {}),
         pipeline_slug: pipelineSlug,
@@ -2467,7 +2737,7 @@ export function parseIncumbentCrmExport(
         close_date: closeDate,
         ...(dealType !== undefined ? { deal_type: dealType } : {}),
         ...(description !== undefined ? { description } : {}),
-        ...(explicitOwnerId !== undefined ? { owner_id: explicitOwnerId } : {}),
+        ...(resolvedOwnerId !== undefined ? { owner_id: resolvedOwnerId } : {}),
         ...(sourceOwnerId !== undefined ? { source_owner_id: sourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
@@ -2481,6 +2751,8 @@ export function parseIncumbentCrmExport(
     }
   }
 
+  const inferredCustomFields = buildInferredCustomFields(customFieldAcc, dateFormat);
+
   return {
     source,
     companies,
@@ -2489,6 +2761,349 @@ export function parseIncumbentCrmExport(
     listAssignments,
     won_revenue_by_quarter: sortWonRevenueByQuarter(wonRevenueByQuarterRaw),
     unattributed_won_cents: unattributedWonCents,
+    unmappedOwners: [...unmappedOwnersSet].sort((a, b) => a.localeCompare(b)),
+    inferredCustomFields,
+    conflicts,
+    warnings,
+  };
+}
+
+function parseImportTimestamp(
+  raw: string,
+  dateFormat: MigrationDateFormat = 'auto',
+): { ok: boolean; iso?: string; code?: 'AMBIGUOUS_DATE_FORMAT' | 'INVALID_DATE'; message?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true };
+
+  // HubSpot hs_timestamp / epoch milliseconds (12-14 digits) or epoch seconds (10 digits)
+  if (/^\d{12,14}$/.test(trimmed)) {
+    const ms = Number(trimmed);
+    const dt = new Date(ms);
+    if (Number.isFinite(dt.getTime())) return { ok: true, iso: dt.toISOString() };
+  }
+  if (/^\d{10}$/.test(trimmed)) {
+    const ms = Number(trimmed) * 1000;
+    const dt = new Date(ms);
+    if (Number.isFinite(dt.getTime())) return { ok: true, iso: dt.toISOString() };
+  }
+
+  // Full ISO-8601 timestamp with time component (e.g. 2025-07-01T15:30:00Z or 2025-07-01 15:30:00)
+  const isoTsMatch = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)(Z|[+-]\d{2}:?\d{2})?$/.exec(trimmed);
+  if (isoTsMatch) {
+    const dateCheck = parseImportDate(isoTsMatch[1]!, 'iso');
+    if (!dateCheck.ok) return { ok: false, code: 'INVALID_DATE', message: dateCheck.message };
+    const tz = isoTsMatch[3] ?? 'Z';
+    const normalizedTz = /^[+-]\d{4}$/.test(tz) ? `${tz.slice(0, 3)}:${tz.slice(3)}` : tz;
+    const dt = new Date(`${isoTsMatch[1]}T${isoTsMatch[2]}${normalizedTz}`);
+    if (Number.isFinite(dt.getTime())) return { ok: true, iso: dt.toISOString() };
+    return { ok: false, code: 'INVALID_DATE', message: `Invalid timestamp "${trimmed}"` };
+  }
+
+  // Fallback to calendar date parsing (preserves AMBIGUOUS_DATE_FORMAT guardrails)
+  const datePart = trimmed.split(/\s+/)[0] ?? trimmed;
+  const parsedDate = parseImportDate(datePart, dateFormat);
+  if (parsedDate.ok && parsedDate.date) {
+    return { ok: true, iso: `${parsedDate.date}T00:00:00.000Z` };
+  }
+  return {
+    ok: false,
+    code: parsedDate.code ?? 'INVALID_DATE',
+    message: parsedDate.message ?? `Unrecognized timestamp "${trimmed}"`,
+  };
+}
+
+function classifyActivityKind(
+  rawKind: string,
+  rawSubType: string,
+  hasTaskSignals: boolean,
+  taskStatus: 'open' | 'completed' | 'cancelled',
+): ParsedIncumbentActivityKind {
+  const combined = `${rawSubType} ${rawKind}`.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (/\b(?:call|phone_call|logged_call|voicemail|dial)\b/.test(combined) || combined === 'call') return 'call';
+  if (/\b(?:email|incoming_email|outgoing_email|forwarded_email|mail|message)\b/.test(combined) || combined === 'email') {
+    return 'email';
+  }
+  if (/\b(?:meeting|event|calendar_event|demo|appointment|video_call)\b/.test(combined) || combined === 'meeting') {
+    return 'meeting';
+  }
+  if (/\b(?:task_done|completed_task)\b/.test(combined)) return 'task_done';
+  if (/\b(?:task|to_do|todo|follow_up|reminder)\b/.test(combined) || combined === 'task') {
+    return 'task';
+  }
+  if (/\b(?:note|comment|memo|interaction)\b/.test(combined) || combined === 'note') return 'note';
+  if (hasTaskSignals && taskStatus !== 'completed') return 'task';
+  return 'note';
+}
+
+function normalizeTaskStatus(raw: string): 'open' | 'completed' | 'cancelled' {
+  const tok = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!tok) return 'open';
+  if (['completed', 'complete', 'done', 'closed', 'finished'].includes(tok)) return 'completed';
+  if (['cancelled', 'canceled', 'deferred', 'dismissed', 'deleted'].includes(tok)) return 'cancelled';
+  return 'open';
+}
+
+function normalizeTaskPriority(raw: string): 'low' | 'normal' | 'high' | 'urgent' {
+  const tok = raw.trim().toLowerCase();
+  if (!tok) return 'normal';
+  if (tok === 'low') return 'low';
+  if (tok === 'urgent' || tok === 'critical') return 'urgent';
+  if (tok === 'high') return 'high';
+  return 'normal';
+}
+
+/**
+ * Parses historical CRM activities, engagements, interactions, notes, calls, emails, meetings,
+ * and tasks exported from HubSpot, Salesforce, Folk, Attio, Apollo, or Generic CSVs.
+ * Preserves original timestamps (`occurred_at` / `due_at`), owner mappings, vendor external IDs,
+ * and association keys (`contact_external_id`, `contact_email`, `company_external_id`,
+ * `company_domain`, `deal_external_id`).
+ */
+export function parseIncumbentActivitiesCsv<S extends MigrationImportSource = MigrationImportSource>(
+  source: S,
+  csvText: string,
+  opts: ParseIncumbentOptions = {},
+): ParsedIncumbentActivitiesResult<S> {
+  const dateFormat: MigrationDateFormat = opts.dateFormat ?? 'auto';
+  const activities: ParsedIncumbentActivity[] = [];
+  const unmappedOwnersSet = new Set<string>();
+  const conflicts: MigrationParseConflict[] = [];
+  const warnings: string[] = [];
+
+  if (!csvText.trim()) {
+    return { source, activities, unmappedOwners: [], conflicts, warnings };
+  }
+
+  const colMap = opts.columnMaps?.activity ? { ...opts.columnMaps.activity } : undefined;
+  const parsed = parseCsvRecords(csvText, 'raw_import', colMap, { dateFormat });
+  if (parsed.fatalError) {
+    throw new CsvMalformedError(parsed.fatalError.message, parsed.fatalError.line, {
+      ...(parsed.fatalError.details ?? {}),
+      file: 'activities_csv',
+      object: 'activity',
+      source,
+    });
+  }
+  for (const w of parsed.warnings) warnings.push(`${source}: ${w}`);
+  for (const err of parsed.errors) {
+    if (err.code === 'INCONSISTENT_ROW_WIDTH') {
+      conflicts.push({
+        object: 'activity',
+        reason: 'malformed_csv_row',
+        source_row_number: err.sourceRowNumber,
+        line: err.line,
+        message: err.message,
+        matched_ids: [],
+        existing_external_ids: [],
+        action: 'skipped',
+      });
+    }
+  }
+
+  const extIdKeys = [
+    'source_external_id', 'external_id', 'external_id__c', 'hs_object_id', 'engagement_id',
+    'activity_id', 'note_id', 'task_id', 'event_id', 'interaction_id', 'record_id', 'id',
+  ] as const;
+  const kindKeys = [
+    'kind', 'activity_type', 'engagement_type', 'hs_engagement_type', 'type', 'interaction_type', 'object_type',
+  ] as const;
+  const subTypeKeys = ['tasksubtype', 'task_subtype', 'subtype', 'channel'] as const;
+  const summaryKeys = [
+    'summary', 'subject', 'title', 'hs_email_subject', 'hs_meeting_title', 'hs_task_subject',
+    'hs_call_title', 'note_title', 'name',
+  ] as const;
+  const bodyKeys = [
+    'body_text', 'body', 'description', 'content', 'notes', 'note', 'note_body', 'hs_note_body',
+    'hs_call_body', 'hs_email_text', 'hs_meeting_body', 'hs_task_body', 'comments', 'text',
+  ] as const;
+  const occurredAtKeys = [
+    'occurred_at', 'hs_timestamp', 'activity_date', 'activitydate', 'startdatetime', 'start_date_time',
+    'timestamp', 'created_at', 'createddate', 'created_date', 'date', 'logged_at',
+  ] as const;
+  const dueAtKeys = [
+    'due_at', 'due_date', 'duedate', 'hs_task_due_date', 'task_due_date', 'reminder_at',
+  ] as const;
+  const statusKeys = ['task_status', 'hs_task_status', 'status', 'state'] as const;
+  const priorityKeys = ['task_priority', 'hs_task_priority', 'priority'] as const;
+  const ownerKeys = [
+    'owner_id', 'hubspot_owner_id', 'ownerid', 'owner_raw', 'owner', 'activity_owner',
+    'assignee_id', 'assignee', 'assigned_to', 'author', 'created_by',
+  ] as const;
+  const contactExtIdKeys = [
+    'contact_external_id', 'associated_contact_ids', 'associated_contact_id', 'associatedcontactid',
+    'associatedvids', 'whoid', 'who_id', 'contact_id', 'person_external_id', 'person_id',
+    'record_id_contacts', 'record_id_contact',
+  ] as const;
+  const contactEmailKeys = [
+    'contact_email', 'person_email', 'associated_contact_email', 'associated_person_email', 'email',
+  ] as const;
+  const companyExtIdKeys = [
+    'company_external_id', 'associated_company_ids', 'associated_company_id', 'associatedcompanyid',
+    'accountid', 'account_id', 'company_id', 'record_id_companies', 'record_id_company',
+  ] as const;
+  const companyDomainKeys = [
+    'company_domain', 'account_domain', 'associated_company_domain', 'domain', 'website',
+  ] as const;
+  const dealExtIdKeys = [
+    'deal_external_id', 'associated_deal_ids', 'associated_deal_id', 'associateddealid',
+    'opportunityid', 'opportunity_id', 'deal_id',
+    'record_id_deals', 'record_id_deal',
+  ] as const;
+
+  const hasOwnerMap = Boolean(opts.ownerMap && Object.keys(opts.ownerMap).length > 0);
+
+  for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+    const r = parsed.rows[rowIdx]!;
+    const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
+    const lineNumber = parsed.rowLineNumbers[rowIdx];
+
+    const extId = firstNonEmpty(r, extIdKeys) || null;
+    const rawKind = firstNonEmpty(r, kindKeys);
+    const rawSubType = firstNonEmpty(r, subTypeKeys);
+    const rawStatus = firstNonEmpty(r, statusKeys);
+    const rawPriority = firstNonEmpty(r, priorityKeys);
+    const taskStatus = normalizeTaskStatus(rawStatus);
+    const taskPriority = normalizeTaskPriority(rawPriority);
+    const dueRaw = firstNonEmpty(r, dueAtKeys);
+    const hasTaskSignals = Boolean(
+      dueRaw ||
+        firstNonEmpty(r, ['hs_task_subject', 'hs_task_body', 'hs_task_status', 'task_id']),
+    );
+    const kind = classifyActivityKind(rawKind, rawSubType, hasTaskSignals, taskStatus);
+
+    const bodyTextRaw = firstNonEmpty(r, bodyKeys);
+    const bodyText = bodyTextRaw ? bodyTextRaw.slice(0, 16000) : null;
+    const summaryRaw = firstNonEmpty(r, summaryKeys);
+    const summary = (
+      summaryRaw ||
+      (bodyText ? bodyText.split(/\r?\n/)[0]!.trim().slice(0, 120) : '') ||
+      `Imported ${kind.replace('_', ' ')}`
+    ).slice(0, 300);
+
+    if (!summaryRaw && !bodyText && !extId) {
+      warnings.push(`${source}: skipped empty activity row ${sourceRowNumber}`);
+      continue;
+    }
+
+    const occurredRaw = firstNonEmpty(r, occurredAtKeys);
+    let occurredAt: string | null = null;
+    if (occurredRaw) {
+      const parsedTs = parseImportTimestamp(occurredRaw, dateFormat);
+      if (parsedTs.ok) {
+        occurredAt = parsedTs.iso ?? null;
+      } else if (parsedTs.code === 'AMBIGUOUS_DATE_FORMAT') {
+        const msg = `${source}: ambiguous activity date "${occurredRaw}" at row ${sourceRowNumber} (${parsedTs.message ?? 'select mdy or dmy'})`;
+        warnings.push(msg);
+        conflicts.push({
+          object: kind === 'task' ? 'task' : 'activity',
+          reason: 'ambiguous_date',
+          code: 'AMBIGUOUS_DATE_FORMAT',
+          incoming_title: summary,
+          incoming_external_id: extId,
+          incoming_close_date: occurredRaw,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: msg,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      } else {
+        warnings.push(`${source}: invalid activity timestamp "${occurredRaw}" at row ${sourceRowNumber}`);
+      }
+    }
+
+    let dueAt: string | null = null;
+    const effectiveDueRaw = dueRaw || (kind === 'task' ? firstNonEmpty(r, ['activitydate', 'activity_date']) : '');
+    if (effectiveDueRaw) {
+      const parsedDue = parseImportTimestamp(effectiveDueRaw, dateFormat);
+      if (parsedDue.ok) {
+        dueAt = parsedDue.iso ?? null;
+      } else if (parsedDue.code === 'AMBIGUOUS_DATE_FORMAT') {
+        const msg = `${source}: ambiguous task due date "${effectiveDueRaw}" at row ${sourceRowNumber} (${parsedDue.message ?? 'select mdy or dmy'})`;
+        warnings.push(msg);
+        conflicts.push({
+          object: 'task',
+          reason: 'ambiguous_date',
+          code: 'AMBIGUOUS_DATE_FORMAT',
+          incoming_title: summary,
+          incoming_external_id: extId,
+          incoming_close_date: effectiveDueRaw,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: msg,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      } else {
+        warnings.push(`${source}: invalid due_at "${effectiveDueRaw}" at row ${sourceRowNumber}`);
+      }
+    }
+
+    const explicitOwner = firstNonEmpty(r, ['owner_id', 'assignee_id']) || undefined;
+    const ownerRaw = firstNonEmpty(r, ownerKeys) || null;
+    let ownerId: string | null = null;
+    if (ownerRaw) {
+      const mapped = lookupCaseInsensitiveMap(ownerRaw, opts.ownerMap);
+      if (mapped) {
+        ownerId = mapped;
+      } else if (explicitOwner && !hasOwnerMap) {
+        ownerId = explicitOwner;
+      } else {
+        unmappedOwnersSet.add(ownerRaw);
+      }
+    }
+
+    const contactExtIds = collectAssociationIds(r, contactExtIdKeys);
+    const companyExtIds = collectAssociationIds(r, companyExtIdKeys);
+    const dealExtIds = collectAssociationIds(r, dealExtIdKeys);
+    const contactEmail = extractFirstEmail(firstNonEmpty(r, contactEmailKeys)) ?? null;
+    const companyDomain = extractFirstDomain(firstNonEmpty(r, companyDomainKeys)) ?? null;
+
+    // Salesforce WhatId is polymorphic: 001* -> Account (company), 006* -> Opportunity (deal),
+    // otherwise keep as candidate for both deal and company resolution.
+    const rawWhatId = firstNonEmpty(r, ['whatid', 'what_id']);
+    if (rawWhatId) {
+      if (/^001[A-Za-z0-9]+$/.test(rawWhatId)) {
+        if (!companyExtIds.includes(rawWhatId)) companyExtIds.push(rawWhatId);
+      } else if (/^006[A-Za-z0-9]+$/.test(rawWhatId)) {
+        if (!dealExtIds.includes(rawWhatId)) dealExtIds.push(rawWhatId);
+      } else {
+        if (!dealExtIds.includes(rawWhatId)) dealExtIds.push(rawWhatId);
+        if (!companyExtIds.includes(rawWhatId)) companyExtIds.push(rawWhatId);
+      }
+    }
+
+    activities.push({
+      source_row_number: sourceRowNumber,
+      source_external_id: extId,
+      kind,
+      summary,
+      body_text: bodyText,
+      occurred_at: occurredAt,
+      due_at: dueAt,
+      task_status: taskStatus,
+      task_priority: taskPriority,
+      owner_raw: ownerRaw,
+      owner_id: ownerId,
+      contact_external_id: contactExtIds[0] ?? null,
+      contact_external_ids: contactExtIds,
+      contact_email: contactEmail,
+      company_external_id: companyExtIds[0] ?? null,
+      company_external_ids: companyExtIds,
+      company_domain: companyDomain,
+      deal_external_id: dealExtIds[0] ?? null,
+      deal_external_ids: dealExtIds,
+    });
+  }
+
+  return {
+    source,
+    activities,
+    unmappedOwners: [...unmappedOwnersSet].sort((a, b) => a.localeCompare(b)),
     conflicts,
     warnings,
   };

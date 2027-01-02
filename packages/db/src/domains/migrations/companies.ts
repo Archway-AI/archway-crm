@@ -21,6 +21,7 @@ import type {
 
 function mergeCompany(prev: PreparedCompany, next: PreparedCompany): PreparedCompany {
   return {
+    source_row_number: prev.source_row_number ?? next.source_row_number ?? null,
     name: next.name ?? prev.name,
     domain_norm: next.domain_norm ?? prev.domain_norm,
     industry: next.industry ?? prev.industry,
@@ -131,6 +132,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
       companyCustomFields.source_owner_id = c.source_owner_id.trim();
     }
     const item: PreparedCompany = {
+      source_row_number: typeof c.source_row_number === 'number' ? c.source_row_number : null,
       name: rawName,
       domain_norm: normDom,
       industry: typeof c.industry === 'string' && c.industry.trim() ? c.industry.trim() : null,
@@ -171,13 +173,14 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
     const lookupNames = [...new Set(preparedCompanies.map((c) => c.name?.toLowerCase()).filter((v): v is string => Boolean(v)))];
 
     const existingCosRes = await client.query<ExistingCompanyRow>(
-      `SELECT id, name, domain_norm, industry, arr_cents::text, currency, lifecycle_stage,
+      `SELECT id, name, domain_norm, industry, arr_cents::text, currency, owner_id, lifecycle_stage,
               external_refs->>$1 AS ext_id,
               CASE
                 WHEN jsonb_typeof(external_refs) = 'object' AND external_refs <> '{}'::jsonb
                 THEN external_refs
                 ELSE NULL
-              END AS external_refs
+              END AS external_refs,
+              custom_fields
        FROM public.crm_companies
        WHERE archived_at IS NULL
          AND (
@@ -848,6 +851,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           currency: string;
           lifecycle_stage: string;
           ext_id: string | null;
+          updated_at: string;
         }>(
           `UPDATE public.crm_companies AS co
            SET name = COALESCE(NULLIF(u.name, ''), co.name),
@@ -855,15 +859,16 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
                industry = COALESCE(u.industry, co.industry),
                arr_cents = COALESCE(u.arr_cents, co.arr_cents),
                currency = COALESCE(u.currency, co.currency),
+               owner_id = COALESCE(u.owner_id, co.owner_id),
                lifecycle_stage = COALESCE(u.lifecycle_stage, co.lifecycle_stage),
                external_refs = co.external_refs || u.external_refs,
                custom_fields = co.custom_fields || u.custom_fields,
                updated_at = now()
            FROM unnest(
-             $1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::jsonb[], $9::jsonb[]
-           ) AS u(id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, external_refs, custom_fields)
+             $1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::jsonb[], $9::jsonb[], $11::text[]
+           ) AS u(id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, external_refs, custom_fields, owner_id)
            WHERE co.id = u.id
-           RETURNING co.id, co.name, co.domain_norm, co.industry, co.arr_cents::text, co.currency, co.lifecycle_stage, co.external_refs->>$10 AS ext_id`,
+           RETURNING co.id, co.name, co.domain_norm, co.industry, co.arr_cents::text, co.currency, co.lifecycle_stage, co.external_refs->>$10 AS ext_id, co.updated_at::text`,
           [
             coUpdates.map((x) => x.existing.id),
             coUpdates.map((x) => x.company.name),
@@ -875,6 +880,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             coUpdates.map((x) => JSON.stringify(x.company.external_refs)),
             coUpdates.map((x) => JSON.stringify(x.company.custom_fields)),
             extRefKey,
+            coUpdates.map((x) => x.company.owner_id),
           ],
         );
         const afterById = new Map(res.rows.map((r) => [r.id, r]));
@@ -884,6 +890,25 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           if (after.domain_norm) companyIdByDomain.set(after.domain_norm.toLowerCase(), after.id);
           if (after.ext_id) companyIdByExtId.set(after.ext_id, after.id);
           companyIdByName.set(after.name.toLowerCase(), after.id);
+          txCtx.jobItems?.push({
+            entityType: 'company',
+            action: 'updated',
+            recordId: after.id,
+            sourceRowNumber: x.company.source_row_number ?? null,
+            sourceExternalId: x.company.ext_id ?? after.ext_id ?? null,
+            beforeSnapshot: {
+              name: x.existing.name,
+              domain_norm: x.existing.domain_norm,
+              industry: x.existing.industry,
+              arr_cents: x.existing.arr_cents !== null ? Number(x.existing.arr_cents) : null,
+              currency: x.existing.currency,
+              owner_id: x.existing.owner_id ?? null,
+              lifecycle_stage: x.existing.lifecycle_stage,
+              external_refs: x.existing.external_refs ?? {},
+              custom_fields: x.existing.custom_fields ?? {},
+            },
+            recordUpdatedAtAfter: after.updated_at,
+          });
           auditObjSlugs.push('company');
           auditRecIds.push(after.id);
           auditActions.push('record.updated');
@@ -927,6 +952,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           lifecycle_stage: string;
           ext_id: string | null;
           inserted: boolean;
+          updated_at: string;
         }>(
           `INSERT INTO public.crm_companies
             (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, external_refs, custom_fields)
@@ -941,7 +967,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
              external_refs = public.crm_companies.external_refs || EXCLUDED.external_refs,
              custom_fields = public.crm_companies.custom_fields || EXCLUDED.custom_fields,
              updated_at = now()
-           RETURNING id, name, domain_norm, industry, arr_cents::text, currency, lifecycle_stage, external_refs->>$11 AS ext_id, (xmax = 0) AS inserted`,
+           RETURNING id, name, domain_norm, industry, arr_cents::text, currency, lifecycle_stage, external_refs->>$11 AS ext_id, (xmax = 0) AS inserted, updated_at::text`,
           [
             ctx.orgId,
             domainInserts.map((c) => c.name ?? c.domain_norm ?? 'Untitled Company'),
@@ -956,11 +982,24 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             extRefKey,
           ],
         );
+        const domainInsertByDomain = new Map(
+          domainInserts.map((c) => [c.domain_norm!.toLowerCase(), c]),
+        );
         for (const r of res.rows) {
           if (r.inserted) txCtx.netInsertedRecords += 1;
           companyIdByDomain.set(r.domain_norm.toLowerCase(), r.id);
           if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
           companyIdByName.set(r.name.toLowerCase(), r.id);
+          const srcCo = domainInsertByDomain.get(r.domain_norm.toLowerCase());
+          txCtx.jobItems?.push({
+            entityType: 'company',
+            action: r.inserted ? 'created' : 'updated',
+            recordId: r.id,
+            sourceRowNumber: srcCo?.source_row_number ?? null,
+            sourceExternalId: r.ext_id ?? srcCo?.ext_id ?? null,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: r.updated_at,
+          });
           auditObjSlugs.push('company');
           auditRecIds.push(r.id);
           auditActions.push(r.inserted ? 'record.created' : 'record.updated');
@@ -991,6 +1030,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
           currency: string;
           lifecycle_stage: string;
           ext_id: string | null;
+          updated_at: string;
         }>(
           `INSERT INTO public.crm_companies
             (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, external_refs, custom_fields)
@@ -998,7 +1038,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
            FROM unnest(
              $2::text[], $3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::jsonb[], $9::jsonb[]
            ) AS u(name, industry, arr_cents, currency, owner_id, lifecycle_stage, external_refs, custom_fields)
-           RETURNING id, name, industry, arr_cents::text, currency, lifecycle_stage, external_refs->>$10 AS ext_id`,
+           RETURNING id, name, industry, arr_cents::text, currency, lifecycle_stage, external_refs->>$10 AS ext_id, updated_at::text`,
           [
             ctx.orgId,
             noDomainInserts.map((c) => c.name ?? 'Untitled Company'),
@@ -1012,10 +1052,20 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
             extRefKey,
           ],
         );
-        for (const r of res.rows) {
+        res.rows.forEach((r, idx) => {
           txCtx.netInsertedRecords += 1;
           companyIdByName.set(r.name.toLowerCase(), r.id);
           if (r.ext_id) companyIdByExtId.set(r.ext_id, r.id);
+          const srcCo = noDomainInserts[idx];
+          txCtx.jobItems?.push({
+            entityType: 'company',
+            action: 'created',
+            recordId: r.id,
+            sourceRowNumber: srcCo?.source_row_number ?? null,
+            sourceExternalId: r.ext_id ?? srcCo?.ext_id ?? null,
+            beforeSnapshot: null,
+            recordUpdatedAtAfter: r.updated_at,
+          });
           auditObjSlugs.push('company');
           auditRecIds.push(r.id);
           auditActions.push('record.created');
@@ -1034,7 +1084,7 @@ export async function migrateCompaniesTx(txCtx: MigrationTxContext): Promise<{
               },
             }),
           );
-        }
+        });
       }
     }
   }

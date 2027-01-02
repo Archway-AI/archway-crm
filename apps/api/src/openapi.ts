@@ -13,6 +13,7 @@ import {
   classifyReplyRequestSchema,
   clipperUpsertRequestSchema,
   commercePaymentWebhookSchema,
+  commitMigrationV2JobRequestSchema,
   composeRecordEmailSchema,
   compositeRequestSchema,
   createAbmRoomRequestSchema,
@@ -25,6 +26,7 @@ import {
   createFieldBackfillJobSchema,
   createLinkRequestSchema,
   createMailboxRequestSchema,
+  createMigrationV2JobRequestSchema,
   createPipelineRequestSchema,
   createPipelineStageRequestSchema,
   createPortalTokenRequestSchema,
@@ -65,6 +67,7 @@ import {
   migrationImportRequestSchema,
   nlFilterRequestSchema,
   pipelineWaterfallRequestSchema,
+  planMigrationV2JobRequestSchema,
   portalBrandingSchema,
   priceQuotePreviewSchema,
   publicBookingSubmitSchema,
@@ -81,6 +84,7 @@ import {
   replacePipelineStagesRequestSchema,
   reportDashboardUpsertSchema,
   reportWidgetV24UpsertSchema,
+  rollbackMigrationV2JobRequestSchema,
   runShadowEvalSchema,
   scimTokenCreateSchema,
   scimUserUpsertSchema,
@@ -89,6 +93,7 @@ import {
   slackConnectionUpsertSchema,
   slackNotifyRequestSchema,
   ssoProviderUpsertSchema,
+  stageMigrationV2ChunkRequestSchema,
   syncMailboxRequestSchema,
   teamUpsertSchema,
   territoryRuleUpsertSchema,
@@ -882,6 +887,29 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         additionalProperties: true,
       },
     ),
+    CreateMigrationV2JobRequest: zodToOpenApiSchema(createMigrationV2JobRequestSchema),
+    StageMigrationV2ChunkRequest: zodToOpenApiSchema(stageMigrationV2ChunkRequestSchema),
+    PlanMigrationV2JobRequest: zodToOpenApiSchema(planMigrationV2JobRequestSchema),
+    CommitMigrationV2JobRequest: zodToOpenApiSchema(commitMigrationV2JobRequestSchema),
+    RollbackMigrationV2JobRequest: zodToOpenApiSchema(rollbackMigrationV2JobRequestSchema),
+    MigrationV2JobItemResponse: reqEnv({ job: anyObj }),
+    MigrationV2JobsListResponse: reqEnv({ jobs: anyArr }),
+    MigrationV2JobDetailResponse: reqEnv({
+      job: anyObj,
+      chunks: anyArr,
+      items_summary: anyObj,
+    }),
+    MigrationV2ChunkStageResponse: reqEnv({
+      chunk: anyObj,
+      job: anyObj,
+    }),
+    MigrationV2PlanResponse: reqEnv({ plan: anyObj }),
+    MigrationV2CommitResponse: reqEnv({
+      job: anyObj,
+      reconciliation: anyObj,
+    }),
+    MigrationV2ReconciliationResponse: reqEnv({ reconciliation: anyObj }),
+    MigrationV2RollbackResponse: reqEnv({ rollback: anyObj }),
     // Group 1 — Admin, Warrants & Config-as-Code
     WarrantsListResponse: reqEnv({
       mode: { type: 'string', enum: ['local', 'external'] },
@@ -3585,6 +3613,88 @@ export function buildCrmOpenApiSpec(serverUrl = 'http://127.0.0.1:4201'): Record
     ],
     response: 'IncompleteImportManifestsResponse',
     errors: ['400', '422'],
+  });
+  route('post', '/v1/bulk/csv/manifests/{id}/rollback', {
+    tags: ['Migration'],
+    summary: 'Atomically roll back a chunked CSV import manifest while preserving withdrawn email suppressions (warrant-gated for agents)',
+    body: 'RollbackMigrationV2JobRequest',
+    bodyRequired: false,
+    response: 'MigrationV2RollbackResponse',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('post', '/v1/migrations/jobs', {
+    tags: ['Migration'],
+    summary: 'Create a resumable multi-entity Migration v2 job and snapshot pre-import workspace totals',
+    body: 'CreateMigrationV2JobRequest',
+    status: '201',
+    response: 'MigrationV2JobItemResponse',
+    errors: ['400', '403', '422'],
+  });
+  route('get', '/v1/migrations/jobs', {
+    tags: ['Migration'],
+    summary: 'List Migration v2 jobs for the workspace',
+    params: [
+      qParam('status', {
+        type: 'string',
+        enum: ['staging', 'planning', 'running', 'completed', 'partial', 'rolled_back', 'failed'],
+      }),
+      qParam('limit', { type: 'integer', minimum: 1, maximum: 100, default: 25 }),
+    ],
+    response: 'MigrationV2JobsListResponse',
+    errors: ['400', '403', '422'],
+  });
+  route('get', '/v1/migrations/jobs/{id}', {
+    tags: ['Migration'],
+    summary: 'Inspect a Migration v2 job, staged chunks, and item disposition summary',
+    response: 'MigrationV2JobDetailResponse',
+    errors: ['403', '404', '422'],
+  });
+  route('post', '/v1/migrations/jobs/{id}/chunks', {
+    tags: ['Migration'],
+    summary: 'Stage a SHA-256 verified CSV chunk for company, person, deal, activity, or list entities',
+    body: 'StageMigrationV2ChunkRequest',
+    status: '201',
+    response: 'MigrationV2ChunkStageResponse',
+    errors: ['400', '403', '404', '409', '413', '422'],
+  });
+  route('post', '/v1/migrations/jobs/{id}/plan', {
+    tags: ['Migration'],
+    summary: 'Run deterministic dry-run planning across staged chunks with custom schema inference, owner/stage maps, and orphan detection',
+    body: 'PlanMigrationV2JobRequest',
+    bodyRequired: false,
+    response: 'MigrationV2PlanResponse',
+    errors: ['400', '403', '404', '422'],
+  });
+  route('post', '/v1/migrations/jobs/{id}/commit', {
+    tags: ['Migration'],
+    summary: 'Atomically commit staged Migration v2 chunks in dependency order with SHA-256 reconciliation ledger (warrant-gated for agents)',
+    body: 'CommitMigrationV2JobRequest',
+    bodyRequired: false,
+    response: 'MigrationV2CommitResponse',
+    errors: ['400', '403', '404', '409', '422'],
+  });
+  route('get', '/v1/migrations/jobs/{id}/reconciliation', {
+    tags: ['Migration'],
+    summary: 'Retrieve before/delta/after Migration v2 reconciliation totals as JSON or download unresolved/orphaned rows as CSV (?format=csv)',
+    params: [qParam('format', { type: 'string', enum: ['json', 'csv'], default: 'json' })],
+    responses: {
+      '200': {
+        description: 'Migration v2 reconciliation report (JSON) or unresolved/orphaned CSV export',
+        content: {
+          'application/json': { schema: schemaRef('MigrationV2ReconciliationResponse') },
+          'text/csv': { schema: { type: 'string' } },
+        },
+      },
+    },
+    errors: ['400', '403', '404', '422'],
+  });
+  route('post', '/v1/migrations/jobs/{id}/rollback', {
+    tags: ['Migration'],
+    summary: 'Atomically roll back a committed Migration v2 job in reverse dependency order while preserving withdrawn email suppressions (warrant-gated for agents)',
+    body: 'RollbackMigrationV2JobRequest',
+    bodyRequired: false,
+    response: 'MigrationV2RollbackResponse',
+    errors: ['400', '403', '404', '409', '422'],
   });
   route('post', '/v1/import/migrate', {
     tags: ['Migration'],

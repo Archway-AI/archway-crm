@@ -345,13 +345,13 @@ export async function getRenewalRadarSourceData(
            'updated_at', d.updated_at
          ) ORDER BY d.updated_at DESC, d.id)
          FROM (
-           SELECT id, title, stage_slug, status, currency, amount_cents, close_date, won_at, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
+           SELECT id, org_id, title, stage_slug, status, currency, amount_cents, close_date, won_at, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
            FROM public.crm_deals
            WHERE archived_at IS NULL
            ORDER BY updated_at DESC, id
            LIMIT $2
          ) d
-         LEFT JOIN (
+         LEFT JOIN LATERAL (
            SELECT
              deal_id,
              COUNT(*)::integer AS line_item_count,
@@ -368,8 +368,9 @@ export async function getRenewalRadarSourceData(
                )
              )::bigint AS one_time_cents
            FROM public.crm_deal_line_items
+           WHERE org_id = d.org_id AND deal_id = d.id
            GROUP BY deal_id
-         ) li ON li.deal_id = d.id
+         ) li ON true
        ), '[]'::jsonb)
      ) AS payload`,
     [companyLimit + 1, dealLimit + 1],

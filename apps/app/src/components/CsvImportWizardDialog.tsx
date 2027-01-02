@@ -4,6 +4,7 @@ import { useDirectoryAccess } from './TitleTools';
 
 import { TriangleAlert, Upload } from 'lucide-react';
 import { DirectoryTask } from './DirectoryTask';
+import { MigrationStudioDialog } from './MigrationStudioDialog';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Popover, PopoverTrigger, PopoverContent, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, SelectField, type SelectFieldOption, Steps } from '@archwayai/ui/ui';
 import { useDraftNavigation } from '@/lib/draft-navigation';
@@ -147,6 +148,7 @@ export function CsvImportWizardDialog({
   const [dismissedRecoveryKey, setDismissedRecoveryKey] = useState<string | null>(null);
   const [createOnlyDuplicateConfirmed, setCreateOnlyDuplicateConfirmed] = useState(false);
   const [manifestRefreshNonce, setManifestRefreshNonce] = useState(0);
+  const [studioOpen, setStudioOpen] = useState(false);
 
   const isStandardObject = objectSlug === 'company' || objectSlug === 'person' || objectSlug === 'deal';
   const uniqueFields = useMemo(() => getUniqueCustomFields(customFields), [customFields]);
@@ -888,6 +890,14 @@ export function CsvImportWizardDialog({
           </div>
         )}
         {step === 1 && <>
+        <div className="crm-subtle-banner crm-sample-note" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>
+            <strong>Migrating a full CRM (HubSpot, Salesforce, Folk, Attio)?</strong> Upload Companies, People, Deals, and Activities together with SHA-256 reconciliation and 1-click rollback.
+          </span>
+          <Button variant="secondary" type="button" onClick={() => setStudioOpen(true)}>
+            Open Migration Studio
+          </Button>
+        </div>
         {objectSlug === 'person' && (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }} role="tablist" aria-label="Import pipeline mode">
             <button
@@ -1581,6 +1591,14 @@ export function CsvImportWizardDialog({
             </DialogFooter>
           </DialogContent>
         </Dialog>
+        <MigrationStudioDialog
+          open={studioOpen}
+          onClose={() => setStudioOpen(false)}
+          onCompleted={(summary) => {
+            setStudioOpen(false);
+            onImported(summary);
+          }}
+        />
     </DirectoryTask>
   );
 }
