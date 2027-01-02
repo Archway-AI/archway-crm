@@ -6,7 +6,7 @@
     "ghcr.io/devcontainers/features/rust:1": {}
   },
   "postCreateCommand": "rustup target add wasm32-unknown-unknown && (corepack enable || sudo corepack enable) && corepack prepare pnpm@10 --activate && pnpm install --frozen-lockfile",
-  "postAttachCommand": "echo 'Archway CRM ready. Run ./deploy/single-host/up.sh --seed (or --prebuilt --seed) for the full stack, or pnpm run setup && pnpm run dev for local development.'",
+  "postAttachCommand": "echo 'Archway CRM ready. Run ./deploy/single-host/up.sh --seed (or --prebuilt --seed) for the full stack, or pnpm run setup && set -a && . ./.env && set +a && pnpm run dev for local development.'",
   "forwardPorts": [
     3020,
     4201,

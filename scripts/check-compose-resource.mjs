@@ -15,7 +15,7 @@ for (const composeFile of composeFiles) {
     [{ CRM_PUBLIC_BASE_URL: api }, api],
     [{ CRM_PUBLIC_BASE_URL: api, ARCHWAY_CONSOLE_RESOURCE_URI: audience }, audience],
   ]) {
-    const { services } = JSON.parse(execFileSync('docker', [
+    const rendered = JSON.parse(execFileSync('docker', [
       'compose', '--env-file', '/dev/null', '-f', composeFile, 'config', '--format', 'json',
     ], {
       encoding: 'utf8',
@@ -30,21 +30,50 @@ for (const composeFile of composeFiles) {
         ...overrides,
       },
     }));
+    const { services } = rendered;
     for (const service of ['crm-api', 'crm-app']) {
       assert.equal(services[service].environment.ARCHWAY_CONSOLE_RESOURCE_URI, expected, `${composeFile}:${service}`);
     }
     assert.equal(services['crm-app'].environment.CRM_API_URL, 'http://crm-api:4201', composeFile);
     if (composeFile === 'docker-compose.prebuilt.yml') {
+      assert.equal(rendered.name, 'archway-crm-prebuilt', `${composeFile}:name`);
       for (const [name, cfg] of Object.entries(services)) {
         assert.equal(cfg.build, undefined, `${composeFile}:${name} must not define build`);
       }
+      assert.equal(services['db-init']?.image, 'ghcr.io/archway-ai/crm-api:2.7.0', `${composeFile}:db-init image`);
       assert.equal(services['db-init']?.restart, 'no', `${composeFile}:db-init restart`);
       assert.equal(
         services['crm-api']?.depends_on?.['db-init']?.condition,
         'service_completed_successfully',
         `${composeFile}:crm-api depends_on db-init`,
       );
+      for (const svc of ['crm-api', 'crm-worker', 'crm-app', 'crm-portals']) {
+        assert.equal(services[svc]?.image, `ghcr.io/archway-ai/${svc}:2.7.0`, `${composeFile}:${svc} image`);
+      }
     }
   }
 }
+
+// Verify prebuilt worker defaults ARCHWAY_CRM_WORKER_ORGS to configured ARCHWAY_CRM_ORG_ID.
+const customOrgRendered = JSON.parse(execFileSync('docker', [
+  'compose', '--env-file', '/dev/null', '-f', 'docker-compose.prebuilt.yml', 'config', '--format', 'json',
+], {
+  encoding: 'utf8',
+  env: {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    POSTGRES_ADMIN_PASSWORD: 'fixture',
+    CRM_APP_PASSWORD: 'fixture',
+    ARCHWAY_CRM_TOKEN: 'fixture',
+    CRM_REPLY_SIGNING_SECRET: 'fixture',
+    CRM_PORTAL_SIGNING_SECRET: 'fixture',
+    ARCHWAY_CRM_ORG_ID: 'org_custom',
+  },
+}));
+assert.equal(
+  customOrgRendered.services['crm-worker'].environment.ARCHWAY_CRM_WORKER_ORGS,
+  'org_custom',
+  'docker-compose.prebuilt.yml:crm-worker should default ARCHWAY_CRM_WORKER_ORGS to ARCHWAY_CRM_ORG_ID',
+);
+
 console.log('CRM app and API agree on the default, public and explicit Console resources across prod and prebuilt Compose stacks.');

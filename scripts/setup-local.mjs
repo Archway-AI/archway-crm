@@ -137,6 +137,17 @@ export function checkToolVersions({
   };
 }
 
+export function resolveCodespacesPublicUrls(env = process.env) {
+  const name = env.CODESPACE_NAME?.trim();
+  const domain = env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN?.trim();
+  if (!name || !domain) return null;
+  return {
+    CRM_PUBLIC_BASE_URL: env.CRM_PUBLIC_BASE_URL?.trim() || `https://${name}-4201.${domain}`,
+    CRM_APP_URL: env.CRM_APP_URL?.trim() || `https://${name}-3020.${domain}`,
+    CRM_PORTALS_URL: env.CRM_PORTALS_URL?.trim() || `https://${name}-4321.${domain}`,
+  };
+}
+
 /**
  * Populates placeholder secrets in `.env.example` using cryptographically random 32-byte hex
  * tokens while keeping `CRM_APP_PASSWORD` and the `crm_app` password inside `DATABASE_URL` in sync.
@@ -144,8 +155,10 @@ export function checkToolVersions({
 export function generateLocalEnvContent(
   templateContent,
   randomHex = () => randomBytes(32).toString('hex'),
+  env = process.env,
 ) {
   const crmAppPassword = randomHex();
+  const codespacesUrls = resolveCodespacesPublicUrls(env);
   const placeholderPattern =
     /replace_with_(?:dev_bearer_token|32_byte_hex|24_byte_hex|16plus_char_hex)|crm_app_dev_password/g;
 
@@ -158,6 +171,9 @@ export function generateLocalEnvContent(
       if (eq === -1) return line;
       const key = line.slice(0, eq).trim();
       const val = line.slice(eq + 1);
+      if (codespacesUrls && Object.prototype.hasOwnProperty.call(codespacesUrls, key)) {
+        return `${line.slice(0, eq + 1)}${codespacesUrls[key]}`;
+      }
       if (key === 'DATABASE_URL') {
         const replaced = val.replace(placeholderPattern, () => encodeURIComponent(crmAppPassword));
         return `${line.slice(0, eq + 1)}${replaced}`;
@@ -197,6 +213,7 @@ export function ensureLocalEnvFile(
   {
     dryRun = false,
     randomHex = () => randomBytes(32).toString('hex'),
+    env = process.env,
   } = {},
 ) {
   const envPath = path.join(rootDir, '.env');
@@ -215,7 +232,7 @@ export function ensureLocalEnvFile(
   }
 
   const template = readFileSync(examplePath, 'utf8');
-  const generated = generateLocalEnvContent(template, randomHex);
+  const generated = generateLocalEnvContent(template, randomHex, env);
   const values = parseDotEnv(generated);
 
   if (dryRun) {
@@ -377,7 +394,7 @@ export async function runLocalSetup(
   }
 
   const steps = [];
-  const envOutcome = ensureLocalEnvFile(rootDir, { dryRun: opts.dryRun });
+  const envOutcome = ensureLocalEnvFile(rootDir, { dryRun: opts.dryRun, env });
   steps.push(`env:${envOutcome.action}`);
   log(
     envOutcome.action === 'preserved'
