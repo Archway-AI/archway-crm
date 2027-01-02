@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import time
 import urllib.error
@@ -12,6 +13,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 from .gtm import GtmMixin
+from .platform import PlatformMixin
 from .v24 import V24Mixin
 from .v25 import V25Mixin
 
@@ -64,7 +66,7 @@ def _present(**values: Any) -> Json:
     return {key: value for key, value in values.items() if value is not None}
 
 
-class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
+class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin, PlatformMixin):
     """Client for one Archway CRM workspace.
 
     Methods return the decoded JSON response and raise :class:`ArchwayCrmError` on failure.
@@ -141,6 +143,12 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
             time.sleep(_RETRY_DELAY_SECONDS * attempt)
 
     def _send(self, method: str, url: str, data: Optional[bytes], headers: Mapping[str, str]) -> Tuple[int, bytes]:
+        status, raw, _ = self._send_with_headers(method, url, data, headers)
+        return status, raw
+
+    def _send_with_headers(
+        self, method: str, url: str, data: Optional[bytes], headers: Mapping[str, str]
+    ) -> Tuple[int, bytes, Dict[str, str]]:
         request = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
         try:
             try:
@@ -148,13 +156,67 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
             except urllib.error.HTTPError as err:
                 response = err
             with response:
-                return response.getcode(), response.read()
+                resp_headers = {k.lower(): v for k, v in response.headers.items()} if response.headers else {}
+                return response.getcode(), response.read(), resp_headers
         except (OSError, http.client.HTTPException) as err:
             reason = getattr(err, "reason", None) or err
             # Before Python 3.10, socket.timeout is not a TimeoutError.
             if isinstance(reason, socket.timeout):
                 raise ArchwayCrmError(0, "TIMEOUT", f"No response within {self.timeout} seconds") from err
             raise ArchwayCrmError(0, "NETWORK_ERROR", str(reason) or type(reason).__name__) from err
+
+    def _request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        auth: bool = True,
+        retry_server_errors: bool = True,
+    ) -> str:
+        url = self.base_url + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        all_headers = {
+            "Accept": "text/plain, */*",
+            "User-Agent": f"archway-crm-python/{__version__}",
+            **(self._auth_headers if auth else {}),
+            **(headers or {}),
+        }
+        attempt = 0
+        while True:
+            status, raw = self._send(method, url, None, all_headers)
+            retryable = status == 429 or (retry_server_errors and status in (502, 503, 504))
+            if not retryable or attempt >= self.max_retries:
+                if 200 <= status < 300:
+                    return raw.decode("utf-8", errors="replace")
+                raise ArchwayCrmError(status, "HTTP_ERROR", raw.decode("utf-8", errors="replace") or f"HTTP {status}")
+            attempt += 1
+            time.sleep(_RETRY_DELAY_SECONDS * attempt)
+
+    def _download(self, path: str) -> Dict[str, Any]:
+        url = self.base_url + path
+        all_headers = {
+            "User-Agent": f"archway-crm-python/{__version__}",
+            **self._auth_headers,
+        }
+        attempt = 0
+        while True:
+            status, raw, resp_headers = self._send_with_headers("GET", url, None, all_headers)
+            retryable = status in (429, 502, 503, 504)
+            if not retryable or attempt >= self.max_retries:
+                if not (200 <= status < 300):
+                    raise ArchwayCrmError(status, "DOWNLOAD_ERROR", f"Document download failed ({status})")
+                cd = resp_headers.get("content-disposition", "")
+                fn_match = re.search(r'filename="([^"]+)"', cd)
+                return {
+                    "bytes": raw,
+                    "content_type": resp_headers.get("content-type", "application/octet-stream"),
+                    "filename": fn_match.group(1) if fn_match else None,
+                }
+            attempt += 1
+            time.sleep(_RETRY_DELAY_SECONDS * attempt)
 
     @staticmethod
     def _decode(status: int, raw: bytes) -> Json:

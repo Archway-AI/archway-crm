@@ -28,6 +28,18 @@ import {
 
 export type JsonSchema = Record<string, unknown>;
 
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  annotations: {
+    readOnlyHint: boolean;
+    idempotentHint: boolean;
+    destructiveHint: boolean;
+    requiresActionLedgerWarrant?: boolean;
+  };
+  inputSchema: Record<string, unknown>;
+}
+
 export interface ZodSchemaLike {
   _def: ZodDef;
   safeParse: (input: unknown) => { success: boolean; data?: unknown; error?: unknown };

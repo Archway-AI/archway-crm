@@ -28,10 +28,8 @@ import {
   type ReplaceStagesImpactPreview,
   type StageDeleteImpactPreview,
 } from '@archwayai/crm-db';
-// Type-only, so index.ts can import this module without a runtime cycle.
-import type { McpToolDefinition } from './index.js';
 import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
-import { zodToJsonSchema, zodToMcpInputSchema } from './schema.js';
+import { zodToJsonSchema, zodToMcpInputSchema, type McpToolDefinition } from './schema.js';
 
 const WARRANT_TOKEN = {
   type: 'string',
