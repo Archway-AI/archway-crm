@@ -516,71 +516,138 @@ export class CrmEnterpriseRepository {
     };
     const rawBody = JSON.stringify(payloadObj);
 
+    const deliveryIdBySubId = await withOrgTx(this.pool, orgId, async (client) => {
+      const ins = await client.query<{ id: string; subscription_id: string }>(
+        `INSERT INTO public.crm_webhook_deliveries
+          (org_id, subscription_id, event_id, event_name, payload_json, status, attempts, max_attempts, next_retry_at)
+         SELECT $1, u.sub_id, $2, $3, $4::jsonb, 'pending', 1, u.max_attempts, now() + interval '1 minute'
+         FROM unnest($5::uuid[], $6::smallint[]) WITH ORDINALITY AS u(sub_id, max_attempts, ord)
+         ORDER BY u.ord
+         RETURNING id, subscription_id`,
+        [
+          orgId,
+          event.event_id,
+          event.event_name,
+          rawBody,
+          matching.map((s) => s.id),
+          matching.map((s) => Math.max(1, Number(s.max_retries ?? 5))),
+        ],
+      );
+      return new Map(ins.rows.map((r) => [r.subscription_id, r.id]));
+    });
+
+    const outcomes: Array<{
+      id: string;
+      status: 'delivered' | 'retrying' | 'dead_letter';
+      httpStatus: number | null;
+      lastError: string | null;
+      nextRetryAt: string | null;
+    }> = [];
+
     let delivered = 0;
     let retrying = 0;
     let deadLettered = 0;
+    let loopErr: unknown = null;
 
-    for (const sub of matching) {
-      let status: 'delivered' | 'retrying' | 'dead_letter' = 'delivered';
-      let httpStatus: number | null = null;
-      let lastError: string | null = null;
-      let nextRetryAt: string | null = null;
-      const maxAttempts = Math.max(1, Number(sub.max_retries ?? 5));
+    try {
+      for (const sub of matching) {
+        let status: 'delivered' | 'retrying' | 'dead_letter' = 'delivered';
+        let httpStatus: number | null = null;
+        let lastError: string | null = null;
+        let nextRetryAt: string | null = null;
+        const maxAttempts = Math.max(1, Number(sub.max_retries ?? 5));
+        const deliveryId = deliveryIdBySubId.get(sub.id)!;
 
-      const deliveryId = await withOrgTx(this.pool, orgId, async (client) => {
-        const ins = await client.query<{ id: string }>(
-          `INSERT INTO public.crm_webhook_deliveries
-            (org_id, subscription_id, event_id, event_name, payload_json, status, attempts, max_attempts, next_retry_at)
-           VALUES ($1, $2, $3, $4, $5::jsonb, 'pending', 1, $6, now() + interval '1 minute')
-           RETURNING id`,
-          [orgId, sub.id, event.event_id, event.event_name, rawBody, maxAttempts],
-        );
-        return ins.rows[0]!.id;
-      });
-
-      if (effectiveShadow?.enabled) {
-        const topic = sanitizeShadowWebhookTopic(event.event_name);
-        const safeTarget = stripUrlSecrets(sub.target_url);
-        if (!effectiveShadow.sinkUrl) {
-          httpStatus = 200;
-          console.info(
-            'crm_shadow_webhook_intercepted',
-            JSON.stringify({ orgId, deliveryId, topic, originalTarget: safeTarget }),
-          );
+        if (effectiveShadow?.enabled) {
+          const topic = sanitizeShadowWebhookTopic(event.event_name);
+          const safeTarget = stripUrlSecrets(sub.target_url);
+          if (!effectiveShadow.sinkUrl) {
+            httpStatus = 200;
+            console.info(
+              'crm_shadow_webhook_intercepted',
+              JSON.stringify({ orgId, deliveryId, topic, originalTarget: safeTarget }),
+            );
+          } else {
+            try {
+              const cleanSink = normalizeWebhookShadowSinkUrl(effectiveShadow.sinkUrl);
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), timeoutMs);
+              try {
+                const resp = await fetchImpl(`${cleanSink}/webhook/crm/${encodeURIComponent(topic)}`, {
+                  method: 'POST',
+                  redirect: 'error',
+                  headers: {
+                    'content-type': 'application/json',
+                    'user-agent': 'Archway-CRM-Webhooks/0.8',
+                    'x-archway-shadow-sink': '1',
+                    'x-archway-shadow-service': 'archway-crm',
+                    'x-archway-shadow-topic': topic,
+                    'x-archway-shadow-target': safeTarget,
+                    'x-archway-event': event.event_name,
+                    'x-archway-delivery-id': deliveryId,
+                  },
+                  body: JSON.stringify({
+                    shadow: true,
+                    service: 'archway-crm',
+                    receiptId: `shdw_crm_wh_${randomUUID()}`,
+                    topic,
+                    originalTarget: safeTarget,
+                    deliveryId,
+                    payload: payloadObj,
+                  }),
+                  signal: controller.signal,
+                });
+                await resp.body?.cancel().catch(() => {});
+                httpStatus = resp.status;
+                if (!resp.ok) {
+                  lastError = `SHADOW_SINK_HTTP_${resp.status}`;
+                  status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
+                  if (status === 'retrying') {
+                    nextRetryAt = new Date(Date.now() + 30_000).toISOString();
+                  }
+                }
+              } finally {
+                clearTimeout(timer);
+              }
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
+              if (status === 'retrying') {
+                nextRetryAt = new Date(Date.now() + 30_000).toISOString();
+              }
+            }
+          }
         } else {
           try {
-            const cleanSink = normalizeWebhookShadowSinkUrl(effectiveShadow.sinkUrl);
+            await assertSafeWebhookUrlResolved(sub.target_url, {
+              allowPrivateUrls: opts.allowPrivateUrls,
+              skipDnsCheck: Boolean(opts.fetchImpl),
+            });
+            const deliveryBody = formatWebhookBodyForTarget(sub.target_url, payloadObj, event.event_name, event.properties);
+            const signingKey = deriveWebhookSigningKey(masterSecret, orgId, sub.id);
+            const signature = signOutboundWebhookPayload(deliveryBody, signingKey);
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), timeoutMs);
             try {
-              const resp = await fetchImpl(`${cleanSink}/webhook/crm/${encodeURIComponent(topic)}`, {
+              const resp = await fetchImpl(sub.target_url, {
                 method: 'POST',
-                redirect: 'error',
+                redirect: 'manual',
                 headers: {
                   'content-type': 'application/json',
                   'user-agent': 'Archway-CRM-Webhooks/0.8',
-                  'x-archway-shadow-sink': '1',
-                  'x-archway-shadow-service': 'archway-crm',
-                  'x-archway-shadow-topic': topic,
-                  'x-archway-shadow-target': safeTarget,
+                  'x-archway-signature': signature,
                   'x-archway-event': event.event_name,
                   'x-archway-delivery-id': deliveryId,
                 },
-                body: JSON.stringify({
-                  shadow: true,
-                  service: 'archway-crm',
-                  receiptId: `shdw_crm_wh_${randomUUID()}`,
-                  topic,
-                  originalTarget: safeTarget,
-                  deliveryId,
-                  payload: payloadObj,
-                }),
+                body: deliveryBody,
                 signal: controller.signal,
               });
-              await resp.body?.cancel().catch(() => {});
               httpStatus = resp.status;
-              if (!resp.ok) {
-                lastError = `SHADOW_SINK_HTTP_${resp.status}`;
+              if (resp.status >= 300 && resp.status < 400) {
+                lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
+                status = 'dead_letter';
+              } else if (!resp.ok) {
+                lastError = `HTTP ${resp.status}`;
                 status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
                 if (status === 'retrying') {
                   nextRetryAt = new Date(Date.now() + 30_000).toISOString();
@@ -597,71 +664,44 @@ export class CrmEnterpriseRepository {
             }
           }
         }
-      } else {
+
+        if (status === 'delivered') delivered += 1;
+        else if (status === 'retrying') retrying += 1;
+        else deadLettered += 1;
+
+        outcomes.push({ id: deliveryId, status, httpStatus, lastError, nextRetryAt });
+      }
+    } catch (err) {
+      loopErr = err;
+      throw err;
+    } finally {
+      if (outcomes.length > 0) {
         try {
-          await assertSafeWebhookUrlResolved(sub.target_url, {
-            allowPrivateUrls: opts.allowPrivateUrls,
-            skipDnsCheck: Boolean(opts.fetchImpl),
+          await withOrgTx(this.pool, orgId, async (client) => {
+            await client.query(
+              `UPDATE public.crm_webhook_deliveries d
+               SET status = u.status,
+                   http_status = u.http_status,
+                   last_error = u.last_error,
+                   next_retry_at = u.next_retry_at,
+                   delivered_at = CASE WHEN u.status = 'delivered' THEN now() ELSE NULL END,
+                   updated_at = now()
+               FROM unnest($1::uuid[], $2::text[], $3::int[], $4::text[], $5::timestamptz[])
+                 AS u(id, status, http_status, last_error, next_retry_at)
+               WHERE d.id = u.id`,
+              [
+                outcomes.map((o) => o.id),
+                outcomes.map((o) => o.status),
+                outcomes.map((o) => o.httpStatus),
+                outcomes.map((o) => o.lastError),
+                outcomes.map((o) => o.nextRetryAt),
+              ],
+            );
           });
-          const deliveryBody = formatWebhookBodyForTarget(sub.target_url, payloadObj, event.event_name, event.properties);
-          const signingKey = deriveWebhookSigningKey(masterSecret, orgId, sub.id);
-          const signature = signOutboundWebhookPayload(deliveryBody, signingKey);
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), timeoutMs);
-          try {
-            const resp = await fetchImpl(sub.target_url, {
-              method: 'POST',
-              redirect: 'manual',
-              headers: {
-                'content-type': 'application/json',
-                'user-agent': 'Archway-CRM-Webhooks/0.8',
-                'x-archway-signature': signature,
-                'x-archway-event': event.event_name,
-                'x-archway-delivery-id': deliveryId,
-              },
-              body: deliveryBody,
-              signal: controller.signal,
-            });
-            httpStatus = resp.status;
-            if (resp.status >= 300 && resp.status < 400) {
-              lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
-              status = 'dead_letter';
-            } else if (!resp.ok) {
-              lastError = `HTTP ${resp.status}`;
-              status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
-              if (status === 'retrying') {
-                nextRetryAt = new Date(Date.now() + 30_000).toISOString();
-              }
-            }
-          } finally {
-            clearTimeout(timer);
-          }
-        } catch (err) {
-          lastError = err instanceof Error ? err.message : String(err);
-          status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
-          if (status === 'retrying') {
-            nextRetryAt = new Date(Date.now() + 30_000).toISOString();
-          }
+        } catch (flushErr) {
+          if (!loopErr) throw flushErr;
         }
       }
-
-      if (status === 'delivered') delivered += 1;
-      else if (status === 'retrying') retrying += 1;
-      else deadLettered += 1;
-
-      await withOrgTx(this.pool, orgId, async (client) => {
-        await client.query(
-          `UPDATE public.crm_webhook_deliveries
-           SET status = $2,
-               http_status = $3,
-               last_error = $4,
-               next_retry_at = $5::timestamptz,
-               delivered_at = CASE WHEN $2 = 'delivered' THEN now() ELSE NULL END,
-               updated_at = now()
-           WHERE id = $1`,
-          [deliveryId, status, httpStatus, lastError, nextRetryAt],
-        );
-      });
     }
 
     return { dispatched: matching.length, delivered, retrying, deadLettered };
@@ -1355,22 +1395,24 @@ export class CrmEnterpriseRepository {
   ): Promise<{ killed_count: number; killed_slugs: string[]; reason: string }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<{ id: string; slug: string }>(
-        `UPDATE public.crm_agent_principals
-         SET status = 'killed', killed_reason = $1, updated_at = now()
-         WHERE status <> 'killed'
-         RETURNING id, slug`,
-        [reason],
+        `WITH killed AS (
+           UPDATE public.crm_agent_principals
+           SET status = 'killed', killed_reason = $2, updated_at = now()
+           WHERE status <> 'killed'
+           RETURNING id, slug
+         ),
+         audited AS (
+           INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+           SELECT $1, 'agent_principal', k.id, 'kill_switch', $3, $4, $5,
+                  jsonb_build_object('slug', k.slug, 'reason', $2::text)
+           FROM killed k
+         )
+         SELECT id, slug FROM killed`,
+        [ctx.orgId, reason, ctx.sourceKind, ctx.actorKind, ctx.actorId],
       );
-      for (const row of res.rows) {
-        await client.query(
-          `INSERT INTO public.crm_audit_events
-            (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
-           VALUES ($1, 'agent_principal', $2, 'kill_switch', $3, $4, $5, $6::jsonb)`,
-          [ctx.orgId, row.id, ctx.sourceKind, ctx.actorKind, ctx.actorId, JSON.stringify({ slug: row.slug, reason })],
-        );
-      }
       return {
-        killed_count: res.rowCount ?? 0,
+        killed_count: res.rowCount ?? res.rows.length,
         killed_slugs: res.rows.map((r) => r.slug),
         reason,
       };

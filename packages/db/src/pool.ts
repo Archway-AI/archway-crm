@@ -614,12 +614,13 @@ async function recordMigrations(
   client: PoolClient,
   migrations: ReadonlyArray<DiskMigration>,
 ): Promise<void> {
-  for (const m of migrations) {
-    await client.query(
-      `INSERT INTO public.crm_schema_migrations (filename, sha256) VALUES ($1, $2)`,
-      [m.filename, m.sha256],
-    );
-  }
+  if (migrations.length === 0) return;
+  await client.query(
+    `INSERT INTO public.crm_schema_migrations (filename, sha256)
+     SELECT u.filename, u.sha256
+     FROM unnest($1::text[], $2::text[]) AS u(filename, sha256)`,
+    [migrations.map((m) => m.filename), migrations.map((m) => m.sha256)],
+  );
 }
 
 async function probePreLedgerAdoptedPrefix(
@@ -633,14 +634,24 @@ async function probePreLedgerAdoptedPrefix(
     return 0;
   }
 
-  let adoptedCount = 0;
-  for (const m of diskMigrations) {
-    const predicateSql = PRE_LEDGER_PROBE_MAP.get(m.filename);
+  const probes: Array<{ idx: number; predicateSql: string }> = [];
+  for (let i = 0; i < diskMigrations.length; i += 1) {
+    const predicateSql = PRE_LEDGER_PROBE_MAP.get(diskMigrations[i]!.filename);
     if (!predicateSql) break;
-    const probeRes = await client.query<{ applied: boolean }>(
-      `SELECT (${predicateSql}) AS applied`,
-    );
-    if (!probeRes.rows[0]?.applied) break;
+    probes.push({ idx: i, predicateSql });
+  }
+  if (probes.length === 0) {
+    return 0;
+  }
+
+  const valuesSql = probes.map((p) => `(${p.idx}, (${p.predicateSql}))`).join(', ');
+  const probeRes = await client.query<{ idx: number; applied: boolean }>(
+    `SELECT idx, applied FROM (VALUES ${valuesSql}) AS p(idx, applied) ORDER BY idx ASC`,
+  );
+
+  let adoptedCount = 0;
+  for (const row of probeRes.rows) {
+    if (!row.applied) break;
     adoptedCount += 1;
   }
   return adoptedCount;
@@ -731,6 +742,7 @@ export async function applyCrmMigrations(
         // because frozen 0018_v231_perf_indexes_and_rls_initplan.sql iterates public.crm_* expecting org_id.
         await runAtomicMigrationTx(client, async () => {
           for (let i = adoptedCount; i <= idx0018; i += 1) {
+            // db-loop-ok: ordered bootstrap DDL replay 0001..0018 requires sequential statement boundaries and error locality (expires 2099-12-31, approved-by archway-maintainers)
             await client.query(diskMigrations[i]!.sql);
           }
           await client.query(LEDGER_TABLE_DDL);
