@@ -256,6 +256,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
   }
 
   const batchConflictWithdrawnEmails = new Set<string>();
+  const batchConflictWithdrawnExtIds = new Set<string>();
   const emittedGuardConflictKeys = new Set<string>();
   if (jobWideGuards) {
     for (const [email, guardConflict] of Object.entries(jobWideGuards.consentConflictEmails)) {
@@ -409,10 +410,17 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     if (jobWideGuards && email) {
       const idConflict = jobWideGuards.quarantinedPersonIdentityEmails[email];
       if (idConflict && extId) {
-        if (item.consent_state === 'withdrawn' || batchWithdrawnEmails.has(email)) {
+        if (
+          item.consent_state === 'withdrawn' ||
+          Boolean(item.ext_id && batchWithdrawnExtIds.has(item.ext_id)) ||
+          item.emails_json.some((em) => batchWithdrawnEmails.has(em))
+        ) {
           for (const em of item.emails_json) {
             batchWithdrawnEmails.add(em);
             batchConflictWithdrawnEmails.add(em);
+          }
+          if (item.ext_id && (item.consent_state === 'withdrawn' || batchWithdrawnExtIds.has(item.ext_id))) {
+            batchConflictWithdrawnExtIds.add(item.ext_id);
           }
         }
         pushJobItem(txCtx, {
@@ -439,7 +447,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
       }
       const unkeyedConflict = !extId && !confirmAmbiguous ? jobWideGuards.quarantinedUnkeyedPersonEmails[email] : undefined;
       if (unkeyedConflict) {
-        if (item.consent_state === 'withdrawn' || batchWithdrawnEmails.has(email)) {
+        if (item.consent_state === 'withdrawn' || item.emails_json.some((em) => batchWithdrawnEmails.has(em))) {
           for (const em of item.emails_json) {
             batchWithdrawnEmails.add(em);
             batchConflictWithdrawnEmails.add(em);
@@ -472,6 +480,21 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     const dedupeKey = extId ? `ext:${extId}` : `email:${email!}`;
     const crossChunkPerson = jobWideGuards?.crossChunkPersonKeys[dedupeKey];
     if (crossChunkPerson && rowChunkIdx !== null && rowChunkIdx !== crossChunkPerson.ownerChunkIndex) {
+      if (
+        item.consent_state === 'withdrawn' ||
+        crossChunkPerson.consent_state === 'withdrawn' ||
+        Boolean(item.ext_id && batchWithdrawnExtIds.has(item.ext_id)) ||
+        item.emails_json.some((em) => batchWithdrawnEmails.has(em)) ||
+        crossChunkPerson.emails_json.some((em) => batchWithdrawnEmails.has(em))
+      ) {
+        for (const em of [...item.emails_json, ...crossChunkPerson.emails_json]) {
+          batchWithdrawnEmails.add(em);
+          batchConflictWithdrawnEmails.add(em);
+        }
+        if (item.ext_id) {
+          batchConflictWithdrawnExtIds.add(item.ext_id);
+        }
+      }
       pushJobItem(txCtx, {
         entityType: 'person',
         action: 'skipped',
@@ -650,6 +673,9 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
         batchWithdrawnEmails.add(em);
         batchConflictWithdrawnEmails.add(em);
         suppressedEmailsSet.add(em);
+      }
+      if (p.ext_id && (p.consent_state === 'withdrawn' || batchWithdrawnExtIds.has(p.ext_id))) {
+        batchConflictWithdrawnExtIds.add(p.ext_id);
       }
     };
 
@@ -1862,7 +1888,7 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
            SET status = 'stopped_consent',
                stopped_reason = $2,
                updated_at = now()
-           WHERE person_id = ANY($1::uuid[]) AND status = 'active'
+           WHERE person_id = ANY($1::uuid[]) AND status IN ('active', 'paused')
            RETURNING id, person_id`,
           [withdrawnIds, reason],
         );
@@ -1939,50 +1965,80 @@ export async function migratePeopleTx(txCtx: MigrationTxContext): Promise<{
     }
   }
 
-  if (!dryRun && batchConflictWithdrawnEmails.size > 0) {
+  if (!dryRun && (batchConflictWithdrawnEmails.size > 0 || batchConflictWithdrawnExtIds.size > 0)) {
     // Persist address-level conflict suppressions unconditionally so withdrawn addresses
     // from skipped, folded, or consent-conflicting rows can NEVER escape suppression.
     const conflictSuppressedEmails = [...batchConflictWithdrawnEmails].sort();
-    await recordEmailSuppressionsTx(
-      client,
-      ctx.orgId,
-      conflictSuppressedEmails.map((em) => ({
-        email: em,
-        reason: 'unsubscribe',
-        sourcePersonId: personIdByEmail.get(em) ?? existingPersonByEmail.get(em)?.id ?? null,
-        provenance: 'incumbent_migration_conflict_suppression',
-      })),
-    );
+    const conflictWithdrawnExtIds = [...batchConflictWithdrawnExtIds].sort();
+    if (conflictSuppressedEmails.length > 0) {
+      await recordEmailSuppressionsTx(
+        client,
+        ctx.orgId,
+        conflictSuppressedEmails.map((em) => ({
+          email: em,
+          reason: 'unsubscribe',
+          sourcePersonId: personIdByEmail.get(em) ?? existingPersonByEmail.get(em)?.id ?? null,
+          provenance: 'incumbent_migration_conflict_suppression',
+        })),
+      );
+    }
     const forcedWithdrawnRes = await client.query<{ id: string }>(
-      `UPDATE public.crm_people p
-       SET consent_state = 'withdrawn', updated_at = now()
-       WHERE p.archived_at IS NULL
-         AND p.consent_state <> 'withdrawn'
-         AND (
-           p.primary_email_norm = ANY($1::text[])
-           OR (
-             jsonb_typeof(p.emails_json) = 'array'
-             AND EXISTS (
-               SELECT 1 FROM jsonb_array_elements_text(p.emails_json) AS el(val)
-               WHERE lower(btrim(el.val)) = ANY($1::text[])
+      `WITH matched AS (
+         SELECT p.id, p.consent_state
+         FROM public.crm_people p
+         WHERE p.archived_at IS NULL
+           AND (
+             (cardinality($1::text[]) > 0 AND (
+               p.primary_email_norm = ANY($1::text[])
+               OR (
+                 jsonb_typeof(p.emails_json) = 'array'
+                 AND EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(p.emails_json) AS el(val)
+                   WHERE lower(btrim(el.val)) = ANY($1::text[])
+                 )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM public.crm_contact_email_identities i
+                 WHERE i.person_id = p.id AND i.email_norm = ANY($1::text[])
+               )
+             ))
+             OR (
+               cardinality($3::text[]) > 0
+               AND p.custom_fields->'external_refs'->>$2 = ANY($3::text[])
              )
            )
-           OR EXISTS (
-             SELECT 1 FROM public.crm_contact_email_identities i
-             WHERE i.person_id = p.id AND i.email_norm = ANY($1::text[])
-           )
-         )
-       RETURNING p.id`,
-      [conflictSuppressedEmails],
+       ),
+       updated AS (
+         UPDATE public.crm_people p
+         SET consent_state = 'withdrawn', updated_at = now()
+         FROM matched m
+         WHERE p.id = m.id AND m.consent_state <> 'withdrawn'
+         RETURNING p.id
+       )
+       SELECT m.id
+       FROM matched m
+       LEFT JOIN updated u ON u.id = m.id`,
+      [conflictSuppressedEmails, extRefKey, conflictWithdrawnExtIds],
     );
     const forcedIds = forcedWithdrawnRes.rows.map((r) => r.id);
     if (forcedIds.length > 0) {
+      await suppressAllPersonEmailsTx(client, ctx.orgId, forcedIds, {
+        reason: 'unsubscribe',
+        provenance: 'incumbent_migration_conflict_suppression',
+      });
+      await client.query(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'expired', updated_at = now()
+         WHERE org_id = $1 AND person_id = ANY($2::uuid[]) AND status = 'pending'
+           AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')`,
+        [ctx.orgId, forcedIds],
+      );
       await client.query(
         `UPDATE public.crm_cadence_runs
          SET status = 'stopped_consent',
              stopped_reason = 'incumbent_migration_conflict_suppression',
              updated_at = now()
-         WHERE person_id = ANY($1::uuid[]) AND status = 'active'`,
+         WHERE person_id = ANY($1::uuid[]) AND status IN ('active', 'paused')`,
         [forcedIds],
       );
     }

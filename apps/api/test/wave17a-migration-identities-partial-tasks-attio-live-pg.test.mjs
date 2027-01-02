@@ -21,6 +21,7 @@ import {
   CrmRepository,
   resolvePeopleByEmailIdentitiesTx,
   withOrgRead,
+  withOrgTx,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
@@ -1188,6 +1189,205 @@ describe(
       assert.equal(fullState.deal?.company_domain, 'acme.example');
       assert.equal(fullState.deal?.contact_email, 'jane@personal.example');
       assert.deepEqual(stepState, fullState, 'chunk_limit=1 MUST match full commit identically for title, associations, and suppressions');
+    });
+
+    it('P0-2 compliance regression: restaging chunk 1 with Unsubscribed=true after blank chunk 0 withdraws crm_people, suppresses primary+secondary emails, stops active+paused cadences, and expires pending proposals', async () => {
+      const orgId = `org_w17a_p02_blank_restage_${suffix}`;
+      await ensurePipeline(orgId);
+      const hdrs = headersForOrg(orgId);
+
+      const personHeader = 'Record ID,First Name,Last Name,Email,Unsubscribed from all email';
+      // Chunk 0 has BLANK Unsubscribed cell ("") so consent_state is unknown and consent_not_opted_out is undefined
+      const personChunk0 = [
+        personHeader,
+        'pe_rs_1,Clara,Restage,clara@restage.example,',
+        'pe_rs_2,Sara,Restage,sara@restage.example,',
+        'pe_rs_3,NoEmail,Restage,,',
+      ].join('\n');
+      const personChunk1Initial = [
+        personHeader,
+        'pe_rs_4,Dan,Restage,dan@restage.example,',
+        'pe_rs_5,Eva,Restage,eva@restage.example,',
+        'pe_rs_6,Fox,Restage,fox@restage.example,',
+      ].join('\n');
+      // Restaged chunk 1 withdraws:
+      // - Clara on the same email
+      // - Sara on a NEW secondary email for the same Record ID
+      // - NoEmail (committed without email) on a brand-new email for the same Record ID
+      const personChunk1Updated = [
+        personHeader,
+        'pe_rs_1,Clara,Restage,clara@restage.example,true',
+        'pe_rs_2,Sara,Restage,sara.alt@restage.example,true',
+        'pe_rs_3,NoEmail,Restage,noemail.alt@restage.example,true',
+      ].join('\n');
+
+      const jobId = (
+        await apiJson('/v1/migrations/jobs', {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ source: 'hubspot', options: { dedupe_strategy: 'update' } }),
+        })
+      ).json.job.id;
+
+      await stageChunk(orgId, jobId, 'person', 0, personChunk0, 0, 3, 2, 6);
+      await stageChunk(orgId, jobId, 'person', 1, personChunk1Initial, 3, 3, 2, 6);
+
+      const initPlan = await apiJson(`/v1/migrations/jobs/${jobId}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+      assert.equal(initPlan.status, 200, JSON.stringify(initPlan.json));
+
+      // Commit person[0] -> job is 'partial'; Clara, Sara, and NoEmail are committed with consent_state='unknown'
+      const part1 = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ expected_plan_sha256: initPlan.json.plan.plan_sha256, chunk_limit: 1 }),
+      });
+      assert.equal(part1.status, 200, JSON.stringify(part1.json));
+      assert.equal(part1.json.job.status, 'partial');
+
+      // Seed active + paused cadences and a pending outbound proposal for committed Clara and Sara
+      const seeded = await withOrgTx(appPool, orgId, async (client) => {
+        const people = (
+          await client.query(
+            `SELECT id, primary_email_norm, consent_state, custom_fields->'external_refs'->>'hubspot_id' AS ext_id
+             FROM public.crm_people
+             WHERE archived_at IS NULL
+             ORDER BY ext_id ASC`,
+          )
+        ).rows;
+        assert.equal(people.length, 3);
+        const clara = people.find((r) => r.ext_id === 'pe_rs_1');
+        const sara = people.find((r) => r.ext_id === 'pe_rs_2');
+        const noEmail = people.find((r) => r.ext_id === 'pe_rs_3');
+        assert.equal(clara?.consent_state, 'unknown');
+        assert.equal(sara?.consent_state, 'unknown');
+        assert.equal(noEmail?.consent_state, 'unknown');
+        assert.equal(noEmail?.primary_email_norm, null);
+
+        const mb = (
+          await client.query(
+            `INSERT INTO public.crm_mailboxes (org_id, owner_id, provider, email_address, status, daily_send_cap)
+             VALUES ($1, 'founder_operator', 'gmail', 'rep@restage.example', 'active', 50)
+             RETURNING id`,
+            [orgId],
+          )
+        ).rows[0];
+        const claraActiveRun = (
+          await client.query(
+            `INSERT INTO public.crm_cadence_runs
+               (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+             VALUES ($1, 'restage_seq_active', $2, $3, 'active', 0, $4::jsonb, now() + interval '1 hour', 'founder_operator')
+             RETURNING id`,
+            [orgId, mb.id, clara.id, JSON.stringify([{ delay_hours: 1, subject: 'Hi', body_text: 'Hello' }])],
+          )
+        ).rows[0];
+        const claraPausedRun = (
+          await client.query(
+            `INSERT INTO public.crm_cadence_runs
+               (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+             VALUES ($1, 'restage_seq_paused', $2, $3, 'paused', 0, $4::jsonb, now() + interval '2 hours', 'founder_operator')
+             RETURNING id`,
+            [orgId, mb.id, clara.id, JSON.stringify([{ delay_hours: 1, subject: 'Hi', body_text: 'Hello' }])],
+          )
+        ).rows[0];
+        const saraPausedRun = (
+          await client.query(
+            `INSERT INTO public.crm_cadence_runs
+               (org_id, cadence_slug, mailbox_id, person_id, status, current_step, steps_json, next_run_at, started_by)
+             VALUES ($1, 'restage_seq_sara', $2, $3, 'paused', 0, $4::jsonb, now() + interval '2 hours', 'founder_operator')
+             RETURNING id`,
+            [orgId, mb.id, sara.id, JSON.stringify([{ delay_hours: 1, subject: 'Hi', body_text: 'Hello' }])],
+          )
+        ).rows[0];
+        const claraProp = (
+          await client.query(
+            `INSERT INTO public.crm_agent_proposals
+               (org_id, kind, intent, risk, confidence_bps, object_slug, record_id, person_id, headline, rationale, payload_json, status)
+             VALUES ($1, 'reply_response', 'follow_up', 'standard', 8000, 'person', $2, $2, 'Follow up Clara', 'Pending', '{"from_email":"clara@restage.example"}'::jsonb, 'pending')
+             RETURNING id`,
+            [orgId, clara.id],
+          )
+        ).rows[0];
+        return {
+          claraActiveRunId: claraActiveRun.id,
+          claraPausedRunId: claraPausedRun.id,
+          saraPausedRunId: saraPausedRun.id,
+          claraPropId: claraProp.id,
+        };
+      });
+
+      // Restage person[1] while in 'partial' state with Unsubscribed=true
+      await stageChunk(orgId, jobId, 'person', 1, personChunk1Updated, 3, 3, 2, 6);
+
+      const midPlan = await apiJson(`/v1/migrations/jobs/${jobId}/plan`, { method: 'POST', headers: hdrs, body: '{}' });
+      assert.equal(midPlan.status, 200, JSON.stringify(midPlan.json));
+      assert.deepEqual(
+        [...(midPlan.json.plan.suppressed_emails ?? [])].sort(),
+        ['clara@restage.example', 'noemail.alt@restage.example', 'sara.alt@restage.example', 'sara@restage.example'],
+      );
+
+      // Commit person[1]
+      const part2 = await apiJson(`/v1/migrations/jobs/${jobId}/commit`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ expected_plan_sha256: midPlan.json.plan.plan_sha256 }),
+      });
+      assert.equal(part2.status, 200, JSON.stringify(part2.json));
+      assert.equal(part2.json.remaining_chunks, 0);
+      assert.deepEqual(
+        [...(part2.json.reconciliation.withdrawn_addresses?.suppressed_emails ?? [])].sort(),
+        ['clara@restage.example', 'noemail.alt@restage.example', 'sara.alt@restage.example', 'sara@restage.example'],
+      );
+
+      // Verify PostgreSQL actually persisted consent_state='withdrawn', suppressions, stopped cadences, and expired proposal!
+      await withOrgRead(appPool, orgId, async (client) => {
+        const people = (
+          await client.query(
+            `SELECT custom_fields->'external_refs'->>'hubspot_id' AS ext_id, primary_email_norm, consent_state
+             FROM public.crm_people
+             WHERE archived_at IS NULL
+             ORDER BY ext_id ASC`,
+          )
+        ).rows;
+        assert.deepEqual(people, [
+          { ext_id: 'pe_rs_1', primary_email_norm: 'clara@restage.example', consent_state: 'withdrawn' },
+          { ext_id: 'pe_rs_2', primary_email_norm: 'sara@restage.example', consent_state: 'withdrawn' },
+          { ext_id: 'pe_rs_3', primary_email_norm: null, consent_state: 'withdrawn' },
+        ]);
+
+        const suppressions = (
+          await client.query(
+            `SELECT email_norm, status
+             FROM public.crm_email_suppressions
+             ORDER BY email_norm ASC`,
+          )
+        ).rows;
+        assert.deepEqual(suppressions, [
+          { email_norm: 'clara@restage.example', status: 'suppressed' },
+          { email_norm: 'noemail.alt@restage.example', status: 'suppressed' },
+          { email_norm: 'sara.alt@restage.example', status: 'suppressed' },
+          { email_norm: 'sara@restage.example', status: 'suppressed' },
+        ]);
+
+        const runs = (
+          await client.query(
+            `SELECT id, status, stopped_reason
+             FROM public.crm_cadence_runs
+             WHERE id = ANY($1::uuid[])
+             ORDER BY cadence_slug ASC`,
+            [[seeded.claraActiveRunId, seeded.claraPausedRunId, seeded.saraPausedRunId]],
+          )
+        ).rows;
+        assert.equal(runs.length, 3);
+        for (const r of runs) {
+          assert.equal(r.status, 'stopped_consent', `Cadence ${r.id} MUST be stopped_consent, got ${r.status}`);
+          assert.equal(r.stopped_reason, 'incumbent_migration_conflict_suppression');
+        }
+
+        const prop = (
+          await client.query(`SELECT status FROM public.crm_agent_proposals WHERE id = $1`, [seeded.claraPropId])
+        ).rows[0];
+        assert.equal(prop?.status, 'expired');
+      });
     });
   },
 );
