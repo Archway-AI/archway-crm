@@ -454,7 +454,9 @@ export type RelationshipScoreRecord = z.infer<typeof relationshipScoreRecordSche
 export const listAttributeTypeSchema = z.enum([
   'text',
   'number',
+  'currency',
   'money',
+  'checkbox',
   'boolean',
   'date',
   'timestamptz',
@@ -568,6 +570,7 @@ export type RecordMergeSnapshot = z.infer<typeof recordMergeSnapshotSchema>;
 export const undoRecordMergeRequestSchema = z
   .object({
     reason: z.string().trim().max(500).optional(),
+    force: z.boolean().default(false),
     force_overwrite_modified: z.boolean().default(false),
     warrant_token: z.string().min(8).max(4096).optional(),
   })

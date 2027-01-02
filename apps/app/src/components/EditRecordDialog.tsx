@@ -20,6 +20,13 @@ import {
   type ObjectFieldMeta,
 } from '@/lib/record-custom-fields';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import {
+  MultiValueChipEditor,
+  parseEmailsFromRecord,
+  parsePhonesFromRecord,
+  parseTagsFromRecord,
+  type PhoneChipItem,
+} from './MultiValueChipEditor';
 
 interface LookupOption {
   id: string;
@@ -118,7 +125,14 @@ export function EditRecordDialog({
   const [firstName, setFirstName] = useState(() => (record.first_name ? String(record.first_name) : ''));
   const [lastName, setLastName] = useState(() => (record.last_name ? String(record.last_name) : ''));
   const [email, setEmail] = useState(() => (record.primary_email_norm ? String(record.primary_email_norm) : ''));
+  const [emailsList, setEmailsList] = useState<string[]>(() =>
+    parseEmailsFromRecord(record.primary_email_norm, record.emails_json).emails,
+  );
   const [phone, setPhone] = useState(() => String(record.phone ?? record.phone_norm ?? initialRecordCustom.phone ?? ''));
+  const [phonesList, setPhonesList] = useState<PhoneChipItem[]>(() =>
+    parsePhonesFromRecord(record.phones_json, record.phone ?? record.phone_norm ?? initialRecordCustom.phone),
+  );
+  const [tagsList, setTagsList] = useState<string[]>(() => parseTagsFromRecord(initialRecordCustom));
   const [linkedinUrl, setLinkedinUrl] = useState(() => String(record.linkedin_url ?? initialRecordCustom.linkedin_url ?? ''));
   const [jobTitle, setJobTitle] = useState(() => (record.title ? String(record.title) : ''));
   const [consentState, setConsentState] = useState(() => (record.consent_state ? String(record.consent_state) : 'unknown'));
@@ -175,7 +189,10 @@ export function EditRecordDialog({
     setFirstName(record.first_name ? String(record.first_name) : '');
     setLastName(record.last_name ? String(record.last_name) : '');
     setEmail(record.primary_email_norm ? String(record.primary_email_norm) : '');
+    setEmailsList(parseEmailsFromRecord(record.primary_email_norm, record.emails_json).emails);
     setPhone(String(record.phone ?? record.phone_norm ?? rawExistingCustom.phone ?? ''));
+    setPhonesList(parsePhonesFromRecord(record.phones_json, record.phone ?? record.phone_norm ?? rawExistingCustom.phone));
+    setTagsList(parseTagsFromRecord(rawExistingCustom));
     setLinkedinUrl(String(record.linkedin_url ?? rawExistingCustom.linkedin_url ?? ''));
     setJobTitle(record.title ? String(record.title) : '');
     setConsentState(record.consent_state ? String(record.consent_state) : 'unknown');
@@ -417,8 +434,19 @@ export function EditRecordDialog({
     const initialPhone = String(record.phone ?? record.phone_norm ?? existingCustomFields.phone ?? '');
     const initialLinkedin = String(record.linkedin_url ?? existingCustomFields.linkedin_url ?? '');
 
+    const initialTags = parseTagsFromRecord(existingCustomFields);
+    const tagsChanged =
+      tagsList.length !== initialTags.length || tagsList.some((t, idx) => t !== initialTags[idx]);
+    const withUpdatedTags = (cfPatch: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+      if (!tagsChanged) return cfPatch;
+      const base = cfPatch ? { ...cfPatch } : { ...existingCustomFields };
+      if (tagsList.length > 0) base.tags = tagsList;
+      else delete base.tags;
+      return base;
+    };
+
     if (slug === 'person') {
-      if (!firstName.trim() && !lastName.trim() && !email.trim()) {
+      if (!firstName.trim() && !lastName.trim() && !email.trim() && emailsList.length === 0) {
         setError('Provide at least a name or work email.');
         return;
       }
@@ -436,13 +464,24 @@ export function EditRecordDialog({
         setError(nextCf.error);
         return;
       }
+      const mergedCf = withUpdatedTags(nextCf.customFields);
+      const effectivePrimaryEmail = email.trim() || emailsList[0] || null;
+      const mergedEmails = effectivePrimaryEmail
+        ? [effectivePrimaryEmail, ...emailsList.filter((e) => e.toLowerCase() !== effectivePrimaryEmail.toLowerCase())]
+        : emailsList;
+      const initialPhones = parsePhonesFromRecord(record.phones_json, initialPhone);
+      const phonesChanged =
+        phonesList.length !== initialPhones.length ||
+        phonesList.some((p, i) => p.label !== initialPhones[i]?.label || p.value !== initialPhones[i]?.value);
       patch = {
         first_name: firstName.trim() || null,
         last_name: lastName.trim() || null,
-        primary_email_norm: email.trim() || null,
+        primary_email_norm: effectivePrimaryEmail,
+        ...(mergedEmails.length > 0 || Array.isArray(record.emails_json) ? { emails_json: mergedEmails } : {}),
+        ...(phonesChanged ? { phones_json: phonesList } : {}),
         title: jobTitle.trim() || null,
         company_id: personCompanyId || null,
-        ...(nextCf.customFields !== undefined ? { custom_fields: nextCf.customFields } : {}),
+        ...(mergedCf !== undefined ? { custom_fields: mergedCf } : {}),
       };
       if (consentState !== (record.consent_state ?? 'unknown')) patch.consent_state = consentState;
     } else if (slug === 'company') {
@@ -466,6 +505,7 @@ export function EditRecordDialog({
         setError(nextCf.error);
         return;
       }
+      const mergedCf = withUpdatedTags(nextCf.customFields);
       patch = {
         name: companyName.trim(),
         domain_norm: companyDomain.trim() || null,
@@ -473,7 +513,7 @@ export function EditRecordDialog({
         lifecycle_stage: companyLifecycle,
         arr_cents: revenue?.cents ?? null,
         currency: companyCurrency,
-        ...(nextCf.customFields !== undefined ? { custom_fields: nextCf.customFields } : {}),
+        ...(mergedCf !== undefined ? { custom_fields: mergedCf } : {}),
       };
     } else if (slug === 'deal') {
       if (!dealTitle.trim()) {
@@ -496,6 +536,7 @@ export function EditRecordDialog({
         setError(nextCf.error);
         return;
       }
+      const mergedCf = withUpdatedTags(nextCf.customFields);
       patch = {
         title: dealTitle.trim(),
         amount_cents: amount.cents,
@@ -504,7 +545,7 @@ export function EditRecordDialog({
         status: dealStatus,
         company_id: dealCompanyId || null,
         primary_person_id: dealPersonId || null,
-        ...(nextCf.customFields !== undefined ? { custom_fields: nextCf.customFields } : {}),
+        ...(mergedCf !== undefined ? { custom_fields: mergedCf } : {}),
       };
     } else {
       if (!customDisplayName.trim()) {
@@ -806,6 +847,35 @@ export function EditRecordDialog({
                     <small>Opting out stops sequence and marketing email to this person. Consent alone does not override other sending restrictions.</small>
                   </div>
                 </div>
+                <MultiValueChipEditor
+                  mode="emails"
+                  label="Emails"
+                  emails={emailsList}
+                  primaryEmail={email || null}
+                  consentWithdrawn={consentState === 'withdrawn'}
+                  disabled={submitting}
+                  onChange={({ primaryEmail, emails }) => {
+                    setEmailsList(emails);
+                    setEmail(primaryEmail ?? '');
+                  }}
+                />
+                <MultiValueChipEditor
+                  mode="phones"
+                  label="Phones"
+                  phones={phonesList}
+                  disabled={submitting}
+                  onChange={(nextPhones) => {
+                    setPhonesList(nextPhones);
+                    if (nextPhones[0]?.value && !phone) setPhone(nextPhones[0].value);
+                  }}
+                />
+                <MultiValueChipEditor
+                  mode="tags"
+                  label="Tags"
+                  tags={tagsList}
+                  disabled={submitting}
+                  onChange={setTagsList}
+                />
                 {renderCustomFieldInputs(customFields)}
               </div>
             )}
@@ -887,6 +957,13 @@ export function EditRecordDialog({
                     />
                   </div>
                 </div>
+                <MultiValueChipEditor
+                  mode="tags"
+                  label="Tags"
+                  tags={tagsList}
+                  disabled={submitting}
+                  onChange={setTagsList}
+                />
                 {renderCustomFieldInputs(customFields)}
               </div>
             )}
@@ -989,6 +1066,13 @@ export function EditRecordDialog({
                   </div>
                   </Disclosure>
                 </div>
+                <MultiValueChipEditor
+                  mode="tags"
+                  label="Tags"
+                  tags={tagsList}
+                  disabled={submitting}
+                  onChange={setTagsList}
+                />
                 {renderCustomFieldInputs(customFields)}
               </div>
             )}

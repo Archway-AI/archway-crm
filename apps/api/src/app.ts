@@ -332,6 +332,11 @@ import { registerOpsHealthRoutes } from './routes-ops-health.js';
 import { registerSubscriptionRoutes } from './routes-subscriptions.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import { registerMigrationV2Routes } from './routes-migrations-v2.js';
+import {
+  enforceRecordMergeAgentWarrant,
+  registerListsAndMergesRoutes,
+  type VerifiedMergeWarrant,
+} from './routes-lists-merges.js';
 import { classifyMailDeliveryResult, type ClassifiedMailDelivery } from './delivery-status.js';
 import {
   assertMergeAllowed,
@@ -5115,15 +5120,71 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const slug = c.req.param('slug');
     const parsed = mergeRecordsRequestSchema.parse(await c.req.json());
     await assertMergeAllowed(rbacDeps, actor, slug, parsed.winner_id, parsed.loser_id, parsed.winning_fields);
-    const out = await cfg.repo.mergeRecords(
-      actor,
-      slug,
-      parsed.winner_id,
-      parsed.loser_id,
-      parsed.reason,
-      parsed.winning_fields,
-    );
-    return c.json({ ok: true, ...out });
+
+    let verifiedWarrant: VerifiedMergeWarrant | null = null;
+    if (isAgentActor(actor)) {
+      const headerRaw = c.req.header('x-archway-warrant');
+      const rawToken = parsed.warrant_token ?? headerRaw;
+      const gate = await enforceRecordMergeAgentWarrant(
+        c,
+        actor,
+        { ledger: effectiveLedger, isLocalLedger: Boolean(localLedger && !cfg.ledger), events },
+        {
+          action: 'crm.merge_records',
+          target: `${slug}:${parsed.winner_id}`,
+          warrantToken: rawToken,
+          rawWarrantTokenProvided: parsed.warrant_token !== undefined || headerRaw !== undefined,
+          input: {
+            object_slug: slug,
+            winner_id: parsed.winner_id,
+            loser_id: parsed.loser_id,
+            reason: parsed.reason ?? null,
+            winning_fields: parsed.winning_fields ?? null,
+          },
+          details: {
+            object_slug: slug,
+            winner_id: parsed.winner_id,
+            loser_id: parsed.loser_id,
+          },
+          message: `Agent merge of '${slug}' records '${parsed.loser_id}' -> '${parsed.winner_id}' requires a pre-verified Action Ledger warrant`,
+          idempotencyPrefix: 'crm_w12c_merge',
+        },
+      );
+      if (!gate.allowed) return gate.response;
+      verifiedWarrant = gate.warrant;
+    }
+
+    const effectiveActor: ActorContext = verifiedWarrant
+      ? { ...actor, ledgerReceiptId: verifiedWarrant.actionId }
+      : actor;
+
+    try {
+      const out = await cfg.repo.mergeRecords(
+        effectiveActor,
+        slug,
+        parsed.winner_id,
+        parsed.loser_id,
+        parsed.reason,
+        parsed.winning_fields,
+      );
+      if (verifiedWarrant && effectiveLedger) {
+        await effectiveLedger.complete(
+          verifiedWarrant.actionId,
+          verifiedWarrant.warrantToken,
+          'succeeded',
+          out.merge_id ?? parsed.winner_id,
+        );
+      }
+      cfg.repo.invalidateOrgCache?.(actor.orgId);
+      return c.json({ ok: true, ...out });
+    } catch (err) {
+      if (verifiedWarrant && effectiveLedger) {
+        await effectiveLedger
+          .complete(verifiedWarrant.actionId, verifiedWarrant.warrantToken, 'failed', parsed.winner_id)
+          .catch(() => {});
+      }
+      throw err;
+    }
   });
 
   app.get('/v1/objects/:slug/duplicates', async (c) => {
@@ -5755,12 +5816,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const lists = await cfg.repo.listLists(actor);
     return c.json({ ok: true, lists });
-  });
-
-  app.get('/v1/lists/:slug/entries', async (c) => {
-    const actor = c.get('actor');
-    const out = await cfg.repo.getListEntries(actor, c.req.param('slug'));
-    return c.json({ ok: true, ...out });
   });
 
   app.post('/v1/lists/:slug/entries', async (c) => {
@@ -14338,6 +14393,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },
+  });
+  registerListsAndMergesRoutes(app, {
+    pool: cfg.repo.pool,
+    repo: cfg.repo,
+    events,
+    ledger: effectiveLedger,
+    isLocalLedger: Boolean(localLedger && !cfg.ledger),
+    resolveActorPolicy,
   });
 
   // =========================================================================

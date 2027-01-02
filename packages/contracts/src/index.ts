@@ -203,6 +203,7 @@ export const mergeRecordsRequestSchema = z.object({
   loser_id: z.string().uuid(),
   reason: z.string().max(300).optional(),
   winning_fields: z.record(z.unknown()).optional(),
+  warrant_token: z.string().min(8).max(4096).optional(),
 }).strict();
 
 export const createSavedViewSchema = z.object({
