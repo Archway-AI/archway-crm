@@ -114,3 +114,59 @@ it('binds the reviewed recipient and limits an edited reply to a single subject 
     assert.equal(schema.safeParse({...draft, edited_reply_subject:subject}).success,false);
   }
 });
+
+it('rejects CR, LF, and NUL characters in email threading headers before any trimming', async () => {
+  const { composeRecordEmailSchema, sendMailboxEmailRequestSchema } = await import('../dist/index.js');
+  const baseCompose = {
+    to_email: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Follow up.',
+    mailbox_id: '01944444-3000-7000-8000-000000000010',
+  };
+  const baseMailbox = {
+    to_email: 'buyer@northstar.example',
+    subject: 'Re: Proposal',
+    text: 'Follow up.',
+  };
+
+  for (const [label, schema, base] of [
+    ['composeRecordEmailSchema', composeRecordEmailSchema, baseCompose],
+    ['sendMailboxEmailRequestSchema', sendMailboxEmailRequestSchema, baseMailbox],
+  ]) {
+    assert.equal(
+      schema.safeParse({
+        ...base,
+        thread_id: 'gm_thread_abc',
+        in_reply_to_message_id: '<orig-1@northstar.example>',
+        references: ['<root-1@northstar.example>', '<orig-1@northstar.example>'],
+      }).success,
+      true,
+      `${label}: clean threading headers should pass`,
+    );
+
+    const poisonedValues = [
+      '\r\nBcc: attacker@evil.test',
+      '\nBcc: attacker@evil.test',
+      '<orig-1@northstar.example>\r\nBcc: attacker@evil.test',
+      '<orig-1@northstar.example>\r\n',
+      '<orig-1@northstar.example>\0',
+    ];
+    for (const poisoned of poisonedValues) {
+      assert.equal(
+        schema.safeParse({ ...base, thread_id: poisoned }).success,
+        false,
+        `${label}: thread_id must reject ${JSON.stringify(poisoned)}`,
+      );
+      assert.equal(
+        schema.safeParse({ ...base, in_reply_to_message_id: poisoned }).success,
+        false,
+        `${label}: in_reply_to_message_id must reject ${JSON.stringify(poisoned)}`,
+      );
+      assert.equal(
+        schema.safeParse({ ...base, references: ['<safe@northstar.example>', poisoned] }).success,
+        false,
+        `${label}: references must reject ${JSON.stringify(poisoned)}`,
+      );
+    }
+  }
+});

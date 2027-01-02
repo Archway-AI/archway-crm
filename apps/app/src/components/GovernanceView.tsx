@@ -22,7 +22,8 @@ import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
 import { WarrantApprovalPanel } from './WarrantApprovalPanel';
-import type { LocalWarrantRecord, WarrantLedgerMode } from '@/lib/crm-api';
+import { CadenceApprovalPanel } from './CadenceApprovalPanel';
+import type { AgentProposalRecord, LocalWarrantRecord, WarrantLedgerMode } from '@/lib/crm-api';
 
 const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'shadow_mode', label: 'Suggests only', hint: 'Shows what it would do. Changes nothing.' },
@@ -31,6 +32,7 @@ const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
 ];
 import { McpConnectorsSection } from './GovernancePoliciesPanel';
 import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
+import { DeliveryHealthPanel } from './DeliveryHealthPanel';
 import { WorkerHealthCard } from './WorkerHealthCard';
 
 const SlackConnectorPanel = dynamic(() => import('./SlackConnectorPanel').then((m) => m.SlackConnectorPanel), {
@@ -149,6 +151,7 @@ interface IntegrationsSnapshot {
     binding_ref: string;
     provider: 'google' | 'microsoft' | 'imap_smtp';
     account_email: string;
+    scopes_json?: string[];
     status: 'active' | 'revoked' | 'error';
     token_expires_at: string | null;
     last_error: string | null;
@@ -214,6 +217,8 @@ export function GovernanceView({
   focusedWarrantNotFound = false,
   warrantMode,
   warrantError,
+  initialProposals,
+  focusedProposalId,
   initialNowMs,
 }: {
   apiBaseUrl?: string;
@@ -226,6 +231,8 @@ export function GovernanceView({
   focusedWarrantNotFound?: boolean;
   warrantMode?: WarrantLedgerMode;
   warrantError?: string;
+  initialProposals?: AgentProposalRecord[];
+  focusedProposalId?: string;
   initialNowMs?: number;
 }) {
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.principals));
@@ -307,11 +314,13 @@ export function GovernanceView({
   const urlConnected = searchParams?.get('connected');
   const urlOauthError = searchParams?.get('oauth_error');
   const urlWarrant = searchParams?.get('warrant')?.trim() || undefined;
+  const urlProposal = searchParams?.get('proposal')?.trim() || undefined;
   const effectiveFocusedWarrantId = urlWarrant ?? focusedWarrantId;
+  const effectiveFocusedProposalId = urlProposal ?? focusedProposalId;
   const effectiveSection =
     urlConnected || urlOauthError
       ? 'connectors'
-      : urlSection || (effectiveFocusedWarrantId ? 'agents' : section);
+      : urlSection || (effectiveFocusedWarrantId || effectiveFocusedProposalId ? 'agents' : section);
   const govSection =
     effectiveSection === 'runtime'
       ? 'runtime'
@@ -480,7 +489,12 @@ export function GovernanceView({
       const res = await fetch(`/api/crm/oauth/${provider}/start`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ scope_preset: 'mail_and_calendar', login_hint: workEmail.trim() || undefined, return_to: '/governance' }),
+        body: JSON.stringify({
+          scope_preset: 'mail_and_calendar',
+          privacy_tier: oauthPrivacyTier,
+          login_hint: workEmail.trim() || undefined,
+          return_to: '/governance',
+        }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -994,9 +1008,20 @@ export function GovernanceView({
   const [selectedAccount,setSelectedAccount] = useState<string|null>(null);
   const [service, setService] = useState<'google' | 'microsoft' | null>(null);
   const [workEmail, setWorkEmail] = useState('');
+  const [oauthPrivacyTier, setOauthPrivacyTier] = useState<'subject_and_metadata' | 'full_content' | 'metadata_only'>('subject_and_metadata');
   const managed = selectedAccount ? accounts.get(selectedAccount) : undefined;
+  const bindingNeedsM365Reconsent = (b: IntegrationsSnapshot['bindings'][number]) => {
+    if (b.provider !== 'microsoft' || b.status !== 'active') return false;
+    if (!Array.isArray(b.scopes_json) || b.scopes_json.length === 0) return false;
+    const normalized = new Set(
+      b.scopes_json.map((s) =>
+        String(s).trim().replace(/^https:\/\/graph\.microsoft\.com\//i, '').toLowerCase(),
+      ),
+    );
+    return !normalized.has('mail.readwrite') || !normalized.has('mail.send');
+  };
   const privacy = (tier:string) => tier==='metadata_only'?'Headers and timestamps only':
-    tier==='subject_and_metadata'?'Subject and names only':tier==='full_content'?'Whole message':formatHumanLabel(tier,'Not known');
+    tier==='subject_and_metadata'?'Subject and headers (threaded replies, no body)':tier==='full_content'?'Full message content':formatHumanLabel(tier,'Not known');
   const provider = (name: string) =>
     name === 'local' ? 'CRM calendar' : name === 'bcc' ? 'Private copy' : name === 'imap_smtp' || name === 'imap' ? 'IMAP and SMTP' : name === 'google' ? 'Google Workspace' : name === 'microsoft' ? 'Microsoft 365' : formatHumanLabel(name);
   return (
@@ -1104,6 +1129,12 @@ export function GovernanceView({
                   initialNowMs={initialNowMs}
                 />
               )}
+              <CadenceApprovalPanel
+                initialProposals={initialProposals}
+                focusedProposalId={effectiveFocusedProposalId}
+                deferLoad={!bootExtra.loaded && initialProposals === undefined && !effectiveFocusedProposalId}
+              />
+              {!panel && !selected && <DeliveryHealthPanel deferLoad={!bootExtra.loaded} />}
               <Dialog open={revoke} onOpenChange={setRevoke}>
                 <DialogContent
                   onCloseAutoFocus={(event) => {
@@ -1558,6 +1589,7 @@ export function GovernanceView({
                       {!a.mail.length && a.calendars.map(c=><small key={c.id}>{provider(c.provider)}</small>)}
                       {[...new Set([...a.bindings,...a.mail,...a.calendars].map(item=>
                         'last_error' in item && item.last_error ? 'Check failed' :
+                        'binding_ref' in item && bindingNeedsM365Reconsent(item) ? 'Re-consent required (missing Mail.ReadWrite / Mail.Send)' :
                         item.status === 'active' ? '' : formatHumanLabel(item.status,'Not known')))].filter(Boolean)
                         .map(status => <small key={status}>{status}</small>)}
                     </button>},
@@ -1585,6 +1617,40 @@ export function GovernanceView({
                   <label className="crm-form-field crm-form-label">Work email
                     <input className="crm-input" type="email" autoComplete="email" value={workEmail} onChange={e=>setWorkEmail(e.target.value)}/>
                   </label>
+                  <div className="crm-form-field crm-form-label">Save from each message
+                    <CrmSelect
+                      ariaLabel="Mailbox privacy tier"
+                      value={oauthPrivacyTier}
+                      disabled={busy}
+                      options={[
+                        {
+                          value: 'subject_and_metadata',
+                          label: 'Subject and headers (recommended)',
+                          hint: 'Preserves email subjects and headers for threaded inbox replies without storing message bodies.',
+                        },
+                        {
+                          value: 'full_content',
+                          label: 'Full message content',
+                          hint: 'Stores subjects, headers, and message bodies inside the shared inbox.',
+                        },
+                        {
+                          value: 'metadata_only',
+                          label: 'Participants and timestamps only',
+                          hint: 'Redacts subjects and bodies. Replies require entering a new subject.',
+                        },
+                      ]}
+                      onChange={(value) =>
+                        setOauthPrivacyTier(
+                          value === 'full_content' || value === 'metadata_only' ? value : 'subject_and_metadata',
+                        )
+                      }
+                    />
+                  </div>
+                  {service === 'microsoft' && (
+                    <p className="crm-dim">
+                      Microsoft 365 requires delegated Mail.ReadWrite and Mail.Send permissions for Draft-then-Send. Existing connections granted only Mail.Read must reconnect and re-consent.
+                    </p>
+                  )}
                   <p className="crm-dim">You will sign in at {service==='google'?'Google':'Microsoft'} and then return to CRM.</p>
                   <button className="crm-btn" type="submit" disabled={busy}>Continue at {service==='google'?'Google':'Microsoft'}</button>
                   {banner && <p role="status">{banner.text}</p>}
@@ -1634,7 +1700,7 @@ export function GovernanceView({
                   <Button variant="secondary" disabled={loading || busy} onClick={()=>void loadAll()}>Refresh</Button>
                   {managed.calendars.map(c=><p key={c.id}>Calendar · {c.timezone} · {formatHumanLabel(c.status)}</p>)}
                   {managed.bindings.map(b=><div key={b.id}>
-                    {provider(b.provider)} · {b.last_error?'Check failed':formatHumanLabel(b.status)}
+                    {provider(b.provider)} · {b.last_error?'Check failed':bindingNeedsM365Reconsent(b)?'Re-consent required (missing Mail.ReadWrite / Mail.Send)':formatHumanLabel(b.status)}
                     {b.status!=='revoked' && <div><Button variant="secondary" disabled={busy}
                       onClick={()=>void handleRevokeBinding(b.binding_ref)}>Disconnect</Button></div>}
                   </div>)}
@@ -1818,6 +1884,7 @@ export function GovernanceView({
       )}
       {developer && view === development[1] && (
         <>
+          <DeliveryHealthPanel deferLoad={!bootExtra.loaded} />
           <WorkerHealthCard
               initialStatus={
                 bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']

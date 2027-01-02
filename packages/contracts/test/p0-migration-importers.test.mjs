@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CsvMalformedError,
+  gtmCaptureRequestSchema,
+  LARGE_CSV_BODY_LIMIT_BYTES,
+  MAX_MIGRATION_CSV_BYTES,
   migrationImportRequestSchema,
   parseCsvRecords,
   parseIncumbentCrmExport,
@@ -168,9 +172,12 @@ test('P0-3.3: parseMoneyCents handles US/EU monetary formats, detects ambiguous 
   assert.equal(parseMoneyCents('1 234,56'), 123_456);
   assert.equal(parseMoneyCents('1234,56'), 123_456);
   assert.equal(parseMoneyCents('1.234', { numberFormat: 'eu' }), 123_400);
-  assert.equal(parseMoneyCents('1.234', { numberFormat: 'us' }), 123);
+  // 3 fractional digits exceeds 2-decimal default USD precision (rejected instead of silently truncating!)
+  assert.equal(parseMoneyCents('1.234', { numberFormat: 'us' }), undefined);
+  assert.equal(parseMoneyCents('1.234', { numberFormat: 'us', currency: 'KWD' }), 1_234);
   assert.equal(parseMoneyCents('1,234', { numberFormat: 'us' }), 123_400);
-  assert.equal(parseMoneyCents('1,234', { numberFormat: 'eu' }), 123);
+  assert.equal(parseMoneyCents('1,234', { numberFormat: 'eu' }), undefined);
+  assert.equal(parseMoneyCents('1,234', { numberFormat: 'eu', currency: 'KWD' }), 1_234);
 
   const euBundle = parseIncumbentCrmExport('hubspot', {
     dealsCsv: [
@@ -319,16 +326,67 @@ test('migrationImportRequestSchema accepts dry_run, number_format, and confirm_a
 });
 
 test('embedded currency inference detects symbols and ISO codes and populates missing Currency cells without overriding bare $ defaults', () => {
-  assert.deepEqual(parseMoneyCentsDetailed('€1.234,56'), { cents: 123_456, detectedCurrency: 'EUR' });
-  assert.deepEqual(parseMoneyCentsDetailed('EUR 1.234,56'), { cents: 123_456, detectedCurrency: 'EUR' });
-  assert.deepEqual(parseMoneyCentsDetailed('£2,500.00'), { cents: 250_000, detectedCurrency: 'GBP' });
-  assert.deepEqual(parseMoneyCentsDetailed('GBP 2500'), { cents: 250_000, detectedCurrency: 'GBP' });
-  assert.deepEqual(parseMoneyCentsDetailed("CHF 1'200.00"), { cents: 120_000, detectedCurrency: 'CHF' });
-  assert.deepEqual(parseMoneyCentsDetailed('CAD 500'), { cents: 50_000, detectedCurrency: 'CAD' });
-  assert.deepEqual(parseMoneyCentsDetailed('AUD 500'), { cents: 50_000, detectedCurrency: 'AUD' });
-  assert.deepEqual(parseMoneyCentsDetailed('JPY 10000'), { cents: 1_000_000, detectedCurrency: 'JPY' });
-  assert.deepEqual(parseMoneyCentsDetailed('$1,200.00'), { cents: 120_000, detectedCurrency: 'USD' });
-  assert.deepEqual(parseMoneyCentsDetailed('1200'), { cents: 120_000 });
+  assert.deepEqual(parseMoneyCentsDetailed('€1.234,56'), {
+    cents: 123_456,
+    minorUnits: 123_456,
+    currency: 'EUR',
+    detectedCurrency: 'EUR',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('EUR 1.234,56'), {
+    cents: 123_456,
+    minorUnits: 123_456,
+    currency: 'EUR',
+    detectedCurrency: 'EUR',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('£2,500.00'), {
+    cents: 250_000,
+    minorUnits: 250_000,
+    currency: 'GBP',
+    detectedCurrency: 'GBP',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('GBP 2500'), {
+    cents: 250_000,
+    minorUnits: 250_000,
+    currency: 'GBP',
+    detectedCurrency: 'GBP',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed("CHF 1'200.00"), {
+    cents: 120_000,
+    minorUnits: 120_000,
+    currency: 'CHF',
+    detectedCurrency: 'CHF',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('CAD 500'), {
+    cents: 50_000,
+    minorUnits: 50_000,
+    currency: 'CAD',
+    detectedCurrency: 'CAD',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('AUD 500'), {
+    cents: 50_000,
+    minorUnits: 50_000,
+    currency: 'AUD',
+    detectedCurrency: 'AUD',
+  });
+  // JPY is a 0-decimal ISO-4217 currency: JPY 10000 === 10000 minor units (NOT 1,000,000)
+  assert.deepEqual(parseMoneyCentsDetailed('JPY 10000'), {
+    cents: 10_000,
+    minorUnits: 10_000,
+    currency: 'JPY',
+    detectedCurrency: 'JPY',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('KWD 1.250'), {
+    cents: 1_250,
+    minorUnits: 1_250,
+    currency: 'KWD',
+    detectedCurrency: 'KWD',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('$1,200.00'), {
+    cents: 120_000,
+    minorUnits: 120_000,
+    detectedCurrency: 'USD',
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('1200'), { cents: 120_000, minorUnits: 120_000 });
 
   const dealsBundle = parseIncumbentCrmExport('hubspot', {
     dealsCsv: [
@@ -342,10 +400,13 @@ test('embedded currency inference detects symbols and ISO codes and populates mi
       'd7,Tokyo Deal,Proposal,"JPY 10000",',
       'd8,US Bare Dollar,Proposal,"$1,200.00",',
       'd9,US Explicit ISO,Proposal,"USD 1,200.00",',
-      'd10,Explicit Col Wins,Proposal,"€1.234,56",CHF',
+      'd10,Conflicting Currency,Proposal,"€1.234,56",CHF',
     ].join('\n'),
   });
-  assert.equal(dealsBundle.warnings.length, 0, JSON.stringify(dealsBundle.warnings));
+  // d10 (€ vs CHF) must be quarantined as currency_conflict instead of silently accepting CHF
+  assert.equal(dealsBundle.conflicts.length, 1, JSON.stringify(dealsBundle.conflicts));
+  assert.equal(dealsBundle.conflicts[0]?.reason, 'currency_conflict');
+  assert.equal(dealsBundle.conflicts[0]?.incoming_title, 'Conflicting Currency');
   const byTitle = new Map(dealsBundle.deals.map((d) => [d.title, d]));
   assert.equal(byTitle.get('Berlin Deal')?.currency, 'EUR');
   assert.equal(byTitle.get('Berlin Deal')?.amount_cents, 123_456);
@@ -358,10 +419,11 @@ test('embedded currency inference detects symbols and ISO codes and populates mi
   assert.equal(byTitle.get('Toronto Deal')?.currency, 'CAD');
   assert.equal(byTitle.get('Sydney Deal')?.currency, 'AUD');
   assert.equal(byTitle.get('Tokyo Deal')?.currency, 'JPY');
+  assert.equal(byTitle.get('Tokyo Deal')?.amount_cents, 10_000);
   assert.equal(byTitle.get('US Bare Dollar')?.currency, undefined);
   assert.ok(!byTitle.get('US Bare Dollar')?.present_fields.includes('currency'));
   assert.equal(byTitle.get('US Explicit ISO')?.currency, 'USD');
-  assert.equal(byTitle.get('Explicit Col Wins')?.currency, 'CHF');
+  assert.equal(byTitle.get('Conflicting Currency'), undefined);
 
   const companiesBundle = parseIncumbentCrmExport('hubspot', {
     companiesCsv: [
@@ -475,5 +537,370 @@ test('CSV Pipeline validation matches active pipelines by slug or name and falls
       enterpriseStages,
     ),
     { stageSlug: 'ent_commit', status: 'open' },
+  );
+});
+
+test('R2 P0-4 & P0-5: Work Email, Apollo Contact Id, HubSpot subscription opt-out columns, and Associated Company/Contact IDs normalize cleanly', () => {
+  const hsSubOptOut = parseIncumbentCrmExport('hubspot', {
+    peopleCsv: [
+      'Record ID,First Name,Last Name,Work Email,Associated Company IDs,Opted out of email: Marketing Information,hs_email_optout_newsletter,Unsubscribed from: Product Updates',
+      'hs_ct_1,Elena,Park,elena@velocitycloud.io,"hs_co_1; hs_co_2",TRUE,,',
+      'hs_ct_2,Devon,Brooks,devon@northstarstudio.co,hs_co_2,FALSE,yes,',
+      'hs_ct_3,Sam,Lee,sam@harborline.com,hs_co_3,FALSE,FALSE,1',
+      'hs_ct_4,Priya,Nair,priya@harborline.com,hs_co_3,FALSE,FALSE,FALSE',
+    ].join('\n'),
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Associated Company IDs,Associated Contact IDs',
+      'hs_d_1,Velocity Annual,Proposal,68000,hs_co_1,"hs_ct_1; hs_ct_2"',
+    ].join('\n'),
+  });
+  assert.equal(hsSubOptOut.warnings.length, 0, JSON.stringify(hsSubOptOut.warnings));
+  assert.equal(hsSubOptOut.people.length, 4);
+  const byEmail = new Map(hsSubOptOut.people.map((p) => [p.primary_email_norm, p]));
+  assert.equal(byEmail.get('elena@velocitycloud.io')?.consent_state, 'withdrawn');
+  assert.deepEqual(byEmail.get('elena@velocitycloud.io')?.associated_company_ids, ['hs_co_1', 'hs_co_2']);
+  assert.equal(byEmail.get('elena@velocitycloud.io')?.custom_fields.opted_out_of_email_marketing_information, undefined);
+  assert.equal(byEmail.get('elena@velocitycloud.io')?.custom_fields.associated_company_ids, undefined);
+  assert.equal(byEmail.get('devon@northstarstudio.co')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('sam@harborline.com')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('priya@harborline.com')?.consent_state, undefined);
+
+  assert.equal(hsSubOptOut.deals.length, 1);
+  assert.deepEqual(hsSubOptOut.deals[0]?.associated_company_ids, ['hs_co_1']);
+  assert.deepEqual(hsSubOptOut.deals[0]?.associated_contact_ids, ['hs_ct_1', 'hs_ct_2']);
+  assert.equal(hsSubOptOut.deals[0]?.custom_fields.associated_company_ids, undefined);
+  assert.equal(hsSubOptOut.deals[0]?.custom_fields.associated_contact_ids, undefined);
+
+  const apollo = parseIncumbentCrmExport('apollo', {
+    peopleCsv: [
+      'First Name,Last Name,Email,Title,Company,Website,Apollo Contact Id',
+      'Elena,Park,elena@velocitycloud.io,VP RevOps,Velocity Cloud,https://velocitycloud.io,apollo_ct_101',
+    ].join('\n'),
+  });
+  assert.equal(apollo.warnings.length, 0);
+  assert.equal(apollo.people.length, 1);
+  assert.deepEqual(apollo.people[0]?.external_refs, { apollo_id: 'apollo_ct_101' });
+  assert.equal(apollo.people[0]?.custom_fields.apollo_contact_id, undefined);
+});
+
+test('R3 P0-1: rejects fractional decimals in integer *_cents columns across generic CSV and incumbent importers while preserving lossless integer cents', () => {
+  for (const bad of ['100.00', '12345.00', '12345.67', '12,345.67', '12.345,67', '100,00', '12345.5']) {
+    const res = parseMoneyCentsDetailed(bad, { alreadyCents: true });
+    assert.equal(res.cents, undefined, `Expected rejection for ${bad}`);
+    assert.equal(res.invalid, true, `Expected invalid=true for ${bad}`);
+    assert.match(res.warning ?? '', /Fractional value .* invalid for integer \*_cents column/i);
+  }
+  assert.deepEqual(parseMoneyCentsDetailed('1234567', { alreadyCents: true }), {
+    cents: 1_234_567,
+    minorUnits: 1_234_567,
+  });
+  assert.deepEqual(parseMoneyCentsDetailed('0', { alreadyCents: true }), { cents: 0, minorUnits: 0 });
+  assert.equal(parseMoneyCentsDetailed(12345.67, { alreadyCents: true }).invalid, true);
+
+  // Generic CSV parser rejects fractional values in arr_cents, amount_cents, total_cents with structured errors + warnings
+  const badDealCsv = parseCsvRecords('title,amount_cents\nCorrupt Deal,12345.67\nValid Deal,1234567', 'deal');
+  assert.equal(badDealCsv.rows[0].amount_cents, undefined);
+  assert.equal(badDealCsv.rows[1].amount_cents, 1_234_567);
+  assert.equal(badDealCsv.errors.length, 1);
+  assert.equal(badDealCsv.errors[0].rowIndex, 0);
+  assert.match(badDealCsv.errors[0].message, /Fractional value "12345\.67" is invalid for integer \*_cents column/);
+  assert.ok(badDealCsv.warnings.some((w) => w.includes('Fractional value "12345.67"')));
+
+  const badCompanyCsv = parseCsvRecords('name,domain_norm,arr_cents\nAcme,acme.io,100.00\nBeta,beta.io,1234567', 'company');
+  assert.equal(badCompanyCsv.rows[0].arr_cents, undefined);
+  assert.equal(badCompanyCsv.rows[1].arr_cents, 1_234_567);
+  assert.equal(badCompanyCsv.errors.length, 1);
+
+  const quoteCsv = parseCsvRecords('title,total_cents,currency\nQ1,1234567,USD\nQ2,12345.67,USD', 'quote');
+  assert.equal(quoteCsv.rows[0].total_cents, 1_234_567);
+  assert.equal(quoteCsv.rows[1].total_cents, undefined);
+  assert.equal(quoteCsv.errors.length, 1);
+
+  // Incumbent importer quarantines fractional *_cents rows with warning + conflict (never imports silently with $0 / undefined)
+  const hsFractional = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: 'name,domain_norm,arr_cents\nAcme,acme.io,12345.67',
+    dealsCsv: 'title,amount_cents\nAnnual,100.00',
+  });
+  assert.equal(hsFractional.companies.length, 0);
+  assert.equal(hsFractional.deals.length, 0);
+  assert.equal(hsFractional.conflicts.length, 2);
+  assert.ok(hsFractional.conflicts.every((c) => c.reason === 'invalid_amount'));
+  assert.ok(hsFractional.warnings.some((w) => w.includes('Fractional value "12345.67"')));
+  assert.ok(hsFractional.warnings.some((w) => w.includes('Fractional value "100.00"')));
+
+  // Canonical integer cents export re-imports cleanly with zero warnings
+  const hsExact = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: 'name,domain_norm,arr_cents\nAcme,acme.io,1234567',
+    dealsCsv: 'title,amount_cents\nAnnual,1234567',
+  });
+  assert.equal(hsExact.warnings.length, 0, JSON.stringify(hsExact.warnings));
+  assert.equal(hsExact.companies[0].arr_cents, 1_234_567);
+  assert.equal(hsExact.deals[0].amount_cents, 1_234_567);
+});
+
+test('R3 P0-2: header punctuation/space collisions never reverse explicit opt-out across Generic and all 5 incumbent importers in both column orders', () => {
+  const csvYesNo = [
+    'Record ID,Email,Opted out of email: News US,Opted out of email: News-US,Email Opt In',
+    '1,p@co.example,Yes,No,Yes',
+  ].join('\n');
+  const csvNoYes = [
+    'Record ID,Email,Opted out of email: News US,Opted out of email: News-US,Email Opt In',
+    '1,p@co.example,No,Yes,Yes',
+  ].join('\n');
+  const csvDuplicateHeader = [
+    'Record ID,Email,Opted out of email,Opted out of email,Email Opt In',
+    '1,p@co.example,Yes,No,Yes',
+  ].join('\n');
+
+  for (const [label, csv] of [
+    ['Yes,No', csvYesNo],
+    ['No,Yes', csvNoYes],
+    ['duplicate header', csvDuplicateHeader],
+  ]) {
+    const generic = parseCsvRecords(csv, 'person');
+    assert.equal(generic.rows.length, 1, `generic (${label})`);
+    assert.equal(generic.rows[0].consent_state, 'withdrawn', `generic (${label}) must stay withdrawn`);
+    assert.ok(generic.headerCollisions.length >= 1, `generic (${label}) must detect header collision`);
+    assert.ok(
+      generic.warnings.some((w) => /Normalized header collision:/i.test(w)),
+      `generic (${label}) expected collision warning, got ${JSON.stringify(generic.warnings)}`,
+    );
+
+    for (const source of ['hubspot', 'salesforce', 'folk', 'attio', 'apollo']) {
+      const bundle = parseIncumbentCrmExport(source, { peopleCsv: csv });
+      assert.equal(bundle.people.length, 1, `${source} (${label})`);
+      assert.equal(
+        bundle.people[0].consent_state,
+        'withdrawn',
+        `${source} (${label}) must NEVER flip explicit opt-out to granted`,
+      );
+      assert.ok(
+        bundle.warnings.some((w) => /Normalized header collision:/i.test(w)),
+        `${source} (${label}) expected collision warning, got ${JSON.stringify(bundle.warnings)}`,
+      );
+    }
+  }
+});
+
+test('R4 P0-3 Case A: rejects unterminated quoted fields with line numbers, quarantines inconsistent row widths, and keeps valid multiline cells working', () => {
+  const brokenQuoteCsv = 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes';
+  const parsedBroken = parseCsvRecords(brokenQuoteCsv, 'person');
+  assert.equal(parsedBroken.rows.length, 0, 'unterminated quote must NEVER swallow row 2 into row 1');
+  assert.ok(parsedBroken.fatalError instanceof CsvMalformedError);
+  assert.equal(parsedBroken.fatalError.code, 'MALFORMED_CSV');
+  assert.equal(parsedBroken.fatalError.line, 2);
+  assert.match(parsedBroken.fatalError.message, /unterminated quoted field starting on line 2/i);
+
+  assert.throws(
+    () => parseIncumbentCrmExport('hubspot', { peopleCsv: brokenQuoteCsv }),
+    (err) => err instanceof CsvMalformedError && err.code === 'MALFORMED_CSV' && err.line === 2,
+  );
+
+  // Valid multiline quoted cell (properly closed with ") continues to work 100%
+  const validMultilineCsv = 'Email,Name,Unsubscribed\na@example.org,"Hello\nWorld",Yes\nb@example.org,Bob,No';
+  const validParsed = parseCsvRecords(validMultilineCsv, 'person');
+  assert.equal(validParsed.fatalError, undefined);
+  assert.equal(validParsed.errors.length, 0);
+  assert.equal(validParsed.rows.length, 2);
+  assert.equal(validParsed.rows[0].primary_email_norm, 'a@example.org');
+  assert.equal(validParsed.rows[0].consent_state, 'withdrawn');
+  assert.equal(validParsed.rows[1].primary_email_norm, 'b@example.org');
+
+  // Inconsistent row widths are quarantined with exact physical line numbers
+  const unevenCsv = [
+    'Email,Name,Unsubscribed',
+    'short@example.org,Short',
+    'wide@example.org,Wide,No,ExtraCell',
+    'good@example.org,Good,Yes',
+  ].join('\n');
+  const unevenParsed = parseCsvRecords(unevenCsv, 'person');
+  assert.equal(unevenParsed.rows.length, 1);
+  assert.equal(unevenParsed.rows[0].primary_email_norm, 'good@example.org');
+  assert.equal(unevenParsed.errors.length, 2);
+  assert.match(unevenParsed.errors[0].message, /Malformed CSV row 2: expected 3 columns, found 2/);
+  assert.match(unevenParsed.errors[1].message, /Malformed CSV row 3: expected 3 columns, found 4/);
+
+  const unevenBundle = parseIncumbentCrmExport('hubspot', { peopleCsv: unevenCsv });
+  assert.equal(unevenBundle.people.length, 1);
+  assert.equal(unevenBundle.people[0].primary_email_norm, 'good@example.org');
+  assert.equal(unevenBundle.conflicts.length, 2);
+  assert.equal(unevenBundle.conflicts[0].reason, 'malformed_csv_row');
+  assert.equal(unevenBundle.conflicts[0].line, 2);
+  assert.equal(unevenBundle.conflicts[1].reason, 'malformed_csv_row');
+  assert.equal(unevenBundle.conflicts[1].line, 3);
+});
+
+test('R4 P0-3 Case B: disambiguates colliding Folk group/list slugs (VIP! vs VIP+) with deterministic collision-free slugs and warning', () => {
+  const bundle = parseIncumbentCrmExport('folk', {
+    peopleCsv: 'Email,Groups\na@example.org,VIP!\nb@example.org,VIP+\nc@example.org,vip!',
+  });
+  assert.equal(bundle.people.length, 3);
+  assert.equal(bundle.listAssignments.length, 3);
+  const byEmail = new Map(bundle.listAssignments.map((a) => [a.email, a]));
+  assert.equal(byEmail.get('a@example.org')?.listSlug, 'vip');
+  assert.equal(byEmail.get('a@example.org')?.listName, 'VIP!');
+  assert.equal(byEmail.get('c@example.org')?.listSlug, 'vip', 'case-insensitive identical name reuses slug');
+  const vipPlus = byEmail.get('b@example.org');
+  assert.ok(vipPlus);
+  assert.equal(vipPlus.listName, 'VIP+');
+  assert.notEqual(vipPlus.listSlug, 'vip');
+  assert.match(vipPlus.listSlug, /^vip_[0-9a-f]{4,}$/);
+  assert.ok(
+    bundle.warnings.some((w) => /List slug collision disambiguated: "VIP\+" -> "vip_[0-9a-f]+"/.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+});
+
+test('R4 P0-3 Case C: recognizes HubSpot multi-object Record ID headers and Email hard bounce reason suppression', () => {
+  const bundle = parseIncumbentCrmExport('hubspot', {
+    companiesCsv: 'Record ID - Companies,Company Name,Company Domain Name\n456,Acme Corp,acme.example',
+    peopleCsv: [
+      'Record ID - Contacts,Email,Record ID - Companies,Email hard bounce reason',
+      '123,alex@example.org,456,UNKNOWN_USER',
+      '124,active1@example.org,456,none',
+      '125,active2@example.org,456,false',
+      '126,active3@example.org,456,0',
+      '127,active4@example.org,456,N/A',
+      '128,active5@example.org,456,n/a',
+      '129,active6@example.org,456,NA',
+      '130,active7@example.org,456,',
+      '131,fullbox@example.org,456,MAILBOX_FULL',
+      '132,hardb@example.org,456,hard_bounce',
+    ].join('\n'),
+    dealsCsv: 'Record ID - Deals,Deal Name,Record ID - Companies,Record ID - Contacts,Amount\n789,Acme Annual,456,123,50000',
+  });
+  assert.equal(bundle.warnings.length, 0, JSON.stringify(bundle.warnings));
+  assert.deepEqual(bundle.companies[0].external_refs, { hubspot_id: '456' });
+  assert.equal(bundle.companies[0].custom_fields.record_id_companies, undefined);
+
+  const byEmail = new Map(bundle.people.map((p) => [p.primary_email_norm, p]));
+  const alex = byEmail.get('alex@example.org');
+  assert.deepEqual(alex?.external_refs, { hubspot_id: '123' });
+  assert.deepEqual(alex?.associated_company_ids, ['456']);
+  assert.equal(alex?.consent_state, 'withdrawn');
+  assert.equal(alex?.custom_fields.record_id_contacts, undefined);
+  assert.equal(alex?.custom_fields.record_id_companies, undefined);
+  assert.equal(alex?.custom_fields.email_hard_bounce_reason, undefined);
+
+  assert.equal(byEmail.get('active1@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active2@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active3@example.org')?.consent_state, undefined);
+  assert.equal(byEmail.get('active4@example.org')?.consent_state, undefined, 'N/A must not suppress');
+  assert.equal(byEmail.get('active5@example.org')?.consent_state, undefined, 'n/a must not suppress');
+  assert.equal(byEmail.get('active6@example.org')?.consent_state, undefined, 'NA must not suppress');
+  assert.equal(byEmail.get('active7@example.org')?.consent_state, undefined, 'empty must not suppress');
+  assert.equal(byEmail.get('fullbox@example.org')?.consent_state, 'withdrawn');
+  assert.equal(byEmail.get('hardb@example.org')?.consent_state, 'withdrawn');
+
+  // Verify generic CSV person parser applies identical N/A exemption & real hard-bounce suppression
+  const genericBounce = parseCsvRecords(
+    [
+      'Email,Email hard bounce reason',
+      'na_upper@example.org,N/A',
+      'na_lower@example.org,n/a',
+      'na_spaced@example.org,N / A',
+      'na_plain@example.org,NA',
+      'real_bounce@example.org,MAILBOX_FULL',
+      'hard_bounce@example.org,hard_bounce',
+    ].join('\n'),
+    'person',
+  );
+  const genericByEmail = new Map(genericBounce.rows.map((r) => [r.primary_email_norm, r]));
+  assert.equal(genericByEmail.get('na_upper@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_lower@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_spaced@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('na_plain@example.org')?.consent_state, undefined);
+  assert.equal(genericByEmail.get('real_bounce@example.org')?.consent_state, 'withdrawn');
+  assert.equal(genericByEmail.get('hard_bounce@example.org')?.consent_state, 'withdrawn');
+
+  assert.deepEqual(bundle.deals[0].external_refs, { hubspot_id: '789' });
+  assert.deepEqual(bundle.deals[0].associated_company_ids, ['456']);
+  assert.deepEqual(bundle.deals[0].associated_contact_ids, ['123']);
+  assert.equal(bundle.deals[0].custom_fields.record_id_deals, undefined);
+});
+
+test('R4 P0-3 Case D: preserves Attio secondary emails and domains on custom_fields with explicit warnings', () => {
+  const bundle = parseIncumbentCrmExport('attio', {
+    companiesCsv: 'Record ID,Name,Domains\nco_1,Acme,"acme.io;acme.com;https://www.acme.io/about"',
+    peopleCsv: 'Record ID,Email Addresses\np_1,"x@example.org;y@example.org;X@EXAMPLE.ORG"',
+  });
+  assert.equal(bundle.companies[0].domain_norm, 'acme.io');
+  assert.deepEqual(bundle.companies[0].custom_fields.secondary_domains, ['acme.com']);
+  assert.ok(
+    bundle.warnings.some((w) => /Preserved 1 secondary domain\(s\) on custom_fields\.secondary_domains for acme\.io/.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+
+  assert.equal(bundle.people[0].primary_email_norm, 'x@example.org');
+  assert.deepEqual(bundle.people[0].custom_fields.secondary_emails, ['y@example.org']);
+  assert.ok(
+    bundle.warnings.some((w) => /Preserved 1 secondary email\(s\) on custom_fields\.secondary_emails for x@example\.org/.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+});
+
+test('R4 P0-3 Case E: quarantines deals with invalid currency codes instead of silently falling back to USD', () => {
+  const bundle = parseIncumbentCrmExport('hubspot', {
+    dealsCsv: [
+      'Record ID,Deal Name,Deal Stage,Amount,Currency',
+      'd_bad,Mystery Currency Deal,Proposal,10000,XYZ123',
+      'd_ok,Valid USD Deal,Proposal,5000,USD',
+      'd_empty,Omitted Currency Deal,Proposal,2500,',
+    ].join('\n'),
+  });
+  assert.equal(bundle.deals.length, 2, 'invalid currency deal must be quarantined out of bundle.deals');
+  assert.deepEqual(
+    bundle.deals.map((d) => d.title),
+    ['Valid USD Deal', 'Omitted Currency Deal'],
+  );
+  assert.equal(bundle.conflicts.length, 1);
+  assert.deepEqual(bundle.conflicts[0], {
+    object: 'deal',
+    reason: 'invalid_currency',
+    code: 'INVALID_CURRENCY_CODE',
+    currency_columns: ['Currency'],
+    incoming_title: 'Mystery Currency Deal',
+    incoming_external_id: 'd_bad',
+    incoming_currency: 'XYZ123',
+    incoming_amount: '10000',
+    source_row_number: 1,
+    line: 2,
+    message:
+      'hubspot: quarantined deal "Mystery Currency Deal" with invalid currency "XYZ123" in column "Currency" (skipped; not coerced to USD)',
+    matched_ids: [],
+    existing_external_ids: [],
+    action: 'skipped',
+  });
+  assert.ok(
+    bundle.warnings.some((w) => /invalid currency "XYZ123"/i.test(w)),
+    JSON.stringify(bundle.warnings),
+  );
+});
+
+test('R4 S5.5 & P0-2 contracts: aligns combined migration CSV byte limit with 5 MiB HTTP body and accepts consent_state on gtmCaptureRequestSchema', () => {
+  assert.equal(LARGE_CSV_BODY_LIMIT_BYTES, 5 * 1024 * 1024);
+  assert.equal(MAX_MIGRATION_CSV_BYTES, 4 * 1024 * 1024);
+
+  const halfOver = 'a'.repeat(2 * 1024 * 1024 + 1024);
+  const combinedOver = migrationImportRequestSchema.safeParse({
+    source: 'hubspot',
+    companies_csv: halfOver,
+    people_csv: halfOver,
+  });
+  assert.equal(combinedOver.success, false, 'combined CSV payload > 4 MiB must be rejected at schema boundary');
+
+  for (const consent_state of ['granted', 'withdrawn', 'pending', 'unknown']) {
+    const ok = gtmCaptureRequestSchema.safeParse({
+      origin_bucket: 'linkedin_post_engager',
+      person: { email: 'lead@example.org', consent_state },
+    });
+    assert.equal(ok.success, true, `expected consent_state=${consent_state} to validate`);
+  }
+  assert.equal(
+    gtmCaptureRequestSchema.safeParse({
+      origin_bucket: 'linkedin_post_engager',
+      person: { email: 'lead@example.org', consent_state: 'bogus' },
+    }).success,
+    false,
   );
 });

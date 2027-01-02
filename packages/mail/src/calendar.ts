@@ -1,6 +1,28 @@
+import { createHash } from 'node:crypto';
 import { MailPolicyError } from './index.js';
 
 export type ExternalCalendarProvider = 'google_calendar' | 'm365_calendar';
+export type CalendarAvailabilityStatus = 'verified' | 'local_only' | 'unavailable';
+export type CalendarConferenceStatus = 'ready' | 'pending' | 'unavailable';
+
+export class CalendarProviderError extends Error {
+  readonly provider: ExternalCalendarProvider;
+  readonly code: string;
+  readonly calendarId: string;
+
+  constructor(
+    provider: ExternalCalendarProvider,
+    code: string,
+    calendarId: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'CalendarProviderError';
+    this.provider = provider;
+    this.code = code;
+    this.calendarId = calendarId;
+  }
+}
 
 export interface CalendarBusyInterval {
   start: string;
@@ -17,13 +39,110 @@ export interface CalendarEventInput {
   attendeeName: string;
   timezone?: string;
   createConferenceLink?: boolean;
+  /** Stable booking identifier used for retry-idempotent provider keys and reconciliation. */
+  bookingId?: string;
 }
 
 export interface CalendarEventResult {
   provider: ExternalCalendarProvider;
   externalEventId: string;
+  /** Calendar event detail page URL (Google `htmlLink` or M365 `webLink`). Never a video join URL. */
+  calendarEventUrl: string | null;
+  /** Video conferencing join URL (`hangoutLink` / video entryPoint for Google; `onlineMeeting.joinUrl` for M365). Never falls back to `htmlLink`/`webLink`. */
+  meetingJoinUrl: string | null;
+  /** Asynchronous conference provisioning state. */
+  conferenceStatus: CalendarConferenceStatus;
+  /** Back-compat alias for `calendarEventUrl`. */
   htmlLink: string | null;
+  /** Back-compat alias for `meetingJoinUrl` (strictly null when no video join URL exists). */
   meetingLink: string | null;
+}
+
+interface GoogleEventResponseShape {
+  id?: string;
+  status?: string;
+  htmlLink?: string;
+  hangoutLink?: string;
+  conferenceData?: {
+    createRequest?: {
+      status?: { statusCode?: string };
+    };
+    entryPoints?: Array<{
+      entryPointType?: string;
+      uri?: string;
+    }>;
+  };
+}
+
+interface M365EventResponseShape {
+  id: string;
+  webLink?: string;
+  isOnlineMeeting?: boolean;
+  onlineMeeting?: { joinUrl?: string | null } | null;
+  onlineMeetingUrl?: string | null;
+}
+
+function readNonEmptyUrl(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function buildGoogleCalendarEventResult(
+  event: GoogleEventResponseShape & { id: string },
+  conferenceRequested: boolean,
+): CalendarEventResult {
+  const calendarEventUrl = readNonEmptyUrl(event.htmlLink);
+  const videoEntryUrl = Array.isArray(event.conferenceData?.entryPoints)
+    ? readNonEmptyUrl(
+        event.conferenceData.entryPoints.find(
+          (ep) => ep?.entryPointType === 'video' && typeof ep.uri === 'string' && ep.uri.trim().length > 0,
+        )?.uri,
+      )
+    : null;
+  const meetingJoinUrl = readNonEmptyUrl(event.hangoutLink) ?? videoEntryUrl;
+  const createStatusCode = event.conferenceData?.createRequest?.status?.statusCode?.trim().toLowerCase() ?? '';
+  let conferenceStatus: CalendarConferenceStatus;
+  if (meetingJoinUrl) {
+    conferenceStatus = 'ready';
+  } else if (createStatusCode === 'pending' || (conferenceRequested && createStatusCode !== 'failure')) {
+    conferenceStatus = 'pending';
+  } else {
+    conferenceStatus = 'unavailable';
+  }
+  return {
+    provider: 'google_calendar',
+    externalEventId: event.id,
+    calendarEventUrl,
+    meetingJoinUrl,
+    conferenceStatus,
+    htmlLink: calendarEventUrl,
+    meetingLink: meetingJoinUrl,
+  };
+}
+
+function buildM365CalendarEventResult(
+  event: M365EventResponseShape,
+  conferenceRequested: boolean,
+): CalendarEventResult {
+  const calendarEventUrl = readNonEmptyUrl(event.webLink);
+  const meetingJoinUrl =
+    readNonEmptyUrl(event.onlineMeeting?.joinUrl) ?? readNonEmptyUrl(event.onlineMeetingUrl);
+  let conferenceStatus: CalendarConferenceStatus;
+  if (meetingJoinUrl) {
+    conferenceStatus = 'ready';
+  } else if (conferenceRequested || event.isOnlineMeeting === true) {
+    conferenceStatus = 'pending';
+  } else {
+    conferenceStatus = 'unavailable';
+  }
+  return {
+    provider: 'm365_calendar',
+    externalEventId: event.id,
+    calendarEventUrl,
+    meetingJoinUrl,
+    conferenceStatus,
+    htmlLink: calendarEventUrl,
+    meetingLink: meetingJoinUrl,
+  };
 }
 
 export interface ExternalCalendarAdapter {
@@ -39,6 +158,106 @@ export interface ExternalCalendarAdapter {
     input: CalendarEventInput,
     opts?: { accessToken?: string },
   ): Promise<CalendarEventResult>;
+}
+
+const UTC_TIMEZONE_NAMES = new Set(['utc', 'etc/utc', 'gmt']);
+
+function isAllowedUtcTimeZone(rawTimeZone: unknown): boolean {
+  if (rawTimeZone === undefined || rawTimeZone === null) return true;
+  if (typeof rawTimeZone !== 'string') return false;
+  const trimmed = rawTimeZone.trim();
+  if (!trimmed) return true;
+  return UTC_TIMEZONE_NAMES.has(trimmed.toLowerCase());
+}
+
+function normalizeCalendarTimestamp(
+  raw: unknown,
+  opts: { allowUtcZoneless: boolean; timeZone?: unknown },
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?$/i.test(trimmed)) {
+    return null;
+  }
+  const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
+  if (!hasZone) {
+    if (!opts.allowUtcZoneless) return null;
+    if (!isAllowedUtcTimeZone(opts.timeZone)) return null;
+  }
+  const candidate = hasZone ? trimmed : `${trimmed}Z`;
+  const parsedMs = Date.parse(candidate);
+  if (!Number.isFinite(parsedMs)) return null;
+  return candidate;
+}
+
+function validateBusyInterval(
+  provider: ExternalCalendarProvider,
+  calendarId: string,
+  rawStart: unknown,
+  rawEnd: unknown,
+  opts: { allowUtcZoneless: boolean; startTimeZone?: unknown; endTimeZone?: unknown },
+): CalendarBusyInterval {
+  const start = normalizeCalendarTimestamp(rawStart, {
+    allowUtcZoneless: opts.allowUtcZoneless,
+    timeZone: opts.startTimeZone,
+  });
+  const end = normalizeCalendarTimestamp(rawEnd, {
+    allowUtcZoneless: opts.allowUtcZoneless,
+    timeZone: opts.endTimeZone,
+  });
+  if (!start || !end) {
+    throw new CalendarProviderError(
+      provider,
+      'INVALID_BUSY_INTERVAL',
+      calendarId,
+      `${provider} returned malformed busy interval missing valid start/end timestamps for '${calendarId}'`,
+    );
+  }
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    throw new CalendarProviderError(
+      provider,
+      'INVALID_BUSY_INTERVAL',
+      calendarId,
+      `${provider} returned invalid busy interval (end <= start) for '${calendarId}'`,
+    );
+  }
+  return { start, end };
+}
+
+function deterministicCalendarFallbackDigest(input: CalendarEventInput): string {
+  return createHash('sha256')
+    .update(
+      [
+        input.calendarEmail.trim().toLowerCase(),
+        input.startAt.trim(),
+        input.endAt.trim(),
+        input.attendeeEmail.trim().toLowerCase(),
+        input.summary.trim(),
+      ].join('|'),
+    )
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function deriveGoogleConferenceRequestId(input: CalendarEventInput): string {
+  const bookingId = input.bookingId?.trim();
+  if (bookingId) {
+    const safe = bookingId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+    return `archway-booking-${safe}`;
+  }
+  return `archway-evt-${deterministicCalendarFallbackDigest(input)}`;
+}
+
+function deriveM365TransactionId(input: CalendarEventInput): string {
+  const bookingId = input.bookingId?.trim();
+  if (bookingId) {
+    const safe = bookingId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 128);
+    return `archway_booking_${safe}`;
+  }
+  return `archway_evt_${deterministicCalendarFallbackDigest(input)}`;
 }
 
 export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
@@ -80,12 +299,70 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
       throw new Error(`Google Calendar freeBusy failed (${res.status}): ${await res.text()}`);
     }
     const body = (await res.json()) as {
-      calendars?: Record<string, { busy?: Array<{ start?: string; end?: string }> }>;
+      calendars?: Record<
+        string,
+        {
+          errors?: Array<{ domain?: string; reason?: string; message?: string }>;
+          busy?: Array<{ start?: string; end?: string }>;
+        }
+      >;
     };
-    const cal = body.calendars?.[calendarKey] ?? Object.values(body.calendars ?? {})[0];
-    return (cal?.busy ?? [])
-      .filter((b): b is { start: string; end: string } => Boolean(b.start && b.end))
-      .map((b) => ({ start: b.start, end: b.end }));
+    const calendars =
+      body && typeof body === 'object' && body.calendars && typeof body.calendars === 'object' && !Array.isArray(body.calendars)
+        ? body.calendars
+        : null;
+    let cal = calendars?.[calendarKey];
+    if (!cal && calendars) {
+      const lowerKey = calendarKey.toLowerCase();
+      const matchedKey = Object.keys(calendars).find((k) => k.toLowerCase() === lowerKey);
+      if (matchedKey) cal = calendars[matchedKey];
+    }
+    if (!cal || typeof cal !== 'object') {
+      throw new CalendarProviderError(
+        'google_calendar',
+        'CALENDAR_MISSING_IN_RESPONSE',
+        calendarKey,
+        `Google Calendar freeBusy response omitted requested calendar '${calendarKey}'`,
+      );
+    }
+    if (Array.isArray(cal.errors) && cal.errors.length > 0) {
+      const firstCode = cal.errors[0]?.reason?.trim() || 'CALENDAR_FREEBUSY_ERROR';
+      const detail = cal.errors
+        .map((e) => [e?.domain, e?.reason, e?.message].filter(Boolean).join(':'))
+        .filter(Boolean)
+        .join(', ');
+      throw new CalendarProviderError(
+        'google_calendar',
+        firstCode,
+        calendarKey,
+        `Google Calendar freeBusy reported error(s) for '${calendarKey}': ${detail || firstCode}`,
+      );
+    }
+    if (cal.busy !== undefined && !Array.isArray(cal.busy)) {
+      throw new CalendarProviderError(
+        'google_calendar',
+        'INVALID_FREEBUSY_PAYLOAD',
+        calendarKey,
+        `Google Calendar freeBusy returned malformed busy payload for '${calendarKey}'`,
+      );
+    }
+    const intervals: CalendarBusyInterval[] = [];
+    for (const rawItem of cal.busy ?? []) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new CalendarProviderError(
+          'google_calendar',
+          'INVALID_BUSY_INTERVAL',
+          calendarKey,
+          `Google Calendar freeBusy returned non-object busy interval for '${calendarKey}'`,
+        );
+      }
+      intervals.push(
+        validateBusyInterval('google_calendar', calendarKey, rawItem.start, rawItem.end, {
+          allowUtcZoneless: false,
+        }),
+      );
+    }
+    return intervals;
   }
 
   async createEvent(
@@ -96,6 +373,36 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'Google Calendar event creation requires an OAuth access token');
     }
     const calId = encodeURIComponent(input.calendarEmail.trim() || 'primary');
+    const bookingId = input.bookingId?.trim() || null;
+
+    if (bookingId) {
+      const lookupUrl = `${this.baseUrl}/calendars/${calId}/events?privateExtendedProperty=${encodeURIComponent(`archwayBookingId=${bookingId}`)}&maxResults=5&singleEvents=true`;
+      const lookupRes = await this.fetchImpl(lookupUrl, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${opts.accessToken}`,
+          accept: 'application/json',
+        },
+      });
+      if (!lookupRes.ok) {
+        throw new Error(
+          `Google Calendar event reconciliation lookup failed (${lookupRes.status}): ${await lookupRes.text()}`,
+        );
+      }
+      const lookupBody = (await lookupRes.json()) as {
+        items?: GoogleEventResponseShape[];
+      };
+      if (Array.isArray(lookupBody.items)) {
+        const existing = lookupBody.items.find(
+          (item): item is GoogleEventResponseShape & { id: string } =>
+            typeof item?.id === 'string' && item.id.trim().length > 0 && item.status !== 'cancelled',
+        );
+        if (existing?.id) {
+          return buildGoogleCalendarEventResult(existing, Boolean(input.createConferenceLink));
+        }
+      }
+    }
+
     const url = `${this.baseUrl}/calendars/${calId}/events?sendUpdates=all${input.createConferenceLink ? '&conferenceDataVersion=1' : ''}`;
     const payload: Record<string, unknown> = {
       summary: input.summary,
@@ -104,10 +411,17 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
       end: { dateTime: input.endAt, timeZone: input.timezone ?? 'UTC' },
       attendees: [{ email: input.attendeeEmail, displayName: input.attendeeName }],
     };
+    if (bookingId) {
+      payload.extendedProperties = {
+        private: {
+          archwayBookingId: bookingId,
+        },
+      };
+    }
     if (input.createConferenceLink) {
       payload.conferenceData = {
         createRequest: {
-          requestId: `acrm_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`,
+          requestId: deriveGoogleConferenceRequestId(input),
           conferenceSolutionKey: { type: 'hangoutsMeet' },
         },
       };
@@ -124,17 +438,8 @@ export class GoogleCalendarAdapter implements ExternalCalendarAdapter {
     if (!res.ok) {
       throw new Error(`Google Calendar event create failed (${res.status}): ${await res.text()}`);
     }
-    const out = (await res.json()) as {
-      id: string;
-      htmlLink?: string;
-      hangoutLink?: string;
-    };
-    return {
-      provider: 'google_calendar',
-      externalEventId: out.id,
-      htmlLink: out.htmlLink ?? null,
-      meetingLink: out.hangoutLink ?? out.htmlLink ?? null,
-    };
+    const out = (await res.json()) as GoogleEventResponseShape & { id: string };
+    return buildGoogleCalendarEventResult(out, Boolean(input.createConferenceLink));
   }
 }
 
@@ -158,15 +463,17 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Calendar getSchedule requires an OAuth access token');
     }
+    const scheduleEmail = opts.calendarEmail.trim();
     const res = await this.fetchImpl(`${this.baseUrl}/me/calendar/getSchedule`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
         accept: 'application/json',
+        prefer: 'outlook.timezone="UTC"',
       },
       body: JSON.stringify({
-        schedules: [opts.calendarEmail],
+        schedules: [scheduleEmail],
         startTime: { dateTime: opts.timeMin, timeZone: 'UTC' },
         endTime: { dateTime: opts.timeMax, timeZone: 'UTC' },
         availabilityViewInterval: 30,
@@ -177,20 +484,81 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
     }
     const body = (await res.json()) as {
       value?: Array<{
+        scheduleId?: string;
+        error?: { message?: string; responseCode?: string } | string | null;
         scheduleItems?: Array<{
           status?: string;
-          start?: { dateTime?: string };
-          end?: { dateTime?: string };
+          start?: { dateTime?: string; timeZone?: string };
+          end?: { dateTime?: string; timeZone?: string };
         }>;
       }>;
     };
-    const items = body.value?.[0]?.scheduleItems ?? [];
-    return items
-      .filter((i) => i.status !== 'free' && i.start?.dateTime && i.end?.dateTime)
-      .map((i) => ({
-        start: i.start!.dateTime!.endsWith('Z') ? i.start!.dateTime! : `${i.start!.dateTime!}Z`,
-        end: i.end!.dateTime!.endsWith('Z') ? i.end!.dateTime! : `${i.end!.dateTime!}Z`,
-      }));
+    const entries = Array.isArray(body?.value) ? body.value : [];
+    const targetLower = scheduleEmail.toLowerCase();
+    const matched =
+      entries.find(
+        (item) => typeof item?.scheduleId === 'string' && item.scheduleId.trim().toLowerCase() === targetLower,
+      ) ?? (entries.length === 1 && !entries[0]?.scheduleId ? entries[0] : undefined);
+
+    if (!matched || typeof matched !== 'object') {
+      throw new CalendarProviderError(
+        'm365_calendar',
+        'SCHEDULE_MISSING_IN_RESPONSE',
+        scheduleEmail,
+        `M365 Calendar getSchedule response omitted requested schedule '${scheduleEmail}'`,
+      );
+    }
+    if (matched.error) {
+      const code =
+        typeof matched.error === 'object' && matched.error.responseCode
+          ? String(matched.error.responseCode)
+          : 'SCHEDULE_ERROR';
+      const msg =
+        typeof matched.error === 'object'
+          ? [matched.error.responseCode, matched.error.message].filter(Boolean).join(': ')
+          : String(matched.error);
+      throw new CalendarProviderError(
+        'm365_calendar',
+        code,
+        scheduleEmail,
+        `M365 Calendar getSchedule reported error for '${scheduleEmail}': ${msg || code}`,
+      );
+    }
+    if (matched.scheduleItems !== undefined && !Array.isArray(matched.scheduleItems)) {
+      throw new CalendarProviderError(
+        'm365_calendar',
+        'INVALID_SCHEDULE_PAYLOAD',
+        scheduleEmail,
+        `M365 Calendar getSchedule returned malformed scheduleItems for '${scheduleEmail}'`,
+      );
+    }
+    const items = matched.scheduleItems ?? [];
+    const intervals: CalendarBusyInterval[] = [];
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new CalendarProviderError(
+          'm365_calendar',
+          'INVALID_BUSY_INTERVAL',
+          scheduleEmail,
+          `M365 Calendar getSchedule returned non-object schedule item for '${scheduleEmail}'`,
+        );
+      }
+      const interval = validateBusyInterval(
+        'm365_calendar',
+        scheduleEmail,
+        rawItem.start?.dateTime,
+        rawItem.end?.dateTime,
+        {
+          allowUtcZoneless: true,
+          startTimeZone: rawItem.start?.timeZone,
+          endTimeZone: rawItem.end?.timeZone,
+        },
+      );
+      if (rawItem.status !== 'free') {
+        intervals.push(interval);
+      }
+    }
+    return intervals;
   }
 
   async createEvent(
@@ -208,6 +576,7 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
         accept: 'application/json',
       },
       body: JSON.stringify({
+        transactionId: deriveM365TransactionId(input),
         subject: input.summary,
         body: { contentType: 'Text', content: input.description ?? '' },
         start: { dateTime: input.startAt, timeZone: 'UTC' },
@@ -224,16 +593,7 @@ export class Microsoft365CalendarAdapter implements ExternalCalendarAdapter {
     if (!res.ok) {
       throw new Error(`M365 Calendar event create failed (${res.status}): ${await res.text()}`);
     }
-    const out = (await res.json()) as {
-      id: string;
-      webLink?: string;
-      onlineMeeting?: { joinUrl?: string };
-    };
-    return {
-      provider: 'm365_calendar',
-      externalEventId: out.id,
-      htmlLink: out.webLink ?? null,
-      meetingLink: out.onlineMeeting?.joinUrl ?? out.webLink ?? null,
-    };
+    const out = (await res.json()) as M365EventResponseShape;
+    return buildM365CalendarEventResult(out, Boolean(input.createConferenceLink));
   }
 }

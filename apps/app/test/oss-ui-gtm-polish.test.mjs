@@ -318,7 +318,8 @@ describe('CSV import migrate formatting and custom object support', () => {
     );
     assert.equal(resolveCsvUniqueField('company'), 'domain_norm');
     assert.equal(resolveCsvUniqueField('person'), 'primary_email_norm');
-    assert.equal(resolveCsvUniqueField('deal'), 'title');
+    assert.equal(resolveCsvUniqueField('deal'), 'none');
+    assert.equal(resolveCsvUniqueField('deal', undefined, 'external_id'), 'external_id');
     assert.equal(resolveCsvUniqueField('subscription', uniqueCustomFields), 'contract_code');
     assert.equal(resolveCsvUniqueField('subscription', uniqueCustomFields, 'external_ref'), 'external_ref');
     assert.equal(resolveCsvUniqueField('subscription', uniqueCustomFields, 'plan_name'), 'contract_code');

@@ -1,6 +1,7 @@
 import {publicGovernanceData} from '@/lib/governance-bootstrap';
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  CsvMalformedError,
   gtmConfigBundleSchema,
   slugSchema,
   dealOutcomeReturnStrokeSchema,
@@ -32,6 +33,7 @@ import {
 } from '@/lib/demo-data';
 import {
   getPreviewCatalogBootstrap,
+  getPreviewDeliveryHealthSnapshot,
   getPreviewGovernanceBootstrap,
   DEMO_INBOX_THREADS,
   getPreviewInboxBootstrap,
@@ -202,7 +204,13 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           'cache-control': upstream.headers.get('cache-control') ?? 'no-store',
           'x-content-type-options': 'nosniff',
         };
-        for (const h of ['content-disposition', 'x-export-truncated', 'x-export-row-count'] as const) {
+        for (const h of [
+          'content-disposition',
+          'x-export-truncated',
+          'x-export-row-count',
+          'x-export-limit-rows',
+          'x-export-limit-bytes',
+        ] as const) {
           const val = upstream.headers.get(h);
           if (val) csvHeaders[h] = val;
         }
@@ -243,7 +251,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         status: upstream.status,
         headers: { 'content-type': ct,
           ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
-          ...(joined==='webhooks/transcripts/config' || joined === 'warrants' || joined.startsWith('warrants/')
+          ...(joined==='webhooks/transcripts/config' || joined === 'bulk/csv/manifests' || joined === 'warrants' || joined.startsWith('warrants/') || joined.startsWith('ops/delivery-health')
             ? {'Cache-Control':'no-store'}
             : {}) },
       });
@@ -465,6 +473,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         'content-disposition': `attachment; filename="${slug}-export.csv"`,
         'x-export-truncated': truncated ? 'true' : 'false',
         'x-export-row-count': String(exportedRows.length),
+        'x-export-limit-rows': String(maxRows),
+        'x-export-limit-bytes': String(25 * 1024 * 1024),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
       },
@@ -472,53 +482,309 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'import/migrate' && req.method === 'POST') {
-    const { companies, people, deals, warnings } = parseIncumbentCrmExport(
-      parsedBody.source as Parameters<typeof parseIncumbentCrmExport>[0], {
-        companiesCsv: String(parsedBody.companies_csv ?? ''),
-        peopleCsv: String(parsedBody.people_csv ?? ''),
-        dealsCsv: String(parsedBody.deals_csv ?? ''),
-      });
-    return NextResponse.json({ ok: true, previewMode: true, warnings,
-      imported: { companies: companies.length, people: people.length, deals: deals.length } });
+    const allowedSources = new Set(['salesforce', 'hubspot', 'folk', 'attio', 'apollo']);
+    const rawSource = String(parsedBody.source ?? '');
+    if (!allowedSources.has(rawSource)) {
+      return previewError(400, 'INVALID_SOURCE', `Unsupported migration source "${rawSource}"`);
+    }
+    const rawNumberFormat =
+      parsedBody.number_format === undefined || parsedBody.number_format === null || parsedBody.number_format === ''
+        ? 'auto'
+        : String(parsedBody.number_format);
+    if (rawNumberFormat !== 'auto' && rawNumberFormat !== 'us' && rawNumberFormat !== 'eu') {
+      return previewError(400, 'INVALID_NUMBER_FORMAT', `Unsupported number_format "${rawNumberFormat}"`);
+    }
+    const rawDateFormat =
+      parsedBody.date_format === undefined || parsedBody.date_format === null || parsedBody.date_format === ''
+        ? 'auto'
+        : String(parsedBody.date_format);
+    if (rawDateFormat !== 'auto' && rawDateFormat !== 'iso' && rawDateFormat !== 'mdy' && rawDateFormat !== 'dmy') {
+      return previewError(400, 'INVALID_DATE_FORMAT', `Unsupported date_format "${rawDateFormat}"`);
+    }
+    const source = rawSource as Parameters<typeof parseIncumbentCrmExport>[0];
+    const numberFormat = rawNumberFormat as 'auto' | 'us' | 'eu';
+    const dateFormat = rawDateFormat as 'auto' | 'iso' | 'mdy' | 'dmy';
+    const defaultPipelineSlug =
+      typeof parsedBody.default_pipeline_slug === 'string' && parsedBody.default_pipeline_slug.trim()
+        ? parsedBody.default_pipeline_slug.trim()
+        : undefined;
+    let parsedMigration: ReturnType<typeof parseIncumbentCrmExport>;
+    try {
+      parsedMigration = parseIncumbentCrmExport(
+        source,
+        {
+          companiesCsv: String(parsedBody.companies_csv ?? ''),
+          peopleCsv: String(parsedBody.people_csv ?? ''),
+          dealsCsv: String(parsedBody.deals_csv ?? ''),
+        },
+        { numberFormat, dateFormat, defaultPipelineSlug },
+      );
+    } catch (err) {
+      if (err instanceof CsvMalformedError) {
+        return previewError(422, 'MALFORMED_CSV', err.message);
+      }
+      throw err;
+    }
+    const {
+      companies,
+      people,
+      deals,
+      listAssignments,
+      won_revenue_by_quarter,
+      unattributed_won_cents,
+      conflicts,
+      warnings,
+    } = parsedMigration;
+
+    const existingCompanyDomains = new Set(
+      DEMO_COMPANIES.map((c) => String(c.domain_norm ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const existingCompanyNames = new Set(
+      DEMO_COMPANIES.map((c) => String(c.name ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const existingPersonEmails = new Set(
+      DEMO_PEOPLE.map((p) => String(p.primary_email_norm ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+    const existingDealTitles = new Set(
+      DEMO_DEALS.map((d) => String(d.title ?? '').trim().toLowerCase()).filter(Boolean),
+    );
+
+    let companiesCreate = 0;
+    let companiesUpdate = 0;
+    for (const c of companies) {
+      const dom = String(c.domain_norm ?? '').trim().toLowerCase();
+      const name = String(c.name ?? '').trim().toLowerCase();
+      if ((dom && existingCompanyDomains.has(dom)) || (!dom && name && existingCompanyNames.has(name))) {
+        companiesUpdate += 1;
+      } else {
+        companiesCreate += 1;
+      }
+    }
+
+    let peopleCreate = 0;
+    let peopleUpdate = 0;
+    let suppressedContacts = 0;
+    for (const p of people) {
+      const email = String(p.primary_email_norm ?? '').trim().toLowerCase();
+      if (email && existingPersonEmails.has(email)) {
+        peopleUpdate += 1;
+      } else {
+        peopleCreate += 1;
+      }
+      if (p.consent_state === 'withdrawn') {
+        suppressedContacts += 1;
+      }
+    }
+
+    let dealsCreate = 0;
+    let dealsUpdate = 0;
+    const totalDealAmountByCurrency: Record<string, number> = {};
+    for (const d of deals) {
+      const title = String(d.title ?? '').trim().toLowerCase();
+      if (title && existingDealTitles.has(title)) {
+        dealsUpdate += 1;
+      } else {
+        dealsCreate += 1;
+      }
+      const ccy = typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+      const cents =
+        typeof d.amount_cents === 'number' && Number.isFinite(d.amount_cents) ? Math.round(d.amount_cents) : 0;
+      totalDealAmountByCurrency[ccy] = (totalDealAmountByCurrency[ccy] ?? 0) + cents;
+    }
+
+    const plannedListSlugs = new Set<string>();
+    const plannedMemberships = new Set<string>();
+    for (const assign of listAssignments) {
+      plannedListSlugs.add(assign.listSlug);
+      plannedMemberships.add(`${assign.listSlug}:${assign.email.toLowerCase()}`);
+    }
+
+    const dryRun = Boolean(parsedBody.dry_run);
+    const wouldCreate = { companies: companiesCreate, people: peopleCreate, deals: dealsCreate };
+    const wouldUpdate = { companies: companiesUpdate, people: peopleUpdate, deals: dealsUpdate };
+    const importBatchId = `mig_preview_${crypto.randomUUID().slice(0, 8)}`;
+
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        source,
+        dry_run: dryRun,
+        import_batch_id: importBatchId,
+        imported: dryRun
+          ? { companies: 0, people: 0, deals: 0, lists: 0, listEntries: 0 }
+          : {
+              companies: companies.length,
+              people: people.length,
+              deals: deals.length,
+              lists: plannedListSlugs.size,
+              listEntries: plannedMemberships.size,
+            },
+        would_create: wouldCreate,
+        would_update: wouldUpdate,
+        ...(dryRun
+          ? {
+              lists_planned: plannedListSlugs.size,
+              list_memberships_planned: plannedMemberships.size,
+            }
+          : { created: wouldCreate, updated: wouldUpdate }),
+        conflicts,
+        suppressed_contacts: suppressedContacts,
+        total_deal_amount_by_currency: totalDealAmountByCurrency,
+        won_revenue_by_quarter,
+        unattributed_won_cents,
+        warnings,
+      },
+      { status: dryRun ? 200 : 201 },
+    );
+  }
+
+  if (joined === 'bulk/csv/manifests' && req.method === 'GET') {
+    return NextResponse.json({ ok: true, previewMode: true, manifests: [] });
   }
 
   if ((joined === 'bulk/csv' || joined === 'bulk/csv/chunked') && req.method === 'POST') {
     const slug = String(parsedBody.object_slug ?? 'company');
-    const uniqueField = String(parsedBody.unique_field ?? 'domain_norm');
+    const uniqueField = String(parsedBody.unique_field ?? (slug === 'deal' ? 'none' : 'domain_norm'));
     const csv = parseCsvRecords(String(parsedBody.csv_text ?? ''), slug);
+    if (csv.fatalError) {
+      return previewError(422, 'MALFORMED_CSV', csv.fatalError.message);
+    }
+    const csvEscape = (v: string) =>
+      /[",\r\n]/.test(v) ? `"${v.replaceAll('"', '""')}"` : v;
+    const widthErrors = csv.errors.filter((err) => err.code === 'INCONSISTENT_ROW_WIDTH');
+    const parseErrorsByRow = new Map<number, string[]>();
+    for (const err of csv.errors) {
+      if (err.code === 'INCONSISTENT_ROW_WIDTH') continue;
+      const list = parseErrorsByRow.get(err.rowIndex) ?? [];
+      list.push(err.message);
+      parseErrorsByRow.set(err.rowIndex, list);
+    }
+    const totalRows = csv.rawRowCount + widthErrors.length;
+    const resolveKey = (row: Record<string, unknown>): string => {
+      const cf =
+        row.custom_fields && typeof row.custom_fields === 'object' && !Array.isArray(row.custom_fields)
+          ? (row.custom_fields as Record<string, unknown>)
+          : undefined;
+      if (uniqueField === 'none') {
+        return slug === 'deal' ? String(row.title ?? '').trim() : String(row.name ?? row.title ?? '').trim();
+      }
+      if (uniqueField === 'domain') return String(row.domain_norm ?? row.domain ?? '').trim();
+      if (uniqueField === 'email') return String(row.primary_email_norm ?? row.email ?? '').trim();
+      if (uniqueField === 'external_id') return String(row.external_id ?? cf?.external_id ?? '').trim();
+      return String(row[uniqueField] ?? cf?.[uniqueField] ?? '').trim();
+    };
+    const validateRow = (row: Record<string, unknown>): { key: string; reason: string } => {
+      const cf =
+        row.custom_fields && typeof row.custom_fields === 'object' && !Array.isArray(row.custom_fields)
+          ? (row.custom_fields as Record<string, unknown>)
+          : undefined;
+      const key = resolveKey(row);
+      if (uniqueField === 'none') {
+        if (slug === 'deal') {
+          return { key, reason: !String(row.title ?? '').trim() ? 'Missing deal title' : '' };
+        }
+        if (slug === 'company') {
+          const hasIdentity = Boolean(
+            String(row.name ?? '').trim() ||
+              String(row.domain_norm ?? row.domain ?? '').trim() ||
+              String(row.external_id ?? cf?.external_id ?? '').trim(),
+          );
+          return { key, reason: hasIdentity ? '' : 'Missing company name' };
+        }
+        return { key, reason: '' };
+      }
+      if (!key) return { key, reason: 'Missing key' };
+      if (slug === 'company') {
+        const hasIdentity = Boolean(
+          String(row.name ?? '').trim() ||
+            String(row.domain_norm ?? row.domain ?? '').trim() ||
+            String(row.external_id ?? cf?.external_id ?? '').trim(),
+        );
+        return { key, reason: hasIdentity ? '' : 'Missing company name' };
+      }
+      if (slug === 'person' && (uniqueField === 'primary_email_norm' || uniqueField === 'email') && !key.includes('@')) {
+        return { key, reason: 'Invalid email' };
+      }
+      return { key, reason: '' };
+    };
+
     if (joined === 'bulk/csv/chunked') {
-      const errors = ['row_index,unique_value,error'];
+      const errorLines = ['row_index,unique_value,error'];
+      for (const err of widthErrors) {
+        errorLines.push(`${err.line ?? err.rowIndex + 1},,${csvEscape(err.message)}`);
+      }
+      let validRowFailures = 0;
       csv.rows.forEach((row, index) => {
-        const key = String(row[uniqueField] ?? '').trim();
-        const reason = !key ? 'Missing key' :
-          slug === 'company' && !String(row.name ?? '').trim() ? 'Missing company name' :
-          slug === 'person' && !key.includes('@') ? 'Invalid email' : '';
-        if (reason) errors.push(`${index + 1},"${key.replaceAll('"', '""')}",${reason}`);
+        const parseErrs = parseErrorsByRow.get(index);
+        if (parseErrs && parseErrs.length > 0) {
+          validRowFailures += 1;
+          errorLines.push(`${index + 1},${csvEscape(resolveKey(row))},${csvEscape(parseErrs.join('; '))}`);
+          return;
+        }
+        const { key, reason } = validateRow(row);
+        if (reason) {
+          validRowFailures += 1;
+          errorLines.push(`${index + 1},${csvEscape(key)},${csvEscape(reason)}`);
+        }
       });
-      const failedRows = errors.length - 1;
+      const failedRows = widthErrors.length + validRowFailures;
       return NextResponse.json({
-        ok: true, previewMode: true, totalRows: csv.rawRowCount,
-        processedRows: csv.rows.length - failedRows, failedRows, errorCsv: errors.join('\n'),
+        ok: true,
+        previewMode: true,
+        totalRows,
+        processedRows: csv.rows.length - validRowFailures,
+        failedRows,
+        errorCsv: errorLines.join('\n'),
+        warnings: csv.warnings,
       });
     }
-    const preview = csv.rows.map((r, i) => ({
-      rowIndex: i,
-      key: r[uniqueField] ? String(r[uniqueField]) : null,
-      disposition: r[uniqueField] ? 'create' : 'invalid',
-      reason: r[uniqueField] ? undefined : `Missing '${uniqueField}'`,
+    const dryRun = Boolean(parsedBody.dry_run ?? true);
+    if (!dryRun && csv.errors.length > 0) {
+      return previewError(422, 'INVALID_CSV_VALUE', csv.errors[0]!.message);
+    }
+    const widthPreview = widthErrors.map((err) => ({
+      rowIndex: err.rowIndex,
+      line: err.line,
+      key: null,
+      disposition: 'invalid' as const,
+      reason: err.message,
     }));
+    const rowPreview = csv.rows.map((r, i) => {
+      const parseErrs = parseErrorsByRow.get(i);
+      if (parseErrs && parseErrs.length > 0) {
+        return {
+          rowIndex: i,
+          key: resolveKey(r) || null,
+          disposition: 'invalid' as const,
+          reason: parseErrs.join('; '),
+        };
+      }
+      const { key, reason } = validateRow(r);
+      return {
+        rowIndex: i,
+        key: key || null,
+        disposition: reason ? ('invalid' as const) : ('create' as const),
+        reason: reason || undefined,
+      };
+    });
+    const preview = [...widthPreview, ...rowPreview];
+    const creates = preview.filter((p) => p.disposition === 'create').length;
+    const invalid = preview.filter((p) => p.disposition === 'invalid').length;
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      dryRun: Boolean(parsedBody.dry_run ?? true),
+      dryRun,
       headers: csv.headers,
-      totalRows: csv.rawRowCount,
-      creates: preview.filter((p) => p.disposition === 'create').length,
+      warnings: csv.warnings,
+      errors: csv.errors,
+      totalRows,
+      creates,
       exactUpdates: 0,
       possibleDuplicates: 0,
-      invalid: preview.filter((p) => p.disposition === 'invalid').length,
+      invalid,
       preview,
-      job: parsedBody.dry_run === false ? { id: 'preview-job', status: 'completed', processed_rows: csv.rawRowCount, failed_rows: 0 } : undefined,
+      job: !dryRun ? { id: 'preview-job', status: 'completed', processed_rows: creates, failed_rows: invalid } : undefined,
     });
   }
 
@@ -1109,6 +1375,349 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (
+    (joined === 'enrichment/apollo/search' || joined === 'enrichment/apollo/enrich') &&
+    req.method === 'POST'
+  ) {
+    const PREVIEW_APOLLO_PROSPECTS = [
+    {
+      person_id: '01944444-2000-7000-8000-000000000901',
+      apollo_id: 'ap_preview_soren',
+      first_name: 'Soren',
+      last_name: null,
+      last_name_obfuscated: 'Kj***',
+      resolved_last_name: 'Kjeldsen',
+      full_name: 'Soren Kj***',
+      title: 'VP of Operations',
+      email: null,
+      resolved_email: 'soren@fjordcold.example',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: true,
+      enrichment_required: true,
+      linkedin_url: 'https://www.linkedin.com/in/soren-kjeldsen',
+      hq_region: 'Seattle, WA, United States',
+      phone: null,
+      seniority: 'vp',
+      suppressed: false,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Fjord Cold Chain',
+        domain: 'fjordcold.example',
+        industry: 'Logistics & Cold Chain',
+        employee_count: 140,
+        employee_band: '51,200',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+    {
+      person_id: '01944444-2000-7000-8000-000000000902',
+      apollo_id: 'ap_preview_priya',
+      first_name: 'Priya',
+      last_name: null,
+      last_name_obfuscated: 'Na***',
+      resolved_last_name: 'Nair',
+      full_name: 'Priya Na***',
+      title: 'Head of Wholesale',
+      email: null,
+      resolved_email: 'priya@example.com',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: false,
+      enrichment_required: true,
+      linkedin_url: 'https://www.linkedin.com/in/priya-nair',
+      hq_region: 'Portland, OR, United States',
+      phone: null,
+      seniority: 'head',
+      suppressed: false,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Northstar Roasters',
+        domain: 'example.com',
+        industry: 'Specialty Beverage',
+        employee_count: 85,
+        employee_band: '51,200',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+    {
+      person_id: '01944444-2000-7000-8000-000000000903',
+      apollo_id: 'ap_preview_withdrawn',
+      first_name: 'Morgan',
+      last_name: null,
+      last_name_obfuscated: 'Re***',
+      resolved_last_name: 'Reed',
+      full_name: 'Morgan Re***',
+      title: 'Director of Supply Chain',
+      email: null,
+      resolved_email: 'morgan@harborline.io',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: false,
+      enrichment_required: true,
+      linkedin_url: null,
+      hq_region: 'San Francisco, CA, United States',
+      phone: null,
+      seniority: 'director',
+      suppressed: true,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Harborline Hospitality',
+        domain: 'harborline.io',
+        industry: 'Hospitality',
+        employee_count: 320,
+        employee_band: '201,500',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+    {
+      person_id: '01944444-2000-7000-8000-000000000904',
+      apollo_id: 'ap_preview_already',
+      first_name: 'Devon',
+      last_name: 'Patel',
+      last_name_obfuscated: null,
+      resolved_last_name: 'Patel',
+      full_name: 'Devon Patel',
+      title: 'Director of Merchandising',
+      email: 'devon@pacificcraft.co',
+      resolved_email: 'devon@pacificcraft.co',
+      email_status: 'verified',
+      has_email: true,
+      has_phone: false,
+      enrichment_required: false,
+      linkedin_url: null,
+      hq_region: 'Seattle, WA, United States',
+      phone: null,
+      seniority: 'director',
+      suppressed: false,
+      duplicate: false,
+      unresolved: false,
+      company: {
+        name: 'Pacific Craft Grocers',
+        domain: 'pacificcraft.co',
+        industry: 'Regional Retail',
+        employee_count: 420,
+        employee_band: '201,500',
+        linkedin_url: null,
+        logo_url: null,
+      },
+    },
+  ] as const;
+
+  if (joined === 'enrichment/apollo/search' && req.method === 'POST') {
+    const keywords = typeof parsedBody.q_keywords === 'string' ? parsedBody.q_keywords.trim().toLowerCase() : '';
+    const titles = Array.isArray(parsedBody.person_titles)
+      ? parsedBody.person_titles.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const domains = Array.isArray(parsedBody.q_organization_domains)
+      ? parsedBody.q_organization_domains.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const locations = Array.isArray(parsedBody.person_locations)
+      ? parsedBody.person_locations.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const seniorities = Array.isArray(parsedBody.person_seniorities)
+      ? parsedBody.person_seniorities.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+    const empRanges = Array.isArray(parsedBody.organization_num_employees_ranges)
+      ? parsedBody.organization_num_employees_ranges.map((v) => String(v).trim().toLowerCase()).filter(Boolean)
+      : [];
+
+    const matchesPreviewLocation = (hqRegion: string, loc: string): boolean => {
+      const regionSegments = hqRegion
+        .toLowerCase()
+        .split(',')
+        .map((segment) => segment.trim())
+        .filter(Boolean);
+      const locSegments = loc
+        .split(',')
+        .map((segment) => segment.trim())
+        .filter(Boolean);
+      if (locSegments.length === 0) return false;
+      return locSegments.every((part) =>
+        regionSegments.some(
+          (segment) =>
+            segment === part ||
+            segment.startsWith(part) ||
+            (part.length >= 3 && segment.includes(part)),
+        ),
+      );
+    };
+
+    const matched = PREVIEW_APOLLO_PROSPECTS.filter((p) => {
+      const hay = `${p.first_name} ${p.title} ${p.hq_region} ${p.company.name} ${p.company.domain} ${p.company.industry}`.toLowerCase();
+      if (keywords && !hay.includes(keywords)) return false;
+      if (titles.length > 0 && !titles.some((t) => p.title.toLowerCase().includes(t))) return false;
+      if (domains.length > 0 && !domains.some((d) => p.company.domain.toLowerCase().includes(d))) return false;
+      if (locations.length > 0 && !locations.some((loc) => matchesPreviewLocation(p.hq_region, loc))) return false;
+      if (seniorities.length > 0 && !seniorities.includes(p.seniority)) return false;
+      if (empRanges.length > 0 && !empRanges.includes(p.company.employee_band)) return false;
+      return true;
+    });
+
+    const page = Math.max(1, Math.min(100, Math.round(Number(parsedBody.page ?? 1) || 1)));
+    const perPage = Math.max(1, Math.min(50, Math.round(Number(parsedBody.per_page ?? 20) || 20)));
+    const offset = (page - 1) * perPage;
+    const pageRows = matched.slice(offset, offset + perPage);
+    const prospects = pageRows.map((p) => ({
+      apollo_id: p.apollo_id,
+      first_name: p.first_name,
+      last_name: p.last_name,
+      last_name_obfuscated: p.last_name_obfuscated,
+      full_name: p.full_name,
+      title: p.title,
+      email: p.email,
+      email_status: p.email_status,
+      has_email: p.has_email,
+      has_phone: p.has_phone,
+      enrichment_required: p.enrichment_required,
+      linkedin_url: p.linkedin_url,
+      hq_region: p.hq_region,
+      phone: p.phone,
+      company: p.company,
+    }));
+
+    const selectedSet = Array.isArray(parsedBody.selected_apollo_ids)
+      ? new Set(parsedBody.selected_apollo_ids.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+    const selectedRows = selectedSet
+      ? pageRows.filter((p) => selectedSet.has(p.apollo_id))
+      : pageRows;
+
+    const imported =
+      parsedBody.import_to_crm === true
+        ? {
+            companies: new Set(selectedRows.map((p) => p.company.domain)).size,
+            people: selectedRows.filter((p) => !p.suppressed).length,
+            updated: 0,
+            enrichment_required: selectedRows.filter((p) => !p.suppressed && p.enrichment_required).length,
+            duplicates: 0,
+            suppressed: selectedRows.filter((p) => p.suppressed).length,
+            person_ids: selectedRows.filter((p) => !p.suppressed).map((p) => p.person_id),
+          }
+        : undefined;
+
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      prospects,
+      pagination: {
+        page,
+        per_page: perPage,
+        total_entries: matched.length,
+        total_pages: matched.length > 0 ? Math.ceil(matched.length / perPage) : 0,
+      },
+      ...(imported ? { imported } : {}),
+      credits_estimated_to_enrich: imported
+        ? imported.enrichment_required
+        : selectedRows.filter((p) => p.enrichment_required).length,
+    });
+  }
+
+  if (joined === 'enrichment/apollo/enrich' && req.method === 'POST') {
+    if (parsedBody.reveal_phone_number === true) {
+      return previewError(
+        422,
+        'APOLLO_PHONE_REVEAL_UNSUPPORTED',
+        'Apollo phone number reveals require an asynchronous HTTPS webhook receiver (webhook_url), which is not yet configured for this endpoint. Retry with reveal_phone_number: false.',
+      );
+    }
+
+    const personIds = Array.isArray(parsedBody.person_ids)
+      ? [...new Set(parsedBody.person_ids.map((v) => String(v).trim()).filter(Boolean))]
+      : [];
+    const apolloIds = Array.isArray(parsedBody.apollo_ids)
+      ? [...new Set(parsedBody.apollo_ids.map((v) => String(v).trim()).filter(Boolean))]
+      : [];
+    const totalRequested = personIds.length + apolloIds.length;
+    if (totalRequested === 0) {
+      return previewError(422, 'INVALID_REQUEST', 'Provide at least one person_id or apollo_id to enrich');
+    }
+    if (totalRequested > 50) {
+      return previewError(422, 'INVALID_REQUEST', 'At most 50 targets (person_ids + apollo_ids) may be enriched per request');
+    }
+
+    const matched = PREVIEW_APOLLO_PROSPECTS.filter(
+      (p) => personIds.includes(p.person_id) || apolloIds.includes(p.apollo_id),
+    );
+    const matchedPersonIds = new Set<string>(matched.map((p) => p.person_id));
+    const matchedApolloIds = new Set<string>(matched.map((p) => p.apollo_id));
+    const unmatchedCount =
+      personIds.filter((id) => !matchedPersonIds.has(id)).length +
+      apolloIds.filter((id) => !matchedApolloIds.has(id)).length;
+
+    const suppressedRows = matched.filter((p) => p.suppressed);
+    const alreadyEnrichedRows = matched.filter((p) => !p.suppressed && !p.enrichment_required);
+    const eligibleRows = matched.filter((p) => !p.suppressed && p.enrichment_required);
+    const estimatedCredits = eligibleRows.length;
+
+    if (parsedBody.confirm_credit_spend !== true) {
+      return NextResponse.json({
+        ok: true,
+        previewMode: true,
+        confirmation_required: true,
+        estimated_credits: estimatedCredits,
+        target_count: eligibleRows.length,
+        skipped_suppressed: suppressedRows.length,
+        skipped_already_enriched: alreadyEnrichedRows.length,
+        unresolved_targets: unmatchedCount,
+        targets: eligibleRows.map((row) => ({
+          person_id: row.person_id,
+          apollo_id: row.apollo_id,
+          first_name: row.first_name,
+          last_name: row.last_name,
+          last_name_obfuscated: row.last_name_obfuscated,
+          title: row.title,
+          company_name: row.company.name,
+          company_domain: row.company.domain,
+          has_email: row.has_email,
+          has_phone: row.has_phone,
+          needs_email: true,
+          needs_phone: false,
+          estimated_credits: 1,
+        })),
+      });
+    }
+
+    const people = [
+      ...suppressedRows.map((row) => ({
+        person_id: row.person_id,
+        apollo_id: row.apollo_id,
+        status: 'suppressed',
+        email: row.email,
+        phone: null,
+      })),
+      ...eligibleRows.map((row) => ({
+        person_id: row.person_id,
+        apollo_id: row.apollo_id,
+        status: 'enriched',
+        email: row.resolved_email,
+        phone: null,
+      })),
+    ];
+
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      confirmation_required: false,
+      credits_estimated: estimatedCredits,
+      credits_consumed: eligibleRows.length,
+      enriched: eligibleRows.length,
+      updated: eligibleRows.length,
+      unresolved: unmatchedCount,
+      duplicates: 0,
+      suppressed: suppressedRows.length,
+      duplicate_conflicts: [],
+      people,
+    });
+  }
+  }
+
   if (joined === 'inbox/threads' && req.method === 'GET') {
     return NextResponse.json({
       ok: true,
@@ -1431,6 +2040,9 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         ok: true,
         previewMode: true,
         provider: 'sandbox',
+        transport_provider: 'sandbox',
+        simulated: true,
+        delivery_status: 'simulated',
         providerMessageId: `msg_prev_${Date.now()}`,
         replyTo: `reply+org_demo.d.${composeEmailMatch[2]!.slice(0, 8)}.preview123456@inbound.crm.archwayai.com`,
       },
@@ -1566,8 +2178,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     const isEstimator = kind === 'lead_form' && cfgObj.mode === 'pricing_estimator';
     const prefix = kind === 'quote_room' ? '/q/' : isEstimator ? '/estimate/' : kind === 'lead_form' ? '/apply/' : '/book/';
     const portalBase = (
-      process.env.PORTALS_URL ??
       process.env.CRM_PORTALS_URL ??
+      process.env.PORTALS_URL ??
       'https://portals.crm.archwayai.com'
     ).replace(/\/+$/, '');
     const portalPath = `${prefix}demo`;
@@ -2954,6 +3566,14 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     if (!capture.data.person && !capture.data.company) {
       return previewError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
     }
+    const consentState = capture.data.person
+      ? capture.data.person.consent_state === 'withdrawn'
+        ? 'withdrawn'
+        : capture.data.person.consent_state === 'granted'
+          ? 'granted'
+          : 'unknown'
+      : null;
+    const isWithdrawn = consentState === 'withdrawn';
     return NextResponse.json(
       {
         ok: true,
@@ -2970,6 +3590,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           previous_motion_lane: 'LOW',
           promoted: true,
         },
+        consent_state: consentState,
+        suppressed_contacts: isWithdrawn ? 1 : 0,
         proposal_queued: false,
         notification_status: 'skipped',
       },
@@ -3457,6 +4079,164 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         actionId,
         status: updated.status,
         warrant: updated,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  if (joined === 'ops/delivery-health' && req.method === 'GET') {
+    return NextResponse.json(
+      { ok: true, previewMode: true, ...getPreviewDeliveryHealthSnapshot() },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const opsDispatchResolveMatch = joined.match(
+    /^ops\/delivery-health\/cadence-dispatches\/([^/]+)\/(\d+)\/resolve$/,
+  );
+  if (opsDispatchResolveMatch && req.method === 'POST') {
+    const runId = opsDispatchResolveMatch[1]!;
+    const stepIndex = Number(opsDispatchResolveMatch[2]!);
+    const action = parsedBody.action;
+    if (
+      action !== 'confirm_sent' &&
+      action !== 'release_for_retry' &&
+      action !== 'advance_acknowledged'
+    ) {
+      return previewError(
+        422,
+        'INVALID_REQUEST',
+        "action must be 'confirm_sent', 'release_for_retry', or 'advance_acknowledged'",
+      );
+    }
+    const nowIso = new Date().toISOString();
+    const receiptId =
+      action === 'advance_acknowledged'
+        ? (typeof parsedBody.receipt_id === 'string' && parsedBody.receipt_id.trim()
+            ? parsedBody.receipt_id.trim()
+            : `provider_ack:preview:${stepIndex}`)
+        : action === 'confirm_sent'
+          ? (typeof parsedBody.receipt_id === 'string' && parsedBody.receipt_id.trim()
+              ? parsedBody.receipt_id.trim()
+              : `manual_confirmed:preview:${Date.now()}`)
+          : `archway_released_for_retry:preview:${Date.now()}`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        run_id: runId,
+        step_index: stepIndex,
+        action,
+        receipt_id: receiptId,
+        acknowledged_at: nowIso,
+        already_resolved: false,
+        released: action === 'release_for_retry',
+        run_status: 'active',
+        current_step: action === 'release_for_retry' ? stepIndex : stepIndex + 1,
+        next_run_at: nowIso,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const opsBuyerRetryMatch = joined.match(/^ops\/delivery-health\/buyer-outbox\/([^/]+)\/(retry|confirm-sent)$/);
+  if (opsBuyerRetryMatch && req.method === 'POST') {
+    let effectKey: string;
+    try {
+      effectKey = decodeURIComponent(opsBuyerRetryMatch[1]!);
+    } catch {
+      return previewError(400, 'INVALID_REQUEST', 'Malformed URL encoding in effectKey');
+    }
+    const actionKind = opsBuyerRetryMatch[2]!;
+    const nowIso = new Date().toISOString();
+    const kind = effectKey.startsWith('booking_create:') ? 'booking_created' : 'quote_accepted';
+    const manualMsgId =
+      actionKind === 'confirm-sent' && typeof parsedBody.provider_message_id === 'string' && parsedBody.provider_message_id.trim()
+        ? parsedBody.provider_message_id.trim()
+        : actionKind === 'confirm-sent'
+          ? `manual_confirmed:preview:${Date.now()}`
+          : undefined;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        already_completed: false,
+        item: {
+          org_id: 'org_demo',
+          effect_key: effectKey,
+          kind,
+          payload_json: {},
+          step_receipts_json: {
+            mail_sent: {
+              completed_at: nowIso,
+              ...(actionKind === 'confirm-sent'
+                ? { provider: 'manual_confirmed', message_id: manualMsgId }
+                : {}),
+            },
+          },
+          status: 'completed',
+          attempts: 1,
+          lease_id: null,
+          next_attempt_at: null,
+          last_error: null,
+          created_at: nowIso,
+          updated_at: nowIso,
+        },
+        drained: {
+          claimed: 1,
+          completed: 1,
+          retrying: 0,
+          deadLettered: 0,
+          results: [
+            {
+              effectKey,
+              kind,
+              status: 'completed',
+              deliveryPending: false,
+              pendingEffects: [],
+              estateHandoff: null,
+              cadencesPaused: 0,
+              calendarEvent: null,
+            },
+          ],
+        },
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
+  const opsQuoteReconcileMatch = joined.match(
+    /^ops\/delivery-health\/quotes\/([^/]+)\/(confirm-sent|release-for-retry)$/,
+  );
+  if (opsQuoteReconcileMatch && req.method === 'POST') {
+    const quoteId = opsQuoteReconcileMatch[1]!;
+    const actionKind = opsQuoteReconcileMatch[2]!;
+    const reason = typeof parsedBody.reason === 'string' ? parsedBody.reason.trim() : '';
+    if (!reason) {
+      return previewError(422, 'INVALID_REQUEST', 'reason must be a non-empty string');
+    }
+    const nowIso = new Date().toISOString();
+    const deliveryStatus = actionKind === 'confirm-sent' ? 'provider_accepted' : 'failed';
+    const providerMsgId =
+      actionKind === 'confirm-sent' &&
+      typeof parsedBody.provider_message_id === 'string' &&
+      parsedBody.provider_message_id.trim()
+        ? parsedBody.provider_message_id.trim()
+        : actionKind === 'confirm-sent'
+          ? `manual_confirmed:preview:${Date.now()}`
+          : null;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        already_resolved: false,
+        quote: {
+          id: quoteId,
+          status: actionKind === 'confirm-sent' ? 'sent' : 'draft',
+          delivery_status: deliveryStatus,
+          provider_message_id: providerMsgId,
+          updated_at: nowIso,
+        },
       },
       { headers: { 'Cache-Control': 'no-store' } },
     );

@@ -5,6 +5,7 @@ import {formatHumanLabel, formatRelativeTime} from '@/lib/format';
 import { GovernanceView } from '@/components/GovernanceView';
 import { recordActivitySummary } from '@/components/RecordEvents';
 import {
+  fetchAgentProposals,
   fetchGovernanceBootstrap,
   fetchPendingWarrants,
   fetchTodayBriefing,
@@ -17,22 +18,26 @@ export const dynamic = 'force-dynamic';
 export default async function GovernancePage({searchParams}:{searchParams:Promise<Record<string,string|undefined>>}) {
   const params=await searchParams;
   const focusedWarrantId = params.warrant?.trim() || undefined;
+  const focusedProposalId = params.proposal?.trim() || undefined;
   const explicitSection = params.section ?? params.tab;
   const section =
     explicitSection ??
-    (focusedWarrantId ? 'agents' : params.connected || params.oauth_error ? 'mailboxes' : 'agents');
+    (focusedWarrantId || focusedProposalId ? 'agents' : params.connected || params.oauth_error ? 'mailboxes' : 'agents');
   if(section==='policies')redirect('/catalog?tab=rbac&view=Who%20can%20change%20what');
   if(section==='enterprise')redirect('/catalog?tab=rbac&view=Teams%20and%20areas');
-  const shouldLoadWarrants = section === 'agents' || Boolean(focusedWarrantId);
-  const [initialData, activity, warrantsRes, focusedWarrantRes] = await Promise.all([
+  const shouldLoadWarrants = section === 'agents' || Boolean(focusedWarrantId) || Boolean(focusedProposalId);
+  const [initialData, activity, warrantsRes, focusedWarrantRes, initialProposals] = await Promise.all([
     fetchGovernanceBootstrap(),
     section === 'agents' ? fetchTodayBriefing().then(briefing => briefing.recentActivities).catch(() => null) : Promise.resolve(null),
     shouldLoadWarrants ? fetchPendingWarrants({ status: 'pending', limit: 50 }) : Promise.resolve(null),
     focusedWarrantId ? fetchWarrantByActionId(focusedWarrantId) : Promise.resolve(null),
+    shouldLoadWarrants
+      ? fetchAgentProposals({ status: focusedProposalId ? 'all' : 'pending', limit: 50 }).catch(() => [])
+      : Promise.resolve(undefined),
   ]);
   // Stored signing material must never cross the server component boundary.
   const safeData=publicGovernanceData(initialData);
-  const configuredPublic = process.env.CRM_PUBLIC_API_URL?.trim() || process.env.CRM_PUBLIC_BASE_URL?.trim();
+  const configuredPublic = process.env.CRM_PUBLIC_BASE_URL?.trim() || process.env.CRM_PUBLIC_API_URL?.trim();
   const configuredApi = process.env.CRM_API_URL?.trim();
   const apiBaseUrl =
     configuredPublic ||
@@ -44,7 +49,7 @@ export default async function GovernancePage({searchParams}:{searchParams:Promis
   const warrantError = focusedWarrantRes?.errorMessage ?? warrantsRes?.errorMessage;
   const view = (
     <GovernanceView
-      key={`${section}:${params.view ?? ''}:${focusedWarrantId ?? ''}`}
+      key={`${section}:${params.view ?? ''}:${focusedWarrantId ?? ''}:${focusedProposalId ?? ''}`}
       section={section}
       initialView={params.view}
       apiBaseUrl={apiBaseUrl.replace(/\/+$/, '')}
@@ -55,6 +60,8 @@ export default async function GovernancePage({searchParams}:{searchParams:Promis
       focusedWarrantNotFound={Boolean(focusedWarrantId && focusedWarrantRes?.notFound)}
       warrantMode={warrantMode}
       warrantError={warrantError}
+      initialProposals={initialProposals}
+      focusedProposalId={focusedProposalId}
       initialNowMs={Date.now()}
     />
   );

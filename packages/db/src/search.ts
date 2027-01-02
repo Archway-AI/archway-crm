@@ -1,7 +1,14 @@
 import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
+import { formatCanonicalMoney, normalizeEmail } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
+import {
+  buildCanonicalEmailIdentityMatchesSql,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
+  recordEmailSuppressionsTx,
+} from './suppressions.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
+import { checkEmailSuppressionTx, findSuppressedPersonIdsTx } from './suppressions.js';
 
 export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote' | 'memory';
 
@@ -35,11 +42,14 @@ export interface CreateAgentProposalInput {
     | 'stage_move'
     | 'buying_committee_add'
     | 'opt_out_compliance'
-    | 'portal_link_send';
+    | 'portal_link_send'
+    | 'cadence_send'
+    | 'create_task'
+    | 'log_note';
   intent: string;
   confidenceBps: number;
   risk: 'low' | 'standard' | 'high';
-  status?: 'pending' | 'approved' | 'declined' | 'executed' | 'expired';
+  status?: 'pending' | 'approved' | 'executing' | 'declined' | 'executed' | 'failed' | 'delivery_uncertain' | 'expired';
   objectSlug: string;
   recordId: string;
   dealId?: string | null;
@@ -260,16 +270,8 @@ function searchSubtitle(slug: HybridSearchObjectSlug, subtitle: string, metadata
   const currency = metadata.currency;
   if (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents < 0) return subtitle;
   if (typeof currency !== 'string' || !supportedCurrencies.has(currency)) return subtitle;
-  if (!centCurrencies.has(currency)) {
-    const format = new Intl.NumberFormat('en-US', { style: 'currency', currency });
-    centCurrencies.set(currency, format.resolvedOptions().maximumFractionDigits === 2);
-  }
-  if (!centCurrencies.get(currency)) return subtitle;
-
-  // Split the integer before formatting so a large amount never rounds away its last cent.
-  const units = Math.floor(cents / 100).toLocaleString('en-US');
-  const fraction = String(cents % 100).padStart(2, '0');
-  return `${subtitle} · ${currency} ${units}.${fraction}`;
+  const formatted = formatCanonicalMoney(cents, currency, { symbol: false, includeCode: true });
+  return formatted ? `${subtitle} · ${formatted}` : subtitle;
 }
 
 export class CrmWave6Repository {
@@ -671,6 +673,79 @@ export class CrmWave6Repository {
     });
   }
 
+  /**
+   * Idempotently queues an Ask agent proposal keyed by `(org_id, ask_session_id, ask_action_id)`
+   * backed by the partial unique index `crm_agent_proposals_ask_action_uidx`.
+   */
+  async createOrGetAskAgentProposal(
+    ctx: ActorContext,
+    input: CreateAgentProposalInput,
+  ): Promise<{ proposal: Record<string, unknown>; deduplicated: boolean }> {
+    const payload = input.payload ?? {};
+    const askSessionId = typeof payload.ask_session_id === 'string' ? payload.ask_session_id.trim() : '';
+    const askActionId = typeof payload.ask_action_id === 'string' ? payload.ask_action_id.trim() : '';
+    if (!askSessionId || !askActionId) {
+      const proposal = await this.createAgentProposal(ctx, input);
+      return { proposal, deduplicated: false };
+    }
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const inserted = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_agent_proposals (
+           org_id, kind, intent, confidence_bps, risk, status,
+           object_slug, record_id, deal_id, person_id,
+           headline, rationale, draft_reply_subject, draft_reply_text,
+           payload_json, ledger_action_id, ledger_receipt_id, created_by
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, $10,
+           $11, $12, $13, $14,
+           $15::jsonb, $16, $17, $18
+         )
+         ON CONFLICT (org_id, (payload_json->>'ask_session_id'), (payload_json->>'ask_action_id'))
+           WHERE payload_json->>'ask_session_id' IS NOT NULL
+             AND payload_json->>'ask_action_id' IS NOT NULL
+         DO NOTHING
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.kind,
+          input.intent,
+          Math.max(0, Math.min(10000, Math.round(input.confidenceBps))),
+          input.risk,
+          input.status ?? 'pending',
+          input.objectSlug,
+          input.recordId,
+          input.dealId ?? null,
+          input.personId ?? null,
+          input.headline,
+          input.rationale,
+          input.draftReplySubject ?? null,
+          input.draftReplyText ?? null,
+          JSON.stringify(payload),
+          input.ledgerActionId ?? null,
+          input.ledgerReceiptId ?? null,
+          ctx.actorId,
+        ],
+      );
+      if (inserted.rows[0]) {
+        return { proposal: inserted.rows[0], deduplicated: false };
+      }
+      const existing = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_agent_proposals
+         WHERE org_id = $1
+           AND (payload_json->>'ask_session_id') = $2
+           AND (payload_json->>'ask_action_id') = $3
+         ORDER BY created_at ASC
+         LIMIT 1`,
+        [ctx.orgId, askSessionId, askActionId],
+      );
+      if (!existing.rows[0]) {
+        throw new CrmDomainError(409, 'PROPOSAL_CONFLICT', 'Ask proposal conflict could not be resolved.');
+      }
+      return { proposal: existing.rows[0], deduplicated: true };
+    });
+  }
+
   async listAgentProposals(
     ctx: ActorContext,
     opts: { status?: string; limit?: number } = {},
@@ -721,9 +796,11 @@ export class CrmWave6Repository {
     ctx: ActorContext,
     proposalId: string,
     opts: {
-      status: 'approved' | 'declined' | 'executed';
+      status: 'approved' | 'executing' | 'declined' | 'executed' | 'failed' | 'delivery_uncertain';
       recipient?: { email: string; personId: string };
       declineReason?: string | null;
+      failureReason?: string | null;
+      executionResult?: Record<string, unknown> | null;
       ledgerActionId?: string | null;
       ledgerReceiptId?: string | null;
       activitySummary?: string;
@@ -737,11 +814,27 @@ export class CrmWave6Repository {
            WHERE primary_email_norm = $1 AND archived_at IS NULL FOR SHARE`,
           [opts.recipient.email.trim().toLowerCase()],
         );
+        const suppression = await checkEmailSuppressionTx(client, opts.recipient.email);
+        if (suppression.suppressed) {
+          throw new CrmDomainError(
+            403,
+            'CONSENT_WITHDRAWN',
+            'The recipient email is suppressed and cannot receive outbound mail.',
+          );
+        }
         if (!person || person.id !== opts.recipient.personId) {
           throw new CrmDomainError(409, 'RECIPIENT_CHANGED', 'The recipient changed. Review the contact before sending.');
         }
         if (person.consent_state === 'withdrawn') {
           throw new CrmDomainError(403, 'CONSENT_WITHDRAWN', 'The recipient withdrew consent.');
+        }
+        const suppressedPersonIds = await findSuppressedPersonIdsTx(client, [person.id]);
+        if (suppressedPersonIds.has(person.id)) {
+          throw new CrmDomainError(
+            403,
+            'CONSENT_WITHDRAWN',
+            'The recipient has a suppressed email address and cannot receive outbound mail.',
+          );
         }
 
         if (person.consent_state !== 'granted') {
@@ -757,28 +850,46 @@ export class CrmWave6Repository {
           throw new CrmDomainError(409, 'PROPOSAL_UNAVAILABLE', 'This proposal is being updated. Refresh to review it.');
         }
       }
+      const payloadPatch: Record<string, unknown> = {};
+      if (opts.executionResult !== undefined && opts.executionResult !== null) {
+        payloadPatch.execution_result = opts.executionResult;
+      }
+      if (opts.failureReason !== undefined && opts.failureReason !== null) {
+        payloadPatch.failure_reason = opts.failureReason;
+      }
+      const hasPayloadPatch = Object.keys(payloadPatch).length > 0;
+
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_agent_proposals SET
            status = $2,
            decline_reason = COALESCE($3, decline_reason),
            ledger_action_id = COALESCE($4, ledger_action_id),
            ledger_receipt_id = COALESCE($5, ledger_receipt_id),
+           payload_json = CASE
+             WHEN $7::jsonb IS NOT NULL THEN COALESCE(payload_json, '{}'::jsonb) || $7::jsonb
+             ELSE payload_json
+           END,
            decided_by = $6,
            decided_at = now(),
            updated_at = now()
          WHERE id = $1 AND (
            ($2 IN ('approved', 'declined') AND status = 'pending')
-           OR ($2 = 'executed' AND status = 'approved' AND decided_by = $6
+           OR ($2 = 'executing' AND status = 'approved' AND decided_by = $6
+             AND ledger_action_id IS NOT DISTINCT FROM $4)
+           OR ($2 IN ('executed', 'failed', 'delivery_uncertain') AND status = 'executing' AND decided_by = $6
+             AND ledger_action_id IS NOT DISTINCT FROM $4)
+           OR ($2 = 'executed' AND status = 'approved' AND kind = 'cadence_send' AND decided_by = $6
              AND ledger_action_id IS NOT DISTINCT FROM $4)
          )
          RETURNING *`,
         [
           proposalId,
           opts.status,
-          opts.declineReason ?? null,
+          opts.declineReason ?? opts.failureReason ?? null,
           opts.ledgerActionId ?? null,
           opts.ledgerReceiptId ?? null,
           ctx.actorId,
+          hasPayloadPatch ? JSON.stringify(payloadPatch) : null,
         ],
       );
       const row = res.rows[0];
@@ -829,6 +940,8 @@ export class CrmWave6Repository {
             intent: row.intent,
             kind: row.kind,
             decline_reason: opts.declineReason ?? null,
+            failure_reason: opts.failureReason ?? null,
+            execution_result: opts.executionResult ?? null,
             ledger_action_id: opts.ledgerActionId ?? null,
           }),
           opts.ledgerReceiptId ?? null,
@@ -839,38 +952,149 @@ export class CrmWave6Repository {
     });
   }
 
+  async attachApprovedCadenceProposalAction(
+    ctx: ActorContext,
+    proposalId: string,
+    ledgerActionId: string,
+  ): Promise<Record<string, unknown> | null> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET ledger_action_id = $2,
+             updated_at = now()
+         WHERE id = $1
+           AND kind = 'cadence_send'
+           AND status = 'approved'
+           AND decided_by = $3
+           AND ledger_action_id IS NULL
+         RETURNING *`,
+        [proposalId, ledgerActionId, ctx.actorId],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
+  async revertApprovedCadenceProposalToPending(
+    ctx: ActorContext,
+    proposalId: string,
+    ledgerActionId?: string | null,
+  ): Promise<Record<string, unknown> | null> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'pending',
+             decided_by = NULL,
+             decided_at = NULL,
+             ledger_action_id = NULL,
+             updated_at = now()
+         WHERE id = $1
+           AND kind = 'cadence_send'
+           AND status = 'approved'
+           AND decided_by = $3
+           AND ledger_action_id IS NOT DISTINCT FROM $2
+         RETURNING *`,
+        [proposalId, ledgerActionId ?? null, ctx.actorId],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
+  async expireAgentProposal(
+    ctx: ActorContext,
+    proposalId: string,
+    opts: { declineReason?: string | null; allowedStatuses?: ReadonlyArray<'pending' | 'approved'> } = {},
+  ): Promise<Record<string, unknown> | null> {
+    const allowed = opts.allowedStatuses ?? ['pending', 'approved'];
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals
+         SET status = 'expired',
+             decline_reason = COALESCE($2, decline_reason),
+             updated_at = now()
+         WHERE id = $1
+           AND status = ANY($3::text[])
+         RETURNING *`,
+        [proposalId, opts.declineReason ?? null, [...allowed]],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
   /**
    * Immediately enforces unsubscribe/opt-out compliance:
    * flips person.consent_state = 'withdrawn', halts any active cadences for that person,
-   * and writes an immutable audit event — zero human lag.
+   * suppresses all email identities, and writes an immutable audit event — zero human lag.
    */
   async enforceOptOutCompliance(
     ctx: ActorContext,
     personId: string,
-    opts: { reason: string; dealId?: string | null },
+    opts: { reason: string; dealId?: string | null; extraEmails?: readonly string[] },
   ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
     return withOrgTx(this.pool, ctx.orgId, client => withdrawConsent(client, ctx, personId, opts));
   }
 
   /**
-   * Resolves a contact by email + their most recent open deal for inbound reply classification.
+   * Persists an explicit address-level unsubscribe suppression in `public.crm_email_suppressions`
+   * even when the sender email does not uniquely resolve to a CRM contact.
+   */
+  async suppressInboundUnsubscribeAddress(
+    ctx: ActorContext,
+    email: string,
+    opts: { sourcePersonId?: string | null; provenance?: string } = {},
+  ): Promise<{ emailNorm: string | null; suppressed: boolean }> {
+    const emailNorm = normalizeEmail(email);
+    if (!emailNorm) return { emailNorm: null, suppressed: false };
+    const count = await withOrgTx(this.pool, ctx.orgId, (client) =>
+      recordEmailSuppressionsTx(client, ctx.orgId, [
+        {
+          email: emailNorm,
+          reason: 'unsubscribe',
+          sourcePersonId: opts.sourcePersonId ?? null,
+          provenance: opts.provenance ?? 'inbound_unsubscribe',
+        },
+      ]),
+    );
+    return { emailNorm, suppressed: count > 0 };
+  }
+
+  /**
+   * Resolves a contact by primary or secondary email identity + their most recent open deal
+   * for inbound reply classification.
    */
   async resolveContactAndOpenDealByEmail(
     ctx: ActorContext,
     email: string,
-  ): Promise<{ person: Record<string, unknown> | null; deal: Record<string, unknown> | null }> {
-    const emailNorm = email.trim().toLowerCase();
+  ): Promise<{
+    person: Record<string, unknown> | null;
+    deal: Record<string, unknown> | null;
+    identityResolution: 'resolved' | 'ambiguous' | 'unresolved';
+    ambiguousPersonIds: string[];
+  }> {
+    const emailNorm = normalizeEmail(email) ?? email.trim().toLowerCase();
     const res = await withOrgReadQuery<{
       payload: {
         person: Record<string, unknown> | null;
         deal: Record<string, unknown> | null;
+        matched_person_ids?: string[] | null;
       };
     }>(
       this.pool,
       ctx.orgId,
-      `WITH p AS (
-         SELECT * FROM public.crm_people
-         WHERE primary_email_norm = $1 AND archived_at IS NULL
+      `WITH targets AS (
+         SELECT $1::text AS email_norm
+       ),
+       matches AS (
+         ${buildCanonicalEmailIdentityMatchesSql('targets', '$2', '$3')}
+       ),
+       matched_ids AS (
+         SELECT DISTINCT person_id FROM matches ORDER BY person_id ASC
+       ),
+       p AS (
+         SELECT cp.*
+         FROM public.crm_people cp
+         WHERE cp.id = (SELECT person_id FROM matched_ids LIMIT 1)
+           AND (SELECT count(*) FROM matched_ids) = 1
+           AND cp.archived_at IS NULL
          LIMIT 1
        ),
        d AS (
@@ -896,11 +1120,30 @@ export class CrmWave6Repository {
        )
        SELECT jsonb_build_object(
          'person', (SELECT row_to_json(p) FROM p LIMIT 1),
-         'deal', (SELECT row_to_json(d) FROM d LIMIT 1)
+         'deal', (SELECT row_to_json(d) FROM d LIMIT 1),
+         'matched_person_ids', COALESCE((SELECT jsonb_agg(person_id ORDER BY person_id ASC) FROM matched_ids), '[]'::jsonb)
        ) AS payload`,
-      [emailNorm],
+      [emailNorm, LEGACY_CUSTOM_FIELD_EMAIL_KEYS, ctx.orgId],
     );
     const out = res.rows[0]?.payload;
-    return { person: out?.person ?? null, deal: out?.deal ?? null };
+    const matchedIds = Array.isArray(out?.matched_person_ids)
+      ? out.matched_person_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : null;
+    if (matchedIds && matchedIds.length > 1) {
+      return {
+        person: null,
+        deal: null,
+        identityResolution: 'ambiguous',
+        ambiguousPersonIds: matchedIds,
+      };
+    }
+    const person = out?.person ?? null;
+    const deal = out?.deal ?? null;
+    return {
+      person,
+      deal,
+      identityResolution: person ? 'resolved' : 'unresolved',
+      ambiguousPersonIds: [],
+    };
   }
 }

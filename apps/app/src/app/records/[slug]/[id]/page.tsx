@@ -24,8 +24,8 @@ export default async function RecordPage({
       }) : null,
     ]);
     const portalsBaseUrl = (
-      process.env.PORTALS_URL?.trim() ||
       process.env.CRM_PORTALS_URL?.trim() ||
+      process.env.PORTALS_URL?.trim() ||
       'http://127.0.0.1:4321'
     ).replace(/\/+$/, '');
     return (

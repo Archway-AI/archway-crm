@@ -145,7 +145,7 @@ test('Phase 4 Live Postgres 18 FORCE RLS E2E: SFDC/Folk Importers, Transcript/Br
     assert.equal((await api('POST', '/v1/objects/deal/records', {
       title: 'Harborline New Deal',
       pipeline_slug: 'wholesale',
-      stage_slug: 'qualification',
+      stage_slug: 'inbound_application',
       amount_cents: 2_000_000,
     })).status, 201);
 

@@ -2,7 +2,7 @@
 
 import { useId, useState } from 'react';
 import { Plus, X } from 'lucide-react';
-import type { FilterNode } from '@archwayai/crm-contracts';
+import { getCurrencyMinorUnitExponent, parseCanonicalMoney, type FilterNode } from '@archwayai/crm-contracts';
 import {
   buildFilterAstFromRules,
   evaluateRecordAgainstAst,
@@ -21,6 +21,7 @@ import {
   type FilterRuleSet,
   type NestedRule,
 } from '@/lib/directory-filter-ast';
+import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -46,15 +47,29 @@ const DATE_OPERATOR_LABELS: Partial<Record<FilterOperator, string>> = {
   lte: 'is on or before',
 };
 
-export function filterDescription(rule: ConditionRule | NestedRule, fields: FilterField[]) {
+function moneyInputStep(currency?: string): string {
+  const exp = getCurrencyMinorUnitExponent(currency);
+  return exp === 0 ? '1' : `0.${'0'.repeat(exp - 1)}1`;
+}
+
+function formatMoneyInputValue(raw: string, currency?: string): string | null {
+  const parsed = parseMoneyToCents(raw, currency);
+  if (!parsed.ok) return null;
+  const resolvedCurrency =
+    currency?.trim() || parseCanonicalMoney({ rawAmount: raw, numberFormat: 'us' }).currency || undefined;
+  return formatCurrencyCents(parsed.cents, resolvedCurrency);
+}
+
+export function filterDescription(rule: ConditionRule | NestedRule, fields: FilterField[], currency?: string) {
   if (rule.kind !== 'condition') return 'Filter group';
   const field = fields.find(item => item.key === rule.field);
-  const values = rule.values.map(value => field?.type === 'money' && value.trim() && Number.isFinite(Number(value))
-    ? '$' + Number(value).toLocaleString('en-US') : value);
+  const values = rule.values.map(value =>
+    field?.type === 'money' && value.trim() ? (formatMoneyInputValue(value, currency) ?? value) : value,
+  );
   return [field?.label ?? formatHumanLabel(rule.field), operatorLabel(rule.op, field?.type), ...values].join(' ');
 }
 
-export function suggestedFilters(set: FilterRuleSet, fields: FilterField[]) {
+export function suggestedFilters(set: FilterRuleSet, fields: FilterField[], currency?: string) {
   const labels: string[] = [];
   for (let i = 0; i < set.rules.length; i++) {
     const rule = set.rules[i]!;
@@ -70,7 +85,7 @@ export function suggestedFilters(set: FilterRuleSet, fields: FilterField[]) {
         continue;
       }
     }
-    labels.push(filterDescription(rule, fields).replace(/^Amount is more than /, 'Amount over '));
+    labels.push(filterDescription(rule, fields, currency).replace(/^Amount is more than /, 'Amount over '));
   }
   return labels;
 }
@@ -85,26 +100,26 @@ function operatorLabel(op: FilterOperator, type: FilterFieldType | undefined): s
   return (isDateType(type) && DATE_OPERATOR_LABELS[op]) || OPERATOR_LABELS[op];
 }
 
-function formatKernelValue(value: unknown, type: FilterFieldType | undefined): string {
-  if (type === 'money' && typeof value === 'number') return formatCurrencyCents(value);
+function formatKernelValue(value: unknown, type: FilterFieldType | undefined, currency?: string): string {
+  if (type === 'money' && typeof value === 'number') return formatCurrencyCents(value, currency || undefined);
   if (isDateType(type)) return formatShortDate(String(value));
   if (type === 'select' || type === 'boolean') return formatHumanLabel(String(value));
   return String(value);
 }
 
-function describeNode(node: FilterNode, fields: readonly FilterField[]): string {
+function describeNode(node: FilterNode, fields: readonly FilterField[], currency?: string): string {
   if (node.op === 'and' || node.op === 'or') {
     return node.children.length > 0
-      ? node.children.map((child) => describeNode(child, fields)).join(` ${node.op} `)
+      ? node.children.map((child) => describeNode(child, fields, currency)).join(` ${node.op} `)
       : 'Matches nothing';
   }
-  if (node.op === 'not') return `not (${describeNode(node.child, fields)})`;
+  if (node.op === 'not') return `not (${describeNode(node.child, fields, currency)})`;
   const field = fields.find((f) => f.key === node.field);
   const values = 'values' in node ? node.values : 'value' in node ? [node.value] : [];
   return [
     field?.label ?? formatHumanLabel(node.field),
     operatorLabel(node.op, field?.type),
-    values.map((v) => formatKernelValue(v, field?.type)).join(', '),
+    values.map((v) => formatKernelValue(v, field?.type, currency)).join(', '),
   ]
     .filter(Boolean)
     .join(' ');
@@ -149,12 +164,14 @@ export function DirectoryFilterBuilder({
   ruleSet,
   sampleRows,
   recordLabel,
+  currency,
   onChange,
 }: {
   fields: FilterField[];
   ruleSet: FilterRuleSet;
   sampleRows: Array<Record<string, unknown>> | null;
   recordLabel: string;
+  currency?: string;
   onChange: (next: FilterRuleSet) => void;
 }) {
   const [drafts, setDrafts] = useState<Array<Draft | NestedRule>>(() =>
@@ -166,9 +183,9 @@ export function DirectoryFilterBuilder({
       const options = fields.find(field => field.key === rule.field)?.options;
       if (options && !options.includes(rule.values[0] ?? '')) return false;
     }
-    return ruleToNode(rule, fields) !== null;
+    return ruleToNode(rule, fields, currency) !== null;
   });
-  const ast = complete ? buildFilterAstFromRules({ combinator, rules }, fields) : null;
+  const ast = complete ? buildFilterAstFromRules({ combinator, rules }, fields, currency) : null;
   const matching = complete && sampleRows ? sampleRows.filter(row => evaluateRecordAgainstAst(row, ast)).length : null;
   const first = fields[0];
   const firstOperator = first ? operatorsForType(first.type)[0] : undefined;
@@ -187,11 +204,11 @@ export function DirectoryFilterBuilder({
       {drafts.map(draft => {
         const remove = () => setDrafts(current => current.filter(rule => rule.id !== draft.id));
         if (draft.kind === 'condition') return <FilterRuleEditor key={draft.id} draft={draft}
-          fields={fields} sampleRows={sampleRows ?? []} onRemove={remove}
+          fields={fields} sampleRows={sampleRows ?? []} currency={currency} onRemove={remove}
           onChange={next => setDrafts(current => current.map(rule => rule.id === draft.id ? next : rule))}/>;
-        const node = ruleToNode(draft, fields);
+        const node = ruleToNode(draft, fields, currency);
         return <div key={draft.id} className="crm-filter-heading">
-          <span>{node ? describeNode(node, fields) : 'Incomplete rule group'}</span>
+          <span>{node ? describeNode(node, fields, currency) : 'Incomplete rule group'}</span>
           <button type="button" aria-label="Remove rule group" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={remove}><X size={14}/></button>
         </div>;
       })}
@@ -216,10 +233,11 @@ export function DirectoryFilterBuilder({
   );
 }
 
-function FilterRuleEditor({ draft, fields, sampleRows, onChange, onRemove }: {
+function FilterRuleEditor({ draft, fields, sampleRows, currency, onChange, onRemove }: {
   draft: Draft;
   fields: FilterField[];
   sampleRows: Array<Record<string, unknown>>;
+  currency?: string;
   onChange: (value: Draft) => void;
   onRemove: () => void;
 }) {
@@ -282,10 +300,11 @@ function FilterRuleEditor({ draft, fields, sampleRows, onChange, onRemove }: {
     }
 
     const display = !editing && d.text && !isListOperator(d.op)
-      ? field.type === 'money' && Number.isFinite(Number(d.text)) ? formatCurrencyCents(Math.round(Number(d.text) * 100))
+      ? field.type === 'money' ? formatMoneyInputValue(d.text, currency)
         : isDateType(field.type) ? formatShortDate(d.text) : null
       : null;
     const isNumeric = field.type === 'number' || field.type === 'money';
+    const displayCurrency = currency?.trim().toUpperCase() || 'USD';
     const suggestions =
       isNumeric || isDateType(field.type)
         ? []
@@ -303,9 +322,9 @@ function FilterRuleEditor({ draft, fields, sampleRows, onChange, onRemove }: {
           className={isNumeric || isDateType(field.type) ? 'crm-input crm-num' : 'crm-input'}
           onFocus={() => setEditing(true)} onBlur={() => setEditing(false)}
           type={display ? 'text' : isNumeric ? 'number' : isDateType(field.type) ? 'date' : 'text'}
-          step={field.type === 'money' ? '0.01' : isNumeric ? 'any' : undefined}
+          step={field.type === 'money' ? moneyInputStep(currency) : isNumeric ? 'any' : undefined}
           placeholder={
-            isListOperator(d.op) ? 'Separate values with commas' : field.type === 'money' ? 'Amount in dollars' : 'Value'
+            isListOperator(d.op) ? 'Separate values with commas' : field.type === 'money' ? `Amount (${displayCurrency})` : 'Value'
           }
           list={suggestions.length > 0 ? suggestionsId : undefined}
           value={display ?? (isDateType(field.type) ? d.text.slice(0, 10) : d.text)}

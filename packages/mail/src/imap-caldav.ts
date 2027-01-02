@@ -1159,7 +1159,8 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
         .map(Number)
         .filter((n) => Number.isInteger(n) && n > lastUid)
         .sort((a, b) => a - b);
-      const batch = [...new Set(found)].slice(0, max);
+      const uniqueFound = [...new Set(found)];
+      const batch = uniqueFound.slice(0, max);
 
       let fetched: ImapFetchedMessage[] = [];
       if (batch.length) {
@@ -1175,17 +1176,34 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
 
       const messages = fetched.map((m) => this.toSynced(m, tier, uidValidity));
       const newLastUid = batch.length ? batch[batch.length - 1]! : lastUid;
+      const hasMore = uniqueFound.length > batch.length;
+      const nowIso = this.now().toISOString();
+      const nextCursor: Record<string, unknown> = {
+        ...cursor,
+        cursor: `uid:${newLastUid}`,
+        lastUid: newLastUid,
+        uidValidity,
+        folder,
+        hasMore,
+        lastSyncAttemptAt: nowIso,
+      };
+      if (hasMore) {
+        nextCursor.syncHealth = 'degraded';
+        nextCursor.hasPendingPages = true;
+        nextCursor.lastSyncError = `IMAP sync has ${uniqueFound.length - batch.length} remaining message(s) pending`;
+      } else {
+        nextCursor.syncHealth = 'healthy';
+        nextCursor.lastSyncedAt = nowIso;
+        nextCursor.lastHealthySyncAt = nowIso;
+        delete nextCursor.lastSyncError;
+        delete nextCursor.reconsentRequired;
+        delete nextCursor.missingScopes;
+        delete nextCursor.imapPendingUids;
+        delete nextCursor.hasPendingPages;
+      }
       return {
         messages,
-        nextCursor: {
-          ...cursor,
-          cursor: `uid:${newLastUid}`,
-          lastUid: newLastUid,
-          uidValidity,
-          folder,
-          hasMore: found.length > batch.length,
-          lastSyncedAt: this.now().toISOString(),
-        },
+        nextCursor,
       };
     } finally {
       await ex.close().catch(() => undefined);
@@ -1201,14 +1219,20 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
     } else if (tier === 'full_body' && m.bodyText) {
       bodyText = truncateChars(m.bodyText, MAX_FULL_BODY_CHARS);
     }
+    const isFullBody = tier === 'full_body';
+    const bodyAvailable = isFullBody && Boolean(bodyText && bodyText.trim().length > 0);
+    const bodyOmittedByPrivacyTier = !isFullBody;
     return {
       externalMessageId: m.messageId ?? `imap:${uidValidity ?? '0'}:${m.uid}`,
       threadId: m.references[0] ?? m.inReplyTo ?? m.messageId ?? null,
+      rfcMessageId: m.messageId,
       direction: this.selfAddresses.has(fromEmail) ? 'outbound' : 'inbound',
       fromEmail,
       toEmails: m.to,
       subject: tier === 'metadata_only' ? '' : m.subject || '(no subject)',
       bodyText,
+      bodyAvailable,
+      bodyOmittedByPrivacyTier,
       occurredAt: Number.isFinite(parsedDate) ? new Date(parsedDate).toISOString() : this.now().toISOString(),
       uid: m.uid,
       flags: m.flags,
@@ -1220,6 +1244,11 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
   }
 
   async send(input: RepOutboundEmailInput): Promise<RepOutboundResult> {
+    const references = input.references?.length
+      ? input.references
+      : input.inReplyTo
+        ? [input.inReplyTo]
+        : undefined;
     const out = await this.smtp.send({
       from: input.fromEmail,
       to: [input.toEmail],
@@ -1228,12 +1257,14 @@ export class ImapSmtpMailboxAdapter implements RepMailboxAdapter {
       ...(input.html ? { html: input.html } : {}),
       ...(input.headers ? { headers: input.headers } : {}),
       idempotencyKey: input.idempotencyKey,
-      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo, references: [input.inReplyTo] } : {}),
+      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
+      ...(references ? { references } : {}),
     });
     return {
       provider: 'imap_smtp',
       externalMessageId: out.messageId.replace(/^<|>$/g, ''),
-      threadId: input.inReplyTo ? input.inReplyTo.replace(/^<|>$/g, '') : null,
+      threadId: input.threadId?.trim() || (input.inReplyTo ? input.inReplyTo.replace(/^<|>$/g, '') : null),
+      rfcMessageId: out.messageId,
     };
   }
 }

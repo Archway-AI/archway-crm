@@ -9,6 +9,12 @@ DECLARE
     'crm_audit_events',
     'crm_config_revisions'
   ];
+  no_delete_tables text[] := ARRAY[
+    'crm_outbound_mail_intents',
+    'crm_mailbox_daily_sends',
+    'crm_email_suppressions',
+    'crm_import_manifest_chunks'
+  ];
   known_tables text[] := ARRAY[
     'crm_object_definitions',
     'crm_field_definitions',
@@ -102,6 +108,15 @@ DECLARE
     'crm_local_users',
     'crm_local_warrants',
     'crm_rest_idempotency_keys',
+    'crm_buyer_effect_outbox',
+    'crm_agent_mutation_budgets',
+    'crm_outbound_mail_intents',
+    'crm_mailbox_daily_sends',
+    'crm_email_suppressions',
+    'crm_contact_email_identities',
+    'crm_import_manifests',
+    'crm_import_manifest_rows',
+    'crm_import_manifest_chunks',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -171,6 +186,8 @@ BEGIN
       EXECUTE format('GRANT SELECT, INSERT (org_id, run_id, step_index, transport), UPDATE (receipt_id, acknowledged_at) ON TABLE public.%I TO %I', table_name, app_role);
     ELSIF table_name = ANY (append_only_tables) THEN
       EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', table_name, app_role);
+    ELSIF table_name = ANY (no_delete_tables) THEN
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE ON TABLE public.%I TO %I', table_name, app_role);
     ELSE
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);
     END IF;
@@ -193,9 +210,17 @@ BEGIN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_connections_due_orgs(text) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_connections_due_orgs(text) TO %I', app_role);
   END IF;
+  IF to_regprocedure('public.crm_buyer_effect_due_orgs(integer)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_buyer_effect_due_orgs(integer) FROM PUBLIC';
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_buyer_effect_due_orgs(integer) TO %I', app_role);
+  END IF;
   IF to_regprocedure('public.crm_reject_immutable_change()') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM PUBLIC';
     EXECUTE format('REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM %I', app_role);
+  END IF;
+  IF to_regprocedure('public.crm_validate_deal_pipeline_stage()') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_validate_deal_pipeline_stage() FROM PUBLIC';
+    EXECUTE format('REVOKE ALL ON FUNCTION public.crm_validate_deal_pipeline_stage() FROM %I', app_role);
   END IF;
   IF to_regprocedure('public.crm_cosine_similarity(real[],real[])') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_cosine_similarity(real[], real[]) FROM PUBLIC';

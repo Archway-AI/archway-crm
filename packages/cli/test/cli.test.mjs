@@ -426,4 +426,120 @@ describe('CLI portal secret and default local API URL safety', () => {
     assert.equal(emptyPip.code, 2);
     assert.match(emptyPip.stderr, /Invalid --pipeline slug/);
   });
+
+  it('mcp-stdio forwards notifications without emitting stdout bytes and returns ping/tools responses cleanly', async () => {
+    const receivedMethods = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        const rpc = JSON.parse(body);
+        if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
+          res.statusCode = 400;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }));
+          return;
+        }
+        receivedMethods.push(rpc.method);
+        if (!Object.prototype.hasOwnProperty.call(rpc, 'id') || rpc.id === undefined) {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        if (rpc.method === 'ping') {
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }));
+          return;
+        }
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { ok: true } }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const apiUrl = `http://127.0.0.1:${server.address().port}`;
+    try {
+      // 1. Notification-only session MUST emit 0 bytes on stdout.
+      const notifOnly = await new Promise((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [CLI, 'mcp-stdio', '--api-url', apiUrl, '--token', 'test_tok'],
+          { env: { PATH: process.env.PATH } },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => {
+          stdout += d.toString();
+        });
+        child.stderr.on('data', (d) => {
+          stderr += d.toString();
+        });
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+        child.stdin.end(
+          `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n` +
+            `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } })}\n`,
+        );
+      });
+      assert.equal(notifOnly.code, 0, notifOnly.stderr);
+      assert.equal(notifOnly.stdout, '', 'notifications MUST emit 0 stdout bytes');
+
+      // 2. Mixed notification + ping session emits ONLY the ping JSON-RPC response line.
+      const mixed = await new Promise((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [CLI, 'mcp-stdio', '--api-url', apiUrl, '--token', 'test_tok'],
+          { env: { PATH: process.env.PATH } },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => {
+          stdout += d.toString();
+        });
+        child.stderr.on('data', (d) => {
+          stderr += d.toString();
+        });
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+        child.stdin.end(
+          `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n` +
+            `${JSON.stringify({ jsonrpc: '2.0', id: 'p-1', method: 'ping' })}\n`,
+        );
+      });
+      assert.equal(mixed.code, 0, mixed.stderr);
+      const lines = mixed.stdout.trim().split('\n');
+      assert.equal(lines.length, 1);
+      assert.deepEqual(JSON.parse(lines[0]), { jsonrpc: '2.0', id: 'p-1', result: {} });
+
+      // 3. Malformed empty JSON object {} MUST NOT be swallowed as a notification.
+      const invalidReq = await new Promise((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [CLI, 'mcp-stdio', '--api-url', apiUrl, '--token', 'test_tok'],
+          { env: { PATH: process.env.PATH } },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => {
+          stdout += d.toString();
+        });
+        child.stderr.on('data', (d) => {
+          stderr += d.toString();
+        });
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+        child.stdin.end('{}\n');
+      });
+      assert.equal(invalidReq.code, 0, invalidReq.stderr);
+      assert.equal(JSON.parse(invalidReq.stdout.trim()).error.code, -32600);
+
+      assert.deepEqual(receivedMethods, [
+        'notifications/initialized',
+        'notifications/cancelled',
+        'notifications/initialized',
+        'ping',
+      ]);
+    } finally {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import { proposalReview } from './proposal-review.js';
 import { approvalCard } from './slack-decision.js';
-import { applicationMessage, bookingMessage, quoteMessage } from './buyer-messages.js';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { applicationMessage } from './buyer-messages.js';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { compress } from 'hono/compress';
@@ -35,6 +35,7 @@ import {
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
   csvBulkRequestSchema,
+  CsvMalformedError,
   dealOutcomeReturnStrokeSchema,
   decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
@@ -45,17 +46,20 @@ import {
   evaluateFormulaFieldsForRecord,
   evaluateValidationRules,
   extractTemplateVariables,
+  fieldSlugSchema,
   filterAndMaskHybridSearchHits,
   filterAndMaskInboxThreads,
   filterAndMaskPipelineBoard,
   filterAndMaskRecordContext,
   filterAndMaskRevenueReport,
   filterAndMaskTodayBriefing,
+  formatCanonicalMoney,
   getObjectRule,
   hybridSearchRequestSchema,
   inboundBccWebhookSchema,
   inboundReplyWebhookSchema,
   inboundLeadRouteRequestSchema,
+  LARGE_CSV_BODY_LIMIT_BYTES,
   listEntryRequestSchema,
   logAgentRunSchema,
   matchesRowScope,
@@ -79,6 +83,7 @@ import {
   publicQuoteCheckoutSchema,
   publicQuoteDocumentSubmitSchema,
   queueAgentProposalRequestSchema,
+  QuotePricingError,
   RbacDeniedError,
   releaseAgentLeaseSchema,
   resolveEffectiveRolePolicy,
@@ -102,16 +107,16 @@ import {
 } from '@archwayai/crm-contracts';
 import {
   mintSignedPortalToken,
-  renderQuotePdfBuffer,
+  renderQuotePdfWithMeta,
   verifyConsoleJwt,
   verifySignedPortalToken,
   type CrmConsoleAuthConfig,
 } from '@archwayai/crm-contracts/server';
 import {
   assertChannelPolicyAllowed,
-  buildPostSignEstateHandoff,
   buildRestIdempotencyActorScope,
   computeRestIdempotencyDigest,
+  CrmBuyerEffectOutboxRepository,
   CrmCoordinationRepository,
   CrmDealRoomRepository,
   CrmDomainError,
@@ -123,9 +128,33 @@ import {
   CrmRestIdempotencyRepository,
   CrmRevenueRepository,
   CrmStandaloneAuthRepository,
+  beginOutboundMailIntent,
+  checkEmailSuppression,
+  completeOutboundMailIntent,
+  completeRestIdempotencyKeyOnClient,
+  computePipelineSummaryFromDeals,
+  consumeAgentMutationBudget,
   currentFiscalQuarter,
+  DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
+  DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
+  DEFAULT_SNAPSHOT_EXPORT_LIMIT,
+  MAX_SNAPSHOT_EXPORT_LIMIT,
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  findSuppressedPersonIds,
+  findSuppressedPersonIdsTx,
   forecastOutcome,
+  getAgentMutationBudgetUsage,
+  IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
   isLivePostgresPool,
+  markOutboundMailIntentAccepted,
+  markOutboundMailIntentFailed,
+  markOutboundMailIntentUncertain,
+  parseMailboxThreadKey,
+  releaseMailboxDailySendSlot,
+  reserveMailboxDailySendSlot,
+  withOrgRead,
+  withOrgReadQuery,
   CrmV17Repository,
   CrmV20Repository,
   CrmV21WorkerRepository,
@@ -167,6 +196,8 @@ import {
 } from '@archwayai/crm-kernel-wasm';
 import {
   applyPrivacyTier,
+  assertSafeHeaderValue,
+  assessMailboxSyncHealth,
   buildSignedBccAddress,
   buildSignedRecordReplyTo,
   CloudflareBccAdapter,
@@ -184,6 +215,7 @@ import {
   type CrmShadowConfig,
   type ExternalCalendarAdapter,
   type ExternalCalendarProvider,
+  type MailboxDeliveryStatus,
   type MailboxPrivacyTier,
   type OAuthProviderConfig,
   type OAuthProviderSlug,
@@ -193,6 +225,7 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import {
+  assertQuoteIssuable,
   buildQuoteIssueWarrantBinding,
   buildRecordUpdateWarrantBinding,
   buildWarrantBinding,
@@ -274,6 +307,7 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import { createBuyerEffectDispatcher } from './buyer-effects.js';
 import { notifyAssignment, notifyLead } from './lead-events.js';
 import { mutateWithRecordEvent } from './record-events.js';
 import { storeClip } from './clipper.js';
@@ -281,7 +315,9 @@ import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
 import { registerCsvExportRoutes } from './routes-export.js';
+import { registerOpsHealthRoutes } from './routes-ops-health.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
+import { classifyMailDeliveryResult, type ClassifiedMailDelivery } from './delivery-status.js';
 import {
   assertMergeAllowed,
   assertRecordWritableAndValidate,
@@ -335,6 +371,18 @@ import {
 } from './revival-and-evidence.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { resolveProposalApproval } from './proposal-reply.js';
+import {
+  executeClaimedProposalEffect,
+  materializeAskProposalInput,
+  prevalidateProposalExecution,
+} from './proposal-executor.js';
+import { decideCadenceSendProposal } from './cadence-proposal-decide.js';
+import {
+  buildPublicBookingStaleClaimReconciler,
+  computeComposeEmailIntentDigest,
+  resolveCriticalRouteStaleClaimReconciler,
+  type RestIdempotencyRequestContext,
+} from './idempotency-reconcile.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 import {
   authenticateStandaloneUserBearer,
@@ -391,12 +439,14 @@ export interface CrmApiConfig {
 }
 
 const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
-const LARGE_BODY_LIMIT_BYTES = 5 * 1024 * 1024;
+const LARGE_BODY_LIMIT_BYTES = LARGE_CSV_BODY_LIMIT_BYTES;
 const LARGE_BODY_ROUTE_RE =
   /^\/v1\/(?:objects\/[^/]+\/records\/[^/]+\/documents(?:\/upload)?|public\/quotes\/[^/]+\/documents|bulk\/(?:csv(?:\/chunked)?|jobs)|import\/migrate)$/;
 const MCP_READ_ONLY_RPC_METHODS = new Set([
   'initialize',
   'notifications/initialized',
+  'notifications/cancelled',
+  'notifications/roots/list_changed',
   'ping',
   'tools/list',
   'resources/list',
@@ -428,6 +478,7 @@ type ApiVariables = {
   actor: ActorContext;
   scimScopes?: string[];
   authMeta?: RequestAuthMeta;
+  restIdempotency?: RestIdempotencyRequestContext;
 };
 
 export function createCrmApp(cfg: CrmApiConfig) {
@@ -564,7 +615,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
   ).trim();
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
   const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
-  const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  const appBaseUrl = (
+    cfg.appBaseUrl?.trim() ||
+    process.env.CRM_APP_URL?.trim() ||
+    process.env.CRM_APP_PUBLIC_URL?.trim() ||
+    'https://crm.archwayai.com'
+  ).replace(/\/+$/, '');
   const standaloneAuthRepo =
     cfg.repo.pool && standaloneAuthSecret ? new CrmStandaloneAuthRepository(cfg.repo.pool) : null;
   const localLedger =
@@ -614,14 +670,38 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const IDEMPOTENCY_TTL_MS = 15 * 60_000;
   const MAX_IDEMPOTENCY_ENTRIES = 2_000;
   const MAX_IDEMPOTENCY_RESPONSE_BYTES = 512 * 1024;
+  const parseIdempotencyTimingMs = (
+    raw: string | undefined,
+    fallbackMs: number,
+    minMs: number,
+  ): number => {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= minMs ? Math.trunc(parsed) : fallbackMs;
+  };
+  const idempotencyStaleInProgressMs = parseIdempotencyTimingMs(
+    process.env.CRM_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
+    DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS,
+    1_000,
+  );
+  const idempotencyHeartbeatMs = Math.min(
+    parseIdempotencyTimingMs(
+      process.env.CRM_IDEMPOTENCY_HEARTBEAT_MS,
+      DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS,
+      100,
+    ),
+    Math.max(100, Math.floor(idempotencyStaleInProgressMs / 2)),
+  );
   const publicRateLimitRpm = Math.max(
     1,
     cfg.publicRateLimitRpm ?? (Number(process.env.CRM_PUBLIC_IP_RPM) || 120),
   );
   const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const publicIpRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
-  const agentMutationBuckets = new Map<string, { windowStart: number; count: number }>();
-  const restIdempotency = isLivePostgresPool(cfg.repo.pool)
+  const hasLivePostgresPool = isLivePostgresPool(cfg.repo.pool);
+  const agentMutationBuckets = hasLivePostgresPool
+    ? null
+    : new Map<string, { windowStart: number; count: number }>();
+  const restIdempotency = hasLivePostgresPool
     ? new CrmRestIdempotencyRepository(cfg.repo.pool)
     : null;
   const idempotencyFallbackCache = restIdempotency
@@ -658,20 +738,40 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (mime.startsWith('text/')) return true;
     return false;
   };
+  const buildCompactUncachedReceiptBody = (status: number): string =>
+    JSON.stringify({
+      ok: status >= 200 && status < 300,
+      idempotency_replayed: true,
+      idempotency_body_omitted: true,
+      status,
+      original_status: status,
+    });
   const buildIdempotentReplayResponse = (
     status: number,
     contentType: string | null,
     responseBody: string,
     idemKey: string,
+    opts?: { reconciled?: boolean },
   ): Response => {
     const nullBody = isNullBodyStatus(status);
+    const isBodyOmitted = contentType === IDEMPOTENCY_UNCACHED_CONTENT_TYPE;
     const headers: Record<string, string> = {
       'x-idempotent-replayed': 'true',
       'x-idempotency-replayed': 'true',
       'x-idempotency-key': idemKey,
     };
-    if (!nullBody && contentType) {
-      headers['content-type'] = contentType;
+    if (opts?.reconciled) {
+      headers['x-idempotency-reconciled'] = 'true';
+    }
+    if (isBodyOmitted) {
+      headers['x-idempotency-body-omitted'] = 'true';
+    }
+    if (!nullBody) {
+      if (isBodyOmitted) {
+        headers['content-type'] = 'application/json; charset=utf-8';
+      } else if (contentType) {
+        headers['content-type'] = contentType;
+      }
     }
     return new Response(nullBody ? null : responseBody, { status, headers });
   };
@@ -694,9 +794,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return null;
       }
     }
-    const resText = await res.clone().text().catch(() => null);
-    if (resText === null) return null;
-    if (Buffer.byteLength(resText, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES) return null;
+    const clone = res.clone();
+    if (!clone.body) {
+      return { contentType: rawContentType, responseBody: '' };
+    }
+    const reader = clone.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
+          // Do not await cancel() on a cloned tee() branch: per WHATWG Streams,
+          // branch2's cancelPromise settles only after branch1 is also consumed/cancelled.
+          void reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    const resText = Buffer.concat(chunks, totalBytes).toString('utf8');
     if (resText.includes('\u0000')) return null;
     return { contentType: rawContentType, responseBody: resText };
   };
@@ -724,6 +847,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     return row;
   };
+  const buyerEffectOutbox = new CrmBuyerEffectOutboxRepository(cfg.repo.pool);
+  const buyerEffects = createBuyerEffectDispatcher({
+    outbox: buyerEffectOutbox,
+    phase2,
+    oauthBroker,
+    mailTransport,
+    mailFrom: cfg.mailFrom,
+    events,
+    notifyOwner: async (actor, input) => {
+      const row = await v20.createNotification(actor, input);
+      await events
+        .emit(actor.orgId, 'crm_notification_created', {
+          notification_id: row.id,
+          recipient_actor_id: row.recipient_actor_id,
+          kind: row.kind,
+          title: row.title,
+          href: row.href,
+          occurred_at: new Date().toISOString(),
+        })
+        .catch(() => {});
+      return row;
+    },
+  });
   const assertDealRoomReadable = async (actor: ActorContext, dealId: string) => {
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, 'deal', 'read');
@@ -859,8 +1005,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     vaultMasterKey: cfg.vaultMasterKey,
     trackingSecret,
     publicBaseUrl,
-    resolveConnectToken: (bindingRef, targetOrgId) =>
-      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
+    resolveConnectToken: (bindingRef, targetOrgId, opts) =>
+      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef, opts),
     onEvent: async (orgId, eventName, props) => {
       await events.emit(orgId, eventName, props);
     },
@@ -917,6 +1063,38 @@ export function createCrmApp(cfg: CrmApiConfig) {
       calendars,
     };
   };
+  const normalizeRepMailboxProvider = (rawProvider: unknown): RepMailboxProvider => {
+    const clean = String(rawProvider ?? '').trim().toLowerCase();
+    return (clean === 'microsoft_365' ? 'm365' : clean) as RepMailboxProvider;
+  };
+  const isCustomNonBuiltinMailboxAdapter = (
+    provider: RepMailboxProvider,
+    adapter: RepMailboxAdapter | undefined,
+  ): boolean =>
+    Boolean(
+      adapter &&
+        !(adapter instanceof GmailWorkspaceAdapter) &&
+        !(adapter instanceof Microsoft365GraphAdapter) &&
+        !(provider === 'bcc' && adapter instanceof CloudflareBccAdapter),
+    );
+  const mailboxCredentialsUnavailableError = (
+    action: 'sending' | 'syncing',
+    provider: string,
+    mailboxId: string,
+    detail?: string,
+  ) =>
+    new CrmDomainError(
+      503,
+      'MAILBOX_CREDENTIALS_UNAVAILABLE',
+      `Mailbox credentials are unavailable or disconnected. Reconnect this mailbox in Governance -> Mailboxes before ${action}.`,
+      {
+        mailbox_id: mailboxId,
+        provider,
+        reconnect_required: true,
+        ...(detail ? { detail } : {}),
+      },
+    );
+
   const runMailboxSyncForActor = async (
     actor: ActorContext,
     mailboxId: string,
@@ -924,6 +1102,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       messages?: Array<{
         external_message_id: string;
         thread_id?: string | null;
+        rfc_message_id?: string | null;
+        in_reply_to?: string | null;
         direction: 'inbound' | 'outbound';
         from_email: string;
         to_emails: string[];
@@ -937,11 +1117,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
   ) => {
     const mailbox = await phase2.getMailbox(actor, mailboxId);
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
-    const provider = String(mailbox.provider) as RepMailboxProvider;
+    const rawProvider = String(mailbox.provider ?? '');
+    const provider = normalizeRepMailboxProvider(rawProvider);
 
-    let rawMessages = (opts.messages ?? []).map((m) => ({
+    let rawMessages: Array<{
+      externalMessageId: string;
+      threadId: string | null;
+      rfcMessageId: string | null;
+      inReplyTo: string | null;
+      listUnsubscribe?: string | null;
+      direction: 'inbound' | 'outbound';
+      fromEmail: string;
+      toEmails: string[];
+      subject: string;
+      bodyText: string | null;
+      bodyAvailable?: boolean;
+      bodyOmittedByPrivacyTier?: boolean;
+      occurredAt: string;
+    }> = (opts.messages ?? []).map((m) => ({
       externalMessageId: m.external_message_id,
       threadId: m.thread_id ?? null,
+      rfcMessageId: m.rfc_message_id ?? null,
+      inReplyTo: m.in_reply_to ?? null,
       direction: m.direction,
       fromEmail: m.from_email,
       toEmails: m.to_emails,
@@ -951,61 +1148,239 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }));
     let nextCursor = opts.nextCursor;
 
-    if (rawMessages.length === 0 && provider === 'imap_smtp' && !cfg.mailboxAdapters?.imap_smtp && mailbox.connect_binding_ref) {
-      const adapterRes = await syncSealedImapMailbox(
-        { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
-        {
-          orgId: actor.orgId,
-          bindingRef: String(mailbox.connect_binding_ref),
-          cursor: (mailbox.cursor_json as Record<string, unknown>) ?? {},
-          privacyTier: tier,
-          selfAddresses: [String(mailbox.email_address)],
-        },
+    const prevCursor =
+      mailbox.cursor_json && typeof mailbox.cursor_json === 'object' && !Array.isArray(mailbox.cursor_json)
+        ? (mailbox.cursor_json as Record<string, unknown>)
+        : {};
+    let adapterSynced = false;
+
+    const persistDegradedSyncHealth = async (errorMessage: string, err?: unknown) => {
+      const isInsufficientScope =
+        (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
+        err.code === 'MAILBOX_INSUFFICIENT_SCOPE';
+      const rawMissingScopes =
+        isInsufficientScope &&
+        err instanceof CrmDomainError &&
+        err.details &&
+        typeof err.details === 'object' &&
+        !Array.isArray(err.details)
+          ? (err.details as Record<string, unknown>).missing_scopes
+          : undefined;
+      const missingScopes = Array.isArray(rawMissingScopes)
+        ? rawMissingScopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      const degradedCursor: Record<string, unknown> = {
+        ...prevCursor,
+        syncHealth: 'degraded',
+        lastSyncError: errorMessage.slice(0, 1000),
+        lastSyncAttemptAt: new Date().toISOString(),
+        ...(isInsufficientScope
+          ? {
+              reconsentRequired: true,
+              ...(missingScopes.length > 0 ? { missingScopes } : {}),
+            }
+          : {}),
+      };
+      await phase2.ingestMailboxMessages(actor, mailboxId, [], degradedCursor);
+    };
+
+    const failSyncCredentialsUnavailable = async (detail: string): Promise<never> => {
+      await persistDegradedSyncHealth('Mailbox credentials unavailable or disconnected');
+      throw mailboxCredentialsUnavailableError('syncing', rawProvider || provider, mailboxId, detail);
+    };
+
+    if (rawMessages.length === 0 && provider === 'imap_smtp') {
+      if (cfg.mailboxAdapters?.imap_smtp && mailboxAdapters.imap_smtp) {
+        try {
+          const adapterRes = await mailboxAdapters.imap_smtp.sync(
+            (mailbox.cursor_json as Record<string, unknown>) ?? {},
+            { privacyTier: tier },
+          );
+          rawMessages = adapterRes.messages.map((m) => ({
+            externalMessageId: m.externalMessageId,
+            threadId: m.threadId ?? null,
+            rfcMessageId: m.rfcMessageId ?? null,
+            inReplyTo: m.inReplyTo ?? null,
+            ...(m.listUnsubscribe ? { listUnsubscribe: m.listUnsubscribe } : {}),
+            direction: m.direction,
+            fromEmail: m.fromEmail,
+            toEmails: m.toEmails,
+            subject: m.subject,
+            bodyText: m.bodyText ?? null,
+            ...(m.bodyAvailable !== undefined ? { bodyAvailable: m.bodyAvailable } : {}),
+            ...(m.bodyOmittedByPrivacyTier !== undefined
+              ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
+              : {}),
+            occurredAt: m.occurredAt,
+          }));
+          nextCursor = adapterRes.nextCursor;
+          adapterSynced = true;
+        } catch (err) {
+          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed', err);
+          throw err;
+        }
+      } else {
+        if (!mailbox.connect_binding_ref) {
+          return failSyncCredentialsUnavailable('Missing IMAP/SMTP credential binding');
+        }
+        try {
+          const adapterRes = await syncSealedImapMailbox(
+            { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
+            {
+              orgId: actor.orgId,
+              bindingRef: String(mailbox.connect_binding_ref),
+              cursor: (mailbox.cursor_json as Record<string, unknown>) ?? {},
+              privacyTier: tier,
+              selfAddresses: [String(mailbox.email_address)],
+            },
+          );
+          rawMessages = adapterRes.messages.map((m) => ({
+            externalMessageId: m.externalMessageId,
+            threadId: m.threadId ?? null,
+            rfcMessageId: m.rfcMessageId ?? null,
+            inReplyTo: m.inReplyTo ?? null,
+            ...(m.listUnsubscribe ? { listUnsubscribe: m.listUnsubscribe } : {}),
+            direction: m.direction,
+            fromEmail: m.fromEmail,
+            toEmails: m.toEmails,
+            subject: m.subject,
+            bodyText: m.bodyText ?? null,
+            ...(m.bodyAvailable !== undefined ? { bodyAvailable: m.bodyAvailable } : {}),
+            ...(m.bodyOmittedByPrivacyTier !== undefined
+              ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
+              : {}),
+            occurredAt: m.occurredAt,
+          }));
+          nextCursor = adapterRes.nextCursor;
+          adapterSynced = true;
+        } catch (err) {
+          if (
+            err instanceof MailPolicyError &&
+            (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' || err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED')
+          ) {
+            return failSyncCredentialsUnavailable(err.message);
+          }
+          await persistDegradedSyncHealth(err instanceof Error ? err.message : 'IMAP sync failed', err);
+          throw err;
+        }
+      }
+    } else if (rawMessages.length === 0 && provider === 'bcc' && mailboxAdapters.bcc) {
+      const adapterRes = await mailboxAdapters.bcc.sync(
+        (mailbox.cursor_json as Record<string, unknown>) ?? {},
+        { privacyTier: tier },
       );
-      rawMessages = adapterRes.messages.map((m) => ({
-        externalMessageId: m.externalMessageId,
-        threadId: m.threadId ?? null,
-        direction: m.direction,
-        fromEmail: m.fromEmail,
-        toEmails: m.toEmails,
-        subject: m.subject,
-        bodyText: m.bodyText ?? null,
-        occurredAt: m.occurredAt,
-      }));
       nextCursor = adapterRes.nextCursor;
-    } else if (rawMessages.length === 0 && mailboxAdapters[provider]) {
-      const resolvedToken =
-        opts.explicitAccessToken ??
-        (mailbox.connect_binding_ref
-          ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
-          : undefined);
-      if (cfg.mailboxAdapters?.[provider] || resolvedToken || provider === 'bcc' || provider === 'imap_smtp') {
-        const adapterRes = await mailboxAdapters[provider]!.sync(
+    } else if (rawMessages.length === 0 && (provider === 'gmail' || provider === 'm365')) {
+      let resolvedToken: string | undefined;
+      try {
+        resolvedToken =
+          opts.explicitAccessToken?.trim() ||
+          (mailbox.connect_binding_ref
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref), {
+                requiredOperation: 'sync',
+              })
+            : undefined);
+      } catch (err) {
+        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox token resolution failed', err);
+        throw err;
+      }
+      const hasCustomAdapter = isCustomNonBuiltinMailboxAdapter(provider, cfg.mailboxAdapters?.[provider]);
+      if (!hasCustomAdapter && !resolvedToken) {
+        return failSyncCredentialsUnavailable('Unable to resolve OAuth or Connect access token');
+      }
+      const adapter = mailboxAdapters[provider];
+      if (!adapter) {
+        return failSyncCredentialsUnavailable(`No mailbox adapter configured for provider '${provider}'`);
+      }
+      try {
+        const adapterRes = await adapter.sync(
           (mailbox.cursor_json as Record<string, unknown>) ?? {},
           { accessToken: resolvedToken, privacyTier: tier },
         );
         rawMessages = adapterRes.messages.map((m) => ({
           externalMessageId: m.externalMessageId,
           threadId: m.threadId ?? null,
+          rfcMessageId: m.rfcMessageId ?? null,
+          inReplyTo: m.inReplyTo ?? null,
+          ...(m.listUnsubscribe ? { listUnsubscribe: m.listUnsubscribe } : {}),
           direction: m.direction,
           fromEmail: m.fromEmail,
           toEmails: m.toEmails,
           subject: m.subject,
           bodyText: m.bodyText ?? null,
+          ...(m.bodyAvailable !== undefined ? { bodyAvailable: m.bodyAvailable } : {}),
+          ...(m.bodyOmittedByPrivacyTier !== undefined
+            ? { bodyOmittedByPrivacyTier: m.bodyOmittedByPrivacyTier }
+            : {}),
           occurredAt: m.occurredAt,
         }));
         nextCursor = adapterRes.nextCursor;
+        adapterSynced = true;
+      } catch (err) {
+        if (err instanceof MailPolicyError && err.code === 'MISSING_CONNECT_TOKEN') {
+          return failSyncCredentialsUnavailable(err.message);
+        }
+        await persistDegradedSyncHealth(err instanceof Error ? err.message : 'Mailbox sync failed', err);
+        throw err;
+      }
+    } else if (rawMessages.length === 0) {
+      return failSyncCredentialsUnavailable(`Unsupported mailbox provider '${rawProvider || provider}'`);
+    }
+
+    if (nextCursor) {
+      const candidate: Record<string, unknown> = { ...nextCursor };
+      delete candidate.reconsentRequired;
+      delete candidate.missingScopes;
+      const nowIso = new Date().toISOString();
+      if (
+        adapterSynced &&
+        (provider !== 'gmail' || prevCursor.reconsentRequired === true) &&
+        prevCursor.syncHealth === 'degraded' &&
+        candidate.syncHealth === 'degraded' &&
+        candidate.lastSyncError === prevCursor.lastSyncError &&
+        assessMailboxSyncHealth({ ...candidate, syncHealth: 'healthy' }).healthy
+      ) {
+        delete candidate.lastSyncError;
+        candidate.syncHealth = 'healthy';
+        candidate.lastSyncAttemptAt = nowIso;
+        candidate.lastSyncedAt = nowIso;
+        candidate.lastHealthySyncAt = nowIso;
+        nextCursor = candidate;
+      } else if (assessMailboxSyncHealth(candidate).healthy) {
+        delete candidate.lastSyncError;
+        if (adapterSynced) {
+          const hasNewHealthyTs =
+            typeof candidate.lastHealthySyncAt === 'string' &&
+            candidate.lastHealthySyncAt.trim().length > 0 &&
+            candidate.lastHealthySyncAt !== prevCursor.lastHealthySyncAt;
+          const hasNewSyncedTs =
+            typeof candidate.lastSyncedAt === 'string' &&
+            candidate.lastSyncedAt.trim().length > 0 &&
+            candidate.lastSyncedAt !== prevCursor.lastSyncedAt;
+          candidate.syncHealth = 'healthy';
+          candidate.lastSyncAttemptAt =
+            typeof candidate.lastSyncAttemptAt === 'string' &&
+            candidate.lastSyncAttemptAt.trim().length > 0 &&
+            candidate.lastSyncAttemptAt !== prevCursor.lastSyncAttemptAt
+              ? candidate.lastSyncAttemptAt
+              : nowIso;
+          candidate.lastSyncedAt = hasNewSyncedTs ? candidate.lastSyncedAt : nowIso;
+          candidate.lastHealthySyncAt = hasNewHealthyTs ? candidate.lastHealthySyncAt : nowIso;
+        }
+        nextCursor = candidate;
       }
     }
 
     const redacted = rawMessages.map((m) => prepareMailboxMessage(m, tier));
     const { inbound, ...result } = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
+    const effectiveCursor = nextCursor ?? mailbox.cursor_json;
+    const syncHealth = assessMailboxSyncHealth(effectiveCursor);
 
     const inboundClassifications: Array<Record<string, unknown>> = [];
     let ordinary = 0;
     for (const msg of rawMessages) {
       const event = inbound.get(msg.externalMessageId);
-      if (!event || msg.direction !== 'inbound' || !(msg.bodyText || msg.subject)) continue;
+      if (!event || msg.direction !== 'inbound' || (!(msg.bodyText || msg.subject) && !event.metadataReviewRequired)) continue;
       inbound.delete(msg.externalMessageId);
       // Bound model requests without dropping replies after the sync cursor advances.
       const deterministicOnly = !event.withdrawal && ++ordinary > 10;
@@ -1025,7 +1400,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
     }
 
-    return { ok: true, privacy_tier: tier, ...result, inbound_classifications: inboundClassifications };
+    const optOutBodyDetectionAvailable = tier === 'full_content';
+    return {
+      ok: true,
+      privacy_tier: tier,
+      optOutBodyDetectionAvailable,
+      opt_out_body_detection_available: optOutBodyDetectionAvailable,
+      sync_health: syncHealth.syncHealth,
+      has_pending_pages: syncHealth.hasPendingPages,
+      ...result,
+      inbound_classifications: inboundClassifications,
+    };
   };
   const ledgerDryRun: LedgerDryRunFn | undefined = effectiveLedger?.dryRun
     ? (input) => effectiveLedger.dryRun!(input)
@@ -1196,26 +1581,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mcpRepo.findDuplicateCandidates(ctx, objectSlug, opts),
     listInboxThreads: async (
       ctx: ActorContext,
-      opts?: { limit?: number; status?: string; assignee?: string },
+      opts?: { limit?: number; cursor?: string | null; status?: string; assignee?: string },
     ) => {
+      const normalizedAssignee =
+        opts?.assignee === 'unassigned'
+          ? '__unassigned__'
+          : opts?.assignee === 'mine'
+            ? ctx.actorId
+            : opts?.assignee;
       const [rawThreads, policy] = await Promise.all([
-        workspace.listInboxThreads(ctx, { limit: opts?.limit }),
+        workspace.listInboxThreads(ctx, {
+          limit: opts?.limit,
+          cursor: opts?.cursor,
+          status: opts?.status,
+          assignee: normalizedAssignee,
+        }),
         resolveActorPolicy(ctx),
       ]);
-      let enriched = filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
-      if (opts?.status && opts.status !== 'all') {
-        enriched = enriched.filter((t) => t.triage_state.status === opts.status);
-      }
-      if (opts?.assignee) {
-        if (opts.assignee === 'unassigned') {
-          enriched = enriched.filter((t) => !t.triage_state.assignee_actor_id);
-        } else if (opts.assignee === 'mine') {
-          enriched = enriched.filter((t) => t.triage_state.assignee_actor_id === ctx.actorId);
-        } else {
-          enriched = enriched.filter((t) => t.triage_state.assignee_actor_id === opts.assignee);
-        }
-      }
-      return enriched;
+      return filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
     },
     listEmailTemplates: async (ctx: ActorContext, category?: string) => {
       const all = await workspace.listEmailTemplates(ctx);
@@ -1423,6 +1806,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           steps: input.steps,
           stop_on_reply: typeof input.stop_on_reply === 'boolean' ? input.stop_on_reply : undefined,
           stop_on_deal_close: typeof input.stop_on_deal_close === 'boolean' ? input.stop_on_deal_close : undefined,
+          ab_enabled: typeof input.ab_enabled === 'boolean' ? input.ab_enabled : undefined,
         });
         return { template };
       }
@@ -1870,13 +2254,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
   ): Promise<AskRevenueContextSnapshot> => {
     const question = input.question.trim();
     const policy = await resolveActorPolicy(ctx);
+    const dealRule = getObjectRule(policy, 'deal');
+    const canReadDeals = dealRule.object_access.read;
+    const hideDealAmounts = dealRule.hidden_fields.includes('amount_cents');
+    const hideDealWeighted = hideDealAmounts || dealRule.hidden_fields.includes('probability_bps');
     const canReadFocused =
       Boolean(input.record_object_slug && input.record_id) &&
       getObjectRule(policy, input.record_object_slug!).object_access.read;
 
+    let dealQueryError: string | null = null;
+    let pipelineSummaryError: string | null = null;
+
     const [
       briefingRaw,
       dealsRes,
+      sqlPipelineSummary,
       peopleRes,
       companiesRes,
       threads,
@@ -1884,17 +2276,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecastRaw,
       raw360Focused,
     ] = await Promise.all([
-      cfg.repo.getTodayBriefing(ctx).catch(() => null),
-      cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
-      listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
-      revenue.getQuarterlyForecast(ctx).catch(() => null),
-      canReadFocused
-        ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
-        : Promise.resolve(null),
-    ]);
+        cfg.repo.getTodayBriefing(ctx).catch(() => null),
+        canReadDeals
+          ? cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch((err: unknown) => {
+              dealQueryError = err instanceof Error ? err.message : 'Deal query failed';
+              return null;
+            })
+          : Promise.resolve({ rows: [] as Array<Record<string, unknown>>, nextCursor: null as string | null }),
+        canReadDeals && typeof cfg.repo.pool?.connect === 'function'
+          ? revenue
+              .getAuthoritativePipelineSummary(ctx, {
+                rowScope: dealRule.row_scope,
+                actorId: ctx.actorId,
+                teamIds: ctx.teamIds ?? [],
+                status: 'open',
+                hideAmounts: hideDealAmounts,
+                hideWeighted: hideDealWeighted,
+              })
+              .catch((err: unknown) => {
+                pipelineSummaryError = err instanceof Error ? err.message : 'Pipeline summary query failed';
+                return null;
+              })
+          : Promise.resolve(null),
+        cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+        cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+        mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
+        listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
+        revenue.getQuarterlyForecast(ctx).catch(() => null),
+        canReadFocused
+          ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
     const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
       const rule = getObjectRule(policy, slug);
@@ -1903,6 +2315,46 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .filter((row) => matchesRowScope(row, policy, slug, ctx.actorId, ctx.teamIds ?? []))
         .map((row) => applyReadFieldMask(row, policy, slug));
     };
+
+    const filteredDeals = dealsRes ? filterRowsByPolicy('deal', dealsRes.rows) : [];
+    const dealsTruncated = Boolean(dealsRes?.nextCursor);
+    const dealRetrievalFailed = Boolean(canReadDeals && (dealQueryError || pipelineSummaryError));
+
+    let pipelineSummary = sqlPipelineSummary;
+    if (pipelineSummary && !dealRetrievalFailed) {
+      const hideTitle = dealRule.hidden_fields.includes('title');
+      pipelineSummary = {
+        ...pipelineSummary,
+        completeness: {
+          ...pipelineSummary.completeness,
+          sampled_records: filteredDeals.length,
+        },
+        byCurrency: hideTitle
+          ? pipelineSummary.byCurrency.map((c) => ({ ...c, max_deal_title: null }))
+          : pipelineSummary.byCurrency,
+        topDeals: pipelineSummary.topDeals.map((d) => {
+          const masked = applyReadFieldMask(d as unknown as Record<string, unknown>, policy, 'deal');
+          return {
+            ...d,
+            title: typeof masked.title === 'string' ? masked.title : 'Deal',
+            amount_cents: typeof masked.amount_cents === 'number' ? masked.amount_cents : null,
+            probability_bps: typeof masked.probability_bps === 'number' ? masked.probability_bps : null,
+            owner_id: typeof masked.owner_id === 'string' ? masked.owner_id : null,
+          };
+        }),
+      };
+    } else if (!dealRetrievalFailed) {
+      pipelineSummary = computePipelineSummaryFromDeals(filteredDeals, {
+        rowScope: dealRule.row_scope,
+        status: 'open',
+        nextCursor: dealsRes?.nextCursor ?? null,
+        sampledRecords: filteredDeals.length,
+        hideAmounts: hideDealAmounts,
+        hideWeighted: hideDealWeighted,
+      });
+    } else {
+      pipelineSummary = null;
+    }
 
     const briefing = briefingRaw
       ? filterAndMaskTodayBriefing(briefingRaw as Parameters<typeof filterAndMaskTodayBriefing>[0], policy, ctx.actorId, ctx.teamIds ?? [])
@@ -1939,7 +2391,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
     }
 
-    const dealRule = getObjectRule(policy, 'deal');
     const forecastSummary =
       dealRule.object_access.read && dealRule.row_scope === 'all' && forecastRaw
         ? (forecastRaw as unknown as Record<string, unknown>)
@@ -1947,7 +2398,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     void question;
     return {
-      deals: filterRowsByPolicy('deal', dealsRes.rows),
+      deals: filteredDeals,
       rottingDeals: (briefing?.rottingDeals ?? []) as Array<Record<string, unknown>>,
       pendingQuotes: (briefing?.pendingQuotes ?? []) as Array<Record<string, unknown>>,
       openTasks: (briefing?.openTasks ?? []) as Array<Record<string, unknown>>,
@@ -1956,12 +2407,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       inboxThreads: threads as Array<Record<string, unknown>>,
       activeCadences: cadences.filter((c) => String(c.status) === 'active' || String(c.status) === 'paused'),
       recentActivities: (briefing?.recentActivities ?? []) as Array<Record<string, unknown>>,
+      pipelineSummary,
+      dealsTruncated: Boolean(!pipelineSummary?.completeness.authoritative && dealsTruncated),
+      dataUnavailable: dealRetrievalFailed
+        ? { deals: 'Unable to calculate pipeline totals because deal data could not be retrieved.' }
+        : null,
       forecastSummary,
       focusedRecord,
     };
   };
 
-  const appPublicUrlForMcp = (process.env.CRM_APP_PUBLIC_URL ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  const appPublicUrlForMcp = appBaseUrl;
   Object.assign(mcpRuntime, {
     askV2: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['askV2']>>[1]) => {
       const startedAt = performance.now();
@@ -2217,7 +2673,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (input.action === 'get') return { policy: await v24.getEnrichmentPolicy(ctx) };
       return { policy: await v24.upsertEnrichmentPolicy(ctx, input.policy) };
     },
-    enrichBatch: async (ctx: ActorContext, objectSlug: string, input: { record_ids: string[]; apply_fields: boolean }) => {
+    enrichBatch: async (
+      ctx: ActorContext,
+      objectSlug: string,
+      input: { record_ids: string[]; apply_fields: boolean; overwrite?: boolean },
+    ) => {
       const policy = await resolveActorPolicy(ctx);
       assertObjectAccess(policy, objectSlug, input.apply_fields ? 'update' : 'read');
       if (getObjectRule(policy, objectSlug).row_scope !== 'all') {
@@ -2232,7 +2692,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
           }
         }
       }
-      return runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, { applyFields: input.apply_fields });
+      return runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, {
+        applyFields: input.apply_fields,
+        overwrite: input.overwrite,
+      });
     },
     getRelationships: async (ctx: ActorContext, input: { object_slug?: 'company' | 'person'; record_id?: string; limit?: number }) => {
       const policy = await resolveActorPolicy(ctx);
@@ -2342,34 +2805,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!question) {
       throw new CrmDomainError(422, 'INVALID_REQUEST', 'question is required');
     }
-    const policy = await resolveActorPolicy(ctx);
     const prefCandidates = extractUserPreferenceCandidates(question);
-    const canReadFocused =
-      Boolean(input.record_object_slug && input.record_id) &&
-      getObjectRule(policy, input.record_object_slug!).object_access.read;
 
-    const [
-      briefingRaw,
-      dealsRes,
-      peopleRes,
-      companiesRes,
-      threads,
-      cadences,
-      forecastRaw,
-      raw360Focused,
-      kbPacket,
-      userMemories,
-    ] = await Promise.all([
-      cfg.repo.getTodayBriefing(ctx).catch(() => null),
-      cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
-      mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
-      listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
-      revenue.getQuarterlyForecast(ctx).catch(() => null),
-      canReadFocused
-        ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
-        : Promise.resolve(null),
+    const [snapshot, kbPacket, userMemories] = await Promise.all([
+      buildAskSnapshotForActor(ctx, input),
       kbBridge.getContextPacket(ctx, question, { limit: 4 }).catch(() => null),
       (async () => {
         if (prefCandidates.length > 0) {
@@ -2380,69 +2819,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return v23.listUserMemories(ctx).catch(() => []);
       })(),
     ]);
-
-    const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
-      const rule = getObjectRule(policy, slug);
-      if (!rule.object_access.read) return [];
-      return rows
-        .filter((row) => matchesRowScope(row, policy, slug, ctx.actorId, ctx.teamIds ?? []))
-        .map((row) => applyReadFieldMask(row, policy, slug));
-    };
-
-    const briefing = briefingRaw
-      ? filterAndMaskTodayBriefing(briefingRaw as Parameters<typeof filterAndMaskTodayBriefing>[0], policy, ctx.actorId, ctx.teamIds ?? [])
-      : null;
-
-    let focusedRecord: AskRevenueContextSnapshot['focusedRecord'] = null;
-    if (raw360Focused && input.record_object_slug && input.record_id) {
-      try {
-        const masked360 = filterAndMaskRecordContext(
-          raw360Focused as Parameters<typeof filterAndMaskRecordContext>[0],
-          input.record_object_slug,
-          policy,
-          ctx.actorId,
-          ctx.teamIds ?? [],
-        );
-        const rec = masked360.record as Record<string, unknown>;
-        const title =
-          String(
-            rec.title ??
-              rec.name ??
-              (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || rec.primary_email_norm || input.record_id),
-          );
-        focusedRecord = {
-          object_slug: input.record_object_slug,
-          id: String(rec.id ?? input.record_id),
-          title,
-          record: rec,
-          activities: masked360.activities as Array<Record<string, unknown>>,
-          tasks: masked360.tasks as Array<Record<string, unknown>>,
-          related: masked360.related as Record<string, unknown>,
-        };
-      } catch {
-        focusedRecord = null;
-      }
-    }
-
-    const dealRule = getObjectRule(policy, 'deal');
-    const forecastSummary =
-      dealRule.object_access.read && dealRule.row_scope === 'all' && forecastRaw
-        ? (forecastRaw as unknown as Record<string, unknown>)
-        : null;
-
-    const snapshot: AskRevenueContextSnapshot = {
-      deals: filterRowsByPolicy('deal', dealsRes.rows),
-      rottingDeals: (briefing?.rottingDeals ?? []) as Array<Record<string, unknown>>,
-      pendingQuotes: (briefing?.pendingQuotes ?? []) as Array<Record<string, unknown>>,
-      openTasks: (briefing?.openTasks ?? []) as Array<Record<string, unknown>>,
-      people: filterRowsByPolicy('person', peopleRes.rows),
-      companies: filterRowsByPolicy('company', companiesRes.rows),
-      inboxThreads: threads as Array<Record<string, unknown>>,
-      activeCadences: cadences.filter((c) => String(c.status) === 'active' || String(c.status) === 'paused'),
-      recentActivities: (briefing?.recentActivities ?? []) as Array<Record<string, unknown>>,
-      forecastSummary,
-      focusedRecord,
-    };
 
     const askResult = await askRevenueAgent(
       cfg.ai,
@@ -2479,6 +2855,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       kb_sources: (kbPacket?.sources ?? []).map((s) => ({ title: s.title, path: s.ref })),
       user_memories_applied: userMemories.length,
       created_at: saved.created_at,
+      ...(askResult.data_unavailable ? { data_unavailable: true } : {}),
+      ...(askResult.pipeline_summary ? { pipeline_summary: askResult.pipeline_summary } : {}),
     };
   };
 
@@ -2784,9 +3162,42 @@ export function createCrmApp(cfg: CrmApiConfig) {
   };
 
   const assertThreadReadable = async (ctx: ActorContext, rawThreadKey: string) => {
-    const parsed = normalizeThreadKey(rawThreadKey);
-    if (!parsed) {
-      throw new CrmDomainError(422, 'INVALID_THREAD_KEY', "threadKey must be formatted as '<object_slug>:<record_uuid>'");
+    const recordParsed = normalizeThreadKey(rawThreadKey);
+    let parsed: { threadKey: string; objectSlug: string; recordId: string };
+    if (recordParsed) {
+      parsed = recordParsed;
+    } else {
+      const mbParsed = parseMailboxThreadKey(rawThreadKey);
+      if (!mbParsed) {
+        throw new CrmDomainError(
+          422,
+          'INVALID_THREAD_KEY',
+          "threadKey must be formatted as '<object_slug>:<record_uuid>' or 'mailbox:<mailbox_uuid>:thread:<provider_thread_id>'",
+        );
+      }
+      const res = await withOrgReadQuery<{
+        object_slug: string | null;
+        record_id: string | null;
+        person_id: string | null;
+        company_id: string | null;
+      }>(
+        cfg.repo.pool,
+        ctx.orgId,
+        `SELECT a.object_slug, a.record_id, e.person_id, e.company_id
+         FROM public.crm_mailbox_sync_events e
+         LEFT JOIN public.crm_activities a ON a.id = e.activity_id
+         WHERE e.mailbox_id = $1::uuid AND e.provider_thread_id = $2
+         ORDER BY e.occurred_at DESC, e.id DESC
+         LIMIT 1`,
+        [mbParsed.mailboxId, mbParsed.providerThreadId],
+      );
+      const row = res.rows[0];
+      const objectSlug = row?.object_slug ?? (row?.person_id ? 'person' : row?.company_id ? 'company' : null);
+      const recordId = row?.record_id ?? row?.person_id ?? row?.company_id ?? null;
+      if (!objectSlug || !recordId) {
+        throw new CrmDomainError(404, 'THREAD_NOT_FOUND', `Inbox thread '${mbParsed.threadKey}' not found`);
+      }
+      parsed = { threadKey: mbParsed.threadKey, objectSlug, recordId };
     }
     const policy = await resolveActorPolicy(ctx);
     assertObjectAccess(policy, parsed.objectSlug, 'read');
@@ -2950,6 +3361,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
         err.status as 400 | 403 | 404 | 409 | 422 | 429 | 502 | 503,
       );
     }
+    if (err instanceof CsvMalformedError) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        },
+        422,
+      );
+    }
     if (err instanceof RbacDeniedError) {
       return c.json(
         {
@@ -3055,7 +3479,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       paths?: Record<string, Record<string, { summary?: string; tags?: string[] }>>;
     };
     const openapi = JSON.stringify(specObj);
-    const card = JSON.stringify(buildAgentCard(origin));
+    const card = JSON.stringify(buildAgentCard(origin, cfg.appBaseUrl));
     const llms = buildLlmsTxt(origin);
     const llmsFull = buildLlmsFullTxt(origin, CRM_MCP_TOOLS, specObj.paths ?? {});
     const tag = (body: string) => `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
@@ -3121,7 +3545,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/llms-full.txt', (c) =>
     sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llmsFull', 'text/markdown; charset=utf-8'),
   );
-  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
+  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json', cfg.appBaseUrl);
   const sendDocsHtml = () =>
     new Response(docsHtml, {
       status: 200,
@@ -3314,6 +3738,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p.startsWith('/v1/admin') ||
         p.startsWith('/v1/scim/') ||
         p.startsWith('/v1/warrants') ||
+        p === '/v1/ops' ||
+        p.startsWith('/v1/ops/') ||
         p.startsWith('/v1/auth/standalone/users') ||
         p === '/v1/config' ||
         p.startsWith('/v1/config/');
@@ -3376,7 +3802,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           | { method?: unknown; params?: { name?: unknown } }
           | null;
         const rpcMethod = typeof rpcBody?.method === 'string' ? rpcBody.method : '';
-        if (MCP_READ_ONLY_RPC_METHODS.has(rpcMethod)) {
+        if (MCP_READ_ONLY_RPC_METHODS.has(rpcMethod) || rpcMethod.startsWith('notifications/')) {
           chargesMutationBudget = false;
         } else if (rpcMethod === 'tools/call') {
           const toolName = typeof rpcBody?.params?.name === 'string' ? rpcBody.params.name : '';
@@ -3386,45 +3812,95 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
       }
 
-      // Per-agent hourly mutation budget guard + live observability headers
-      const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
-      const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
-      let ab = agentMutationBuckets.get(bucketKey);
-      if (!ab || ab.windowStart !== hourStart) {
-        if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
-          const oldest = agentMutationBuckets.keys().next().value;
-          if (oldest !== undefined) agentMutationBuckets.delete(oldest);
-        }
-        ab = { windowStart: hourStart, count: 0 };
-        agentMutationBuckets.set(bucketKey, ab);
-      }
-      if (chargesMutationBudget) {
-        if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+      // Per-agent hourly mutation budget guard + live observability headers.
+      // Uses atomic PostgreSQL counters across API processes/restarts when PG is active,
+      // with an in-memory fallback only for unit/fixture repos without a Postgres pool.
+      if (hasLivePostgresPool) {
+        if (chargesMutationBudget) {
+          const budget = await consumeAgentMutationBudget(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              principalId: actor.agentPrincipal.id,
+              maxPerHour: actor.agentPrincipal.maxMutationsPerHour,
+            },
+          );
           c.header('X-Agent-Slug', actor.agentPrincipal.slug);
           c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
-          c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
-          c.header('X-Agent-Mutations-Remaining', '0');
-          return c.json(
-            {
-              ok: false,
-              error: {
-                code: 'AGENT_BUDGET_EXCEEDED',
-                message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
-                remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
+          c.header('X-Agent-Mutations-Limit', String(budget.limit));
+          c.header('X-Agent-Mutations-Remaining', String(budget.remaining));
+          c.header('X-Agent-Mutations-Reset', budget.resetAt);
+          if (!budget.allowed) {
+            return c.json(
+              {
+                ok: false,
+                error: {
+                  code: 'AGENT_BUDGET_EXCEEDED',
+                  message: `Agent '${actor.agentPrincipal.slug}' exceeded ${budget.limit} mutations/hour`,
+                  details: { reset_at: budget.resetAt },
+                  remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
+                },
               },
+              429,
+            );
+          }
+        } else {
+          const usage = await getAgentMutationBudgetUsage(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              principalId: actor.agentPrincipal.id,
+              maxPerHour: actor.agentPrincipal.maxMutationsPerHour,
             },
-            429,
           );
+          c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+          c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+          c.header('X-Agent-Mutations-Limit', String(usage.limit));
+          c.header('X-Agent-Mutations-Remaining', String(usage.remaining));
+          c.header('X-Agent-Mutations-Reset', usage.resetAt);
         }
-        ab.count += 1;
+      } else if (agentMutationBuckets) {
+        const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
+        const resetAt = new Date(hourStart + AGENT_HOUR_MS).toISOString();
+        const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
+        let ab = agentMutationBuckets.get(bucketKey);
+        if (!ab || ab.windowStart !== hourStart) {
+          if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+            const oldest = agentMutationBuckets.keys().next().value;
+            if (oldest !== undefined) agentMutationBuckets.delete(oldest);
+          }
+          ab = { windowStart: hourStart, count: 0 };
+          agentMutationBuckets.set(bucketKey, ab);
+        }
+        if (chargesMutationBudget) {
+          if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+            c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+            c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+            c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
+            c.header('X-Agent-Mutations-Remaining', '0');
+            c.header('X-Agent-Mutations-Reset', resetAt);
+            return c.json(
+              {
+                ok: false,
+                error: {
+                  code: 'AGENT_BUDGET_EXCEEDED',
+                  message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
+                  details: { reset_at: resetAt },
+                  remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
+                },
+              },
+              429,
+            );
+          }
+          ab.count += 1;
+        }
+        c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+        c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+        c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
+        c.header(
+          'X-Agent-Mutations-Remaining',
+          String(Math.max(0, actor.agentPrincipal.maxMutationsPerHour - ab.count)),
+        );
+        c.header('X-Agent-Mutations-Reset', resetAt);
       }
-      c.header('X-Agent-Slug', actor.agentPrincipal.slug);
-      c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
-      c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
-      c.header(
-        'X-Agent-Mutations-Remaining',
-        String(Math.max(0, actor.agentPrincipal.maxMutationsPerHour - ab.count)),
-      );
     }
 
     // Per-org O(1) bounded two-window sliding rate limit (60s window backed by cached crm_org_quotas.api_rpm_limit)
@@ -3485,11 +3961,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const actorScope = buildRestIdempotencyActorScope(actor.actorId, c.req.method, c.req.path);
 
       if (restIdempotency) {
+        const reconcileStaleClaim = resolveCriticalRouteStaleClaimReconciler(c.req.method, c.req.path, {
+          actorId: actor.actorId,
+          rawBody,
+        });
         const claimResult = await restIdempotency.claim(actor.orgId, {
           actorScope,
           idempotencyKey: idemKey,
           requestDigestSha256: requestDigest,
           ttlMs: IDEMPOTENCY_TTL_MS,
+          staleInProgressMs: idempotencyStaleInProgressMs,
+          ...(reconcileStaleClaim ? { reconcileStaleClaim } : {}),
         });
 
         if (claimResult.kind === 'conflict') {
@@ -3520,6 +4002,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
           );
         }
 
+        if (claimResult.kind === 'receipt_uncertain') {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'IDEMPOTENCY_RECEIPT_UNCERTAIN',
+                message:
+                  'A prior request with this Idempotency-Key may have committed, but its durable receipt could not be saved. Reconcile the target resource before retrying with a fresh Idempotency-Key.',
+                details: {
+                  idempotency_key: idemKey,
+                  prior_status: claimResult.statusCode,
+                  reconciliation_required: true,
+                  ...(claimResult.details ?? {}),
+                },
+                remediation: buildErrorRemediation('IDEMPOTENCY_RECEIPT_UNCERTAIN'),
+              },
+            },
+            409,
+          );
+        }
+
+        if (claimResult.kind === 'reconciled') {
+          return buildIdempotentReplayResponse(
+            claimResult.statusCode,
+            claimResult.contentType,
+            claimResult.responseBody,
+            idemKey,
+            { reconciled: true },
+          );
+        }
+
         if (claimResult.kind === 'replay') {
           return buildIdempotentReplayResponse(
             claimResult.statusCode,
@@ -3529,45 +4042,154 @@ export function createCrmApp(cfg: CrmApiConfig) {
           );
         }
 
+        let activeClaimToken = claimResult.claimToken;
+        let leaseTouchInFlight: Promise<void> | null = null;
+        let settlingLease = false;
+        let completedInTx = false;
+        const leaseHeartbeat = setInterval(() => {
+          if (settlingLease || leaseTouchInFlight) return;
+          leaseTouchInFlight = restIdempotency
+            .touchLease(actor.orgId, {
+              actorScope,
+              idempotencyKey: idemKey,
+              requestDigestSha256: requestDigest,
+              claimToken: activeClaimToken,
+              ttlMs: IDEMPOTENCY_TTL_MS,
+            })
+            .then((refreshedToken) => {
+              if (refreshedToken) {
+                activeClaimToken = refreshedToken;
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              leaseTouchInFlight = null;
+            });
+        }, idempotencyHeartbeatMs);
+        leaseHeartbeat.unref?.();
+
+        const stopLeaseHeartbeat = async (): Promise<void> => {
+          settlingLease = true;
+          clearInterval(leaseHeartbeat);
+          if (leaseTouchInFlight) {
+            await leaseTouchInFlight;
+          }
+        };
+
+        c.set('restIdempotency', {
+          idempotencyKey: idemKey,
+          actorScope,
+          requestDigestSha256: requestDigest,
+          ttlMs: IDEMPOTENCY_TTL_MS,
+          getClaimToken: () => activeClaimToken,
+          pauseHeartbeat: async () => {
+            await stopLeaseHeartbeat();
+            return activeClaimToken;
+          },
+          markCompletedInTx: () => {
+            completedInTx = true;
+          },
+          isCompletedInTx: () => completedInTx,
+        });
+
         let completed = false;
         let shouldRelease = true;
         try {
           await runWithLocalLedgerActor(actor, () => next());
-          const status = c.res.status;
-          const captured = await captureCacheableIdempotentResponse(c.res);
-          if (captured) {
+          await stopLeaseHeartbeat();
+          if (completedInTx) {
+            completed = true;
+            shouldRelease = false;
             try {
-              completed = await restIdempotency.complete(actor.orgId, {
-                actorScope,
-                idempotencyKey: idemKey,
-                requestDigestSha256: requestDigest,
-                claimToken: claimResult.claimToken,
-                statusCode: status,
-                contentType: captured.contentType,
-                responseBody: captured.responseBody,
-                ttlMs: IDEMPOTENCY_TTL_MS,
-              });
-              shouldRelease = false;
+              c.header('X-Idempotency-Key', idemKey);
             } catch {
-              completed = false;
-              shouldRelease = true;
+              // Ignore if downstream returned an immutable Response header map
             }
-            if (completed) {
-              try {
-                c.header('X-Idempotency-Key', idemKey);
-              } catch {
-                // Ignore if downstream returned an immutable Response header map
+          } else {
+            const status = c.res.status;
+            if (isCacheableIdempotentStatus(status)) {
+              const isSuccess2xx = status >= 200 && status < 300;
+              const compactBody = buildCompactUncachedReceiptBody(status);
+              const tryCompactComplete = async (): Promise<boolean> => {
+                try {
+                  return await restIdempotency.complete(actor.orgId, {
+                    actorScope,
+                    idempotencyKey: idemKey,
+                    requestDigestSha256: requestDigest,
+                    claimToken: activeClaimToken,
+                    statusCode: status,
+                    contentType: IDEMPOTENCY_UNCACHED_CONTENT_TYPE,
+                    responseBody: compactBody,
+                    ttlMs: IDEMPOTENCY_TTL_MS,
+                  });
+                } catch {
+                  return false;
+                }
+              };
+              const tryMarkReceiptUncertain = async (): Promise<void> => {
+                try {
+                  await restIdempotency.markReceiptUncertain(actor.orgId, {
+                    actorScope,
+                    idempotencyKey: idemKey,
+                    requestDigestSha256: requestDigest,
+                    claimToken: activeClaimToken,
+                    statusCode: status,
+                  });
+                } catch {
+                  // Keep claim row unreleased even if PostgreSQL is temporarily unreachable.
+                }
+              };
+
+              const captured = await captureCacheableIdempotentResponse(c.res);
+              if (captured) {
+                try {
+                  completed = await restIdempotency.complete(actor.orgId, {
+                    actorScope,
+                    idempotencyKey: idemKey,
+                    requestDigestSha256: requestDigest,
+                    claimToken: activeClaimToken,
+                    statusCode: status,
+                    contentType: captured.contentType,
+                    responseBody: captured.responseBody,
+                    ttlMs: IDEMPOTENCY_TTL_MS,
+                  });
+                  if (!completed && isSuccess2xx) {
+                    await tryMarkReceiptUncertain();
+                  }
+                  shouldRelease = false;
+                } catch {
+                  completed = await tryCompactComplete();
+                  if (!completed && isSuccess2xx) {
+                    await tryMarkReceiptUncertain();
+                  }
+                  shouldRelease = !completed && !isSuccess2xx;
+                }
+              } else {
+                completed = await tryCompactComplete();
+                if (!completed && isSuccess2xx) {
+                  await tryMarkReceiptUncertain();
+                }
+                shouldRelease = !completed && !isSuccess2xx;
+              }
+
+              if (completed) {
+                try {
+                  c.header('X-Idempotency-Key', idemKey);
+                } catch {
+                  // Ignore if downstream returned an immutable Response header map
+                }
               }
             }
           }
         } finally {
-          if (shouldRelease) {
+          await stopLeaseHeartbeat();
+          if (shouldRelease && !completedInTx) {
             await restIdempotency
               .release(actor.orgId, {
                 actorScope,
                 idempotencyKey: idemKey,
                 requestDigestSha256: requestDigest,
-                claimToken: claimResult.claimToken,
+                claimToken: activeClaimToken,
               })
               .catch(() => {});
           }
@@ -3637,12 +4259,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       try {
         await runWithLocalLedgerActor(actor, () => next());
         const status = c.res.status;
-        const captured = await captureCacheableIdempotentResponse(c.res);
-        if (captured && idempotencyFallbackCache) {
+        if (isCacheableIdempotentStatus(status) && idempotencyFallbackCache) {
+          const captured = await captureCacheableIdempotentResponse(c.res);
+          const storedContentType = captured ? captured.contentType : IDEMPOTENCY_UNCACHED_CONTENT_TYPE;
+          const storedResponseText = captured
+            ? captured.responseBody
+            : buildCompactUncachedReceiptBody(status);
           settledValue = {
             status,
-            contentType: captured.contentType,
-            responseText: captured.responseBody,
+            contentType: storedContentType,
+            responseText: storedResponseText,
           };
           if (idempotencyFallbackCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
             const oldest = idempotencyFallbackCache.keys().next().value;
@@ -3651,8 +4277,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           idempotencyFallbackCache.set(cacheKey, {
             bodyHash: requestDigest,
             status,
-            contentType: captured.contentType,
-            responseText: captured.responseBody,
+            contentType: storedContentType,
+            responseText: storedResponseText,
             expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
           });
           try {
@@ -4470,6 +5096,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const quote = await cfg.repo.getQuote(actor, quoteId);
+    assertQuoteIssuable(quote);
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) {
       throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to approve & send quote');
@@ -4589,6 +5216,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const quoteId = c.req.param('quoteId');
     const body = (await c.req.json()) as { recipient_email?: string; warrant_token?: string };
     const quote = await cfg.repo.getQuote(actor, quoteId);
+    assertQuoteIssuable(quote);
     const recipient = body.recipient_email ?? (quote.recipient_email ? String(quote.recipient_email) : '');
     if (!recipient) throw new CrmDomainError(422, 'MISSING_RECIPIENT', 'recipient_email is required to issue quote');
 
@@ -4613,7 +5241,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'WARRANT_REQUIRED', 'Issuing a quote requires a verified Action Ledger warrant');
     }
 
-    const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, warrantToken);
+    const idemCtx = c.get('restIdempotency');
+    let completedIdemInTx = false;
+    const out = await executeGovernedQuoteSend(mcpRuntime, actor, quote, recipient, warrantToken, {
+      restIdempotencyKey: idemCtx?.idempotencyKey ?? null,
+      ...(idemCtx
+        ? {
+            onBeforeCommitTx: async (client, committedResponse) => {
+              const claimToken = await idemCtx.pauseHeartbeat();
+              completedIdemInTx = await completeRestIdempotencyKeyOnClient(client, actor.orgId, {
+                actorScope: idemCtx.actorScope,
+                idempotencyKey: idemCtx.idempotencyKey,
+                requestDigestSha256: idemCtx.requestDigestSha256,
+                claimToken,
+                statusCode: 200,
+                contentType: 'application/json; charset=utf-8',
+                responseBody: JSON.stringify({ ok: true, ...committedResponse }),
+                ttlMs: idemCtx.ttlMs,
+              });
+            },
+          }
+        : {}),
+    });
+    if (completedIdemInTx && idemCtx) {
+      idemCtx.markCompletedInTx();
+    }
     if (!out.simulated) {
       await events.emit(actor.orgId, 'crm_quote_issued', {
         quote_id: String(quote.id),
@@ -4914,12 +5566,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
     const parsed = csvBulkRequestSchema.parse(await c.req.json());
     const csv = parseCsvRecords(parsed.csv_text, parsed.object_slug, parsed.column_map);
+    if (csv.fatalError) {
+      throw new CrmDomainError(422, 'MALFORMED_CSV', csv.fatalError.message, csv.fatalError.details);
+    }
     if (parsed.dry_run) {
       const preview = await cfg.repo.previewCsvDedupe(actor, parsed.object_slug, parsed.unique_field, csv.rows);
-      return c.json({ ok: true, dryRun: true, headers: csv.headers, ...preview });
+      return c.json({ ok: true, dryRun: true, headers: csv.headers, warnings: csv.warnings, errors: csv.errors, ...preview });
+    }
+    if (csv.errors.length > 0) {
+      throw new CrmDomainError(422, 'INVALID_CSV_VALUE', csv.errors[0]!.message, {
+        errors: csv.errors,
+        warnings: csv.warnings,
+      });
     }
     const job = await cfg.repo.createBulkIngestJob(actor, parsed.object_slug, parsed.unique_field, csv.rows);
-    return c.json({ ok: true, dryRun: false, headers: csv.headers, job }, 201);
+    return c.json({ ok: true, dryRun: false, headers: csv.headers, warnings: csv.warnings, job }, 201);
   });
 
   app.post('/v1/routing/inbound', async (c) => {
@@ -5061,115 +5722,430 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json(out);
   });
 
-  app.post('/v1/mailboxes/:id/send', async (c) => {
-    const actor = c.get('actor');
-    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send mail');
-    const mailboxId = c.req.param('id');
-    const parsed = sendMailboxEmailRequestSchema.parse(await c.req.json());
-    const state = await phase2.getRecipientConsentAndDailyCount(actor, mailboxId, parsed.to_email);
+  const executeMailboxSendForActor = async (
+    actor: ActorContext,
+    mailboxId: string,
+    opts: {
+      toEmail: string;
+      subject: string;
+      text: string;
+      threadId?: string;
+      inReplyTo?: string;
+      references?: string[];
+      idempotencyKey: string;
+      explicitAccessToken?: string;
+      persistPendingClaim?: boolean;
+    },
+  ) => {
+    const state = await phase2.getRecipientConsentAndDailyCount(actor, mailboxId, opts.toEmail);
     const mailbox = state.mailbox;
+    const rawProvider = String(mailbox.provider ?? '');
+    const provider = normalizeRepMailboxProvider(rawProvider);
+    const mailboxStatus = String(mailbox.status ?? 'active');
+
+    if (mailboxStatus === 'revoked' || mailboxStatus === 'error') {
+      throw mailboxCredentialsUnavailableError(
+        'sending',
+        rawProvider || provider,
+        mailboxId,
+        `Mailbox status is '${mailboxStatus}'`,
+      );
+    }
 
     enforceRepSendPolicy({
       dailySentCount: state.dailySentCount,
       dailySendCap: Number(mailbox.daily_send_cap ?? 100),
       recipientConsentState: state.recipientConsentState,
-      mailboxStatus: String(mailbox.status ?? 'active'),
+      mailboxStatus,
     });
-
-    const provider = String(mailbox.provider) as RepMailboxProvider;
-    const idempotencyKey = parsed.idempotency_key ?? `l1_${mailboxId.slice(0, 8)}_${Date.now()}`;
-    let externalMessageId = `l1_sandbox_${idempotencyKey}`;
 
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
-    if (shadow?.enabled) {
-      if (mailboxAdapters[provider]) {
-        const sent = await mailboxAdapters[provider]!.send({
-          fromEmail: String(mailbox.email_address),
-          toEmail: parsed.to_email,
-          subject: parsed.subject,
-          text: parsed.text,
-          idempotencyKey,
-        });
-        externalMessageId = sent.externalMessageId;
-      } else {
-        const sunk = await dispatchCrmShadowWebhook(
-          shadow,
-          'mailbox_send',
-          {
+
+    const senderEmail = String(mailbox.email_address);
+    assertSafeHeaderValue(opts.subject, 'Subject');
+    assertSafeHeaderValue(opts.toEmail, 'To');
+    const safeThreadId =
+      opts.threadId !== undefined ? assertSafeHeaderValue(opts.threadId, 'Thread-Id').trim() || undefined : undefined;
+    const safeInReplyTo =
+      opts.inReplyTo !== undefined ? assertSafeHeaderValue(opts.inReplyTo, 'In-Reply-To').trim() || undefined : undefined;
+    const safeReferences = opts.references?.length
+      ? opts.references.map((ref) => assertSafeHeaderValue(ref, 'References').trim()).filter(Boolean)
+      : undefined;
+    const outboundInput = {
+      fromEmail: senderEmail,
+      toEmail: opts.toEmail,
+      subject: opts.subject,
+      text: opts.text,
+      ...(safeThreadId ? { threadId: safeThreadId } : {}),
+      ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+      ...(safeReferences?.length ? { references: safeReferences } : {}),
+      idempotencyKey: opts.idempotencyKey,
+    };
+
+    // Validate credentials and resolve transport BEFORE persisting the pre-send uncertain claim,
+    // so disconnected mailboxes fail closed with 503 and 0 sync events.
+    let resolvedOAuthToken: string | undefined;
+    let resolvedOAuthAdapter: RepMailboxAdapter | undefined;
+    let hasCustomOAuthAdapter = false;
+    let customImapAdapter: RepMailboxAdapter | undefined;
+
+    if (!shadow?.enabled) {
+      if (provider === 'imap_smtp') {
+        customImapAdapter = cfg.mailboxAdapters?.imap_smtp;
+        if (!(customImapAdapter && mailboxAdapters.imap_smtp) && !mailbox.connect_binding_ref) {
+          throw mailboxCredentialsUnavailableError(
+            'sending',
+            rawProvider || provider,
             mailboxId,
-            provider,
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          },
-          { idempotencyKey, fetch: cfg.shadowFetch },
-        );
-        if (!sunk.ok) {
-          throw new Error(sunk.error ?? 'CRM shadow mailbox send failed');
+            'Missing IMAP/SMTP credential binding',
+          );
         }
-        externalMessageId = sunk.receiptId;
-      }
-    } else if (provider === 'imap_smtp' && !cfg.mailboxAdapters?.imap_smtp && mailbox.connect_binding_ref) {
-      const sent = await sendViaSealedImapSmtp(
-        { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
-        {
-          orgId: actor.orgId,
-          bindingRef: String(mailbox.connect_binding_ref),
-          message: {
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          },
-        },
-      );
-      externalMessageId = sent.externalMessageId;
-    } else {
-      const resolvedAccessToken =
-        c.req.header('x-connect-access-token') ??
-        (mailbox.connect_binding_ref
-          ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
-          : undefined);
-      if (mailboxAdapters[provider] && (cfg.mailboxAdapters?.[provider] || resolvedAccessToken)) {
-        const sent = await mailboxAdapters[provider]!.send(
-          {
-            fromEmail: String(mailbox.email_address),
-            toEmail: parsed.to_email,
-            subject: parsed.subject,
-            text: parsed.text,
-            idempotencyKey,
-          },
-          { accessToken: resolvedAccessToken },
+      } else if (provider === 'gmail' || provider === 'm365') {
+        resolvedOAuthToken =
+          opts.explicitAccessToken?.trim() ||
+          (mailbox.connect_binding_ref
+            ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref), {
+                requiredOperation: 'send',
+              })
+            : undefined);
+        const customAdapter = cfg.mailboxAdapters?.[provider];
+        hasCustomOAuthAdapter = isCustomNonBuiltinMailboxAdapter(provider, customAdapter);
+        if (!hasCustomOAuthAdapter && !resolvedOAuthToken) {
+          throw mailboxCredentialsUnavailableError(
+            'sending',
+            rawProvider || provider,
+            mailboxId,
+            'Unable to resolve OAuth or Connect access token',
+          );
+        }
+        resolvedOAuthAdapter = mailboxAdapters[provider];
+        if (!resolvedOAuthAdapter) {
+          throw mailboxCredentialsUnavailableError(
+            'sending',
+            rawProvider || provider,
+            mailboxId,
+            `No mailbox adapter configured for provider '${provider}'`,
+          );
+        }
+      } else {
+        throw mailboxCredentialsUnavailableError(
+          'sending',
+          rawProvider || provider,
+          mailboxId,
+          `Unsupported mailbox provider '${rawProvider || provider}'`,
         );
-        externalMessageId = sent.externalMessageId;
       }
     }
 
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const dailySendCap = Number(mailbox.daily_send_cap ?? 100);
+    const isSimulatedSend =
+      Boolean(shadow?.enabled) ||
+      (provider === 'imap_smtp' &&
+        Boolean(customImapAdapter) &&
+        (customImapAdapter as { simulated?: boolean }).simulated === true) ||
+      ((provider === 'gmail' || provider === 'm365') &&
+        hasCustomOAuthAdapter &&
+        (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true);
+
+    const attemptedAt = new Date().toISOString();
+    let reservedDailySendCount: number | null = null;
+    if (!isSimulatedSend && isLivePostgresPool(cfg.repo.pool)) {
+      const reserved = await reserveMailboxDailySendSlot(
+        { pool: cfg.repo.pool, orgId: actor.orgId },
+        { mailboxId, dailyCap: dailySendCap, now: new Date(attemptedAt) },
+      );
+      if (!reserved.allowed) {
+        throw new MailPolicyError(
+          'DAILY_SEND_CAP_REACHED',
+          `Mailbox daily send cap reached (${reserved.sendCount}/${reserved.dailyCap})`,
+        );
+      }
+      reservedDailySendCount = reserved.sendCount;
+    }
+
+    let pendingClaim: Awaited<ReturnType<CrmPhase2Repository['beginOutboundMailboxSend']>> | null = null;
+    if (opts.persistPendingClaim) {
+      try {
+        pendingClaim = await phase2.beginOutboundMailboxSend(actor, {
+          mailboxId,
+          idempotencyKey: opts.idempotencyKey,
+          toEmail: opts.toEmail,
+          provider,
+          privacyTier: tier,
+          occurredAt: attemptedAt,
+          threadId: safeThreadId ?? null,
+          inReplyTo: safeInReplyTo ?? null,
+          subjectMetadata: opts.subject,
+        });
+      } catch (claimErr) {
+        if (reservedDailySendCount !== null && isLivePostgresPool(cfg.repo.pool)) {
+          await releaseMailboxDailySendSlot(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            { mailboxId, now: new Date(attemptedAt) },
+          ).catch(() => {});
+        }
+        throw claimErr;
+      }
+    }
+
+    let externalMessageId: string;
+    let resolvedThreadId: string | null = safeThreadId ?? null;
+    let resolvedRfcMessageId: string | null = null;
+    let deliveryStatus: MailboxDeliveryStatus;
+    let simulatedFlag = false;
+
+    try {
+      if (shadow?.enabled) {
+        if (mailboxAdapters[provider]) {
+          const sent = await mailboxAdapters[provider]!.send(outboundInput);
+          externalMessageId = sent.externalMessageId;
+          resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          resolvedRfcMessageId = sent.rfcMessageId ?? null;
+        } else {
+          const sunk = await dispatchCrmShadowWebhook(
+            shadow,
+            'mailbox_send',
+            {
+              mailboxId,
+              provider,
+              fromEmail: senderEmail,
+              toEmail: opts.toEmail,
+              subject: opts.subject,
+              text: opts.text,
+              threadId: safeThreadId ?? null,
+              inReplyTo: safeInReplyTo ?? null,
+              ...(safeReferences?.length ? { references: safeReferences } : {}),
+              idempotencyKey: opts.idempotencyKey,
+            },
+            { idempotencyKey: opts.idempotencyKey, fetch: cfg.shadowFetch },
+          );
+          if (!sunk.ok) {
+            throw new CrmDomainError(502, 'MAILBOX_DELIVERY_FAILED', sunk.error ?? 'CRM shadow mailbox send failed');
+          }
+          externalMessageId = sunk.receiptId;
+        }
+        deliveryStatus = 'simulated';
+        simulatedFlag = true;
+      } else if (provider === 'imap_smtp') {
+        if (customImapAdapter && mailboxAdapters.imap_smtp) {
+          const sent = await mailboxAdapters.imap_smtp.send(outboundInput);
+          externalMessageId = sent.externalMessageId;
+          resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          resolvedRfcMessageId = sent.rfcMessageId ?? null;
+          simulatedFlag = (customImapAdapter as { simulated?: boolean }).simulated === true;
+          deliveryStatus = simulatedFlag ? 'simulated' : 'provider_accepted';
+        } else {
+          const sent = await sendViaSealedImapSmtp(
+            { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
+            {
+              orgId: actor.orgId,
+              bindingRef: String(mailbox.connect_binding_ref),
+              message: outboundInput,
+            },
+          );
+          externalMessageId = sent.externalMessageId;
+          resolvedThreadId = sent.threadId ?? resolvedThreadId;
+          resolvedRfcMessageId = sent.rfcMessageId ?? null;
+          deliveryStatus = 'provider_accepted';
+        }
+      } else {
+        const sent = await resolvedOAuthAdapter!.send(outboundInput, { accessToken: resolvedOAuthToken });
+        externalMessageId = sent.externalMessageId;
+        resolvedThreadId = sent.threadId ?? resolvedThreadId;
+        resolvedRfcMessageId = sent.rfcMessageId ?? null;
+        simulatedFlag =
+          hasCustomOAuthAdapter &&
+          (cfg.mailboxAdapters?.[provider] as { simulated?: boolean } | undefined)?.simulated === true;
+        deliveryStatus = simulatedFlag ? 'simulated' : 'provider_accepted';
+      }
+    } catch (err) {
+      if (
+        err instanceof MailPolicyError &&
+        (err.code === 'IMAP_CREDENTIALS_UNAVAILABLE' ||
+          err.code === 'IMAP_CREDENTIALS_UNSEAL_FAILED' ||
+          err.code === 'MISSING_CONNECT_TOKEN' ||
+          err.code === 'MAILBOX_INSUFFICIENT_SCOPE')
+      ) {
+        if (reservedDailySendCount !== null && isLivePostgresPool(cfg.repo.pool)) {
+          await releaseMailboxDailySendSlot(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            { mailboxId, now: new Date(attemptedAt) },
+          ).catch(() => {});
+        }
+        if (pendingClaim) {
+          await phase2
+            .cancelPendingOutboundMailboxSend(actor, {
+              mailboxId,
+              pendingEventId: pendingClaim.pendingEventId,
+              pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+            })
+            .catch(() => {});
+        }
+        if (err.code === 'MAILBOX_INSUFFICIENT_SCOPE') {
+          throw new CrmDomainError(403, 'MAILBOX_INSUFFICIENT_SCOPE', err.message, {
+            mailbox_id: mailboxId,
+            provider: rawProvider || provider,
+            reconnect_required: true,
+            reconsent_required: true,
+          });
+        }
+        throw mailboxCredentialsUnavailableError('sending', rawProvider || provider, mailboxId, err.message);
+      }
+      if (pendingClaim) {
+        await phase2
+          .recordUncertainOutboundMailboxSend(actor, {
+            mailboxId,
+            pendingEventId: pendingClaim.pendingEventId,
+            pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+            idempotencyKey: opts.idempotencyKey,
+            provider,
+            externalMessageId: null,
+            deliveryStatus: null,
+            toEmail: opts.toEmail,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
+
+    if (!externalMessageId || !externalMessageId.trim()) {
+      if (pendingClaim) {
+        await phase2
+          .recordUncertainOutboundMailboxSend(actor, {
+            mailboxId,
+            pendingEventId: pendingClaim.pendingEventId,
+            pendingExternalMessageId: pendingClaim.pendingExternalMessageId,
+            idempotencyKey: opts.idempotencyKey,
+            provider,
+            externalMessageId: null,
+            deliveryStatus,
+            toEmail: opts.toEmail,
+            errorMessage: 'Mail provider did not return a confirmed message identifier.',
+          })
+          .catch(() => {});
+      }
+      throw new CrmDomainError(
+        502,
+        'MAILBOX_DELIVERY_UNCONFIRMED',
+        'Mail provider did not return a confirmed message identifier.',
+      );
+    }
+
+    const classified = classifyMailDeliveryResult({
+      provider,
+      simulated: simulatedFlag,
+      shadow: shadow?.enabled,
+      delivery_status: deliveryStatus,
+      messageId: externalMessageId,
+    });
+
+    return {
+      state,
+      mailbox,
+      provider,
+      senderEmail,
+      tier,
+      externalMessageId,
+      threadId: resolvedThreadId,
+      rfcMessageId: resolvedRfcMessageId,
+      dailySentCount: reservedDailySendCount ?? state.dailySentCount + 1,
+      pendingClaim,
+      classified,
+    };
+  };
+
+  app.post('/v1/mailboxes/:id/send', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send mail');
+    const mailboxId = c.req.param('id');
+    const parsed = sendMailboxEmailRequestSchema.parse(await c.req.json());
+    const idempotencyKey =
+      parsed.idempotency_key ??
+      c.req.header('idempotency-key')?.trim() ??
+      `l1_${mailboxId.slice(0, 8)}_${Date.now()}_${randomUUID().slice(0, 8)}`;
+
+    const sent = await executeMailboxSendForActor(actor, mailboxId, {
+      toEmail: parsed.to_email,
+      subject: parsed.subject,
+      text: parsed.text,
+      threadId: parsed.thread_id,
+      inReplyTo: parsed.in_reply_to_message_id,
+      references: parsed.references,
+      idempotencyKey,
+      explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
+      persistPendingClaim: true,
+    });
+
     const redacted = applyPrivacyTier(
       {
-        externalMessageId,
+        externalMessageId: sent.externalMessageId,
+        threadId: sent.threadId,
+        rfcMessageId: sent.rfcMessageId,
+        inReplyTo: parsed.in_reply_to_message_id ?? null,
         direction: 'outbound',
-        fromEmail: String(mailbox.email_address),
+        fromEmail: sent.senderEmail,
         toEmails: [parsed.to_email],
         subject: parsed.subject,
         bodyText: parsed.text,
         occurredAt: new Date().toISOString(),
       },
-      tier,
+      sent.tier,
     );
-    await phase2.ingestMailboxMessages(actor, mailboxId, [redacted]);
+    try {
+      await phase2.finalizeOutboundMailboxSend(actor, {
+        mailboxId,
+        pendingEventId: sent.pendingClaim!.pendingEventId,
+        pendingExternalMessageId: sent.pendingClaim!.pendingExternalMessageId,
+        idempotencyKey,
+        provider: sent.provider,
+        deliveryStatus: sent.classified.delivery_status,
+        message: redacted,
+      });
+    } catch (persistErr) {
+      await phase2
+        .recordUncertainOutboundMailboxSend(actor, {
+          mailboxId,
+          pendingEventId: sent.pendingClaim!.pendingEventId,
+          pendingExternalMessageId: sent.pendingClaim!.pendingExternalMessageId,
+          idempotencyKey,
+          provider: sent.provider,
+          externalMessageId: sent.externalMessageId,
+          deliveryStatus: sent.classified.delivery_status,
+          toEmail: parsed.to_email,
+          errorMessage: persistErr instanceof Error ? persistErr.message : String(persistErr),
+        })
+        .catch(() => {});
+      throw new CrmDomainError(
+        502,
+        'MAILBOX_DELIVERY_PERSISTENCE_UNCERTAIN',
+        'Mail provider accepted the message, but CRM could not finalize the outbound sync record. Reconcile before retrying.',
+        {
+          mailbox_id: mailboxId,
+          provider: sent.provider,
+          external_message_id: sent.externalMessageId,
+          delivery_status: sent.classified.delivery_status,
+          idempotency_key: idempotencyKey,
+          pending_event_id: sent.pendingClaim!.pendingEventId,
+          reconciliation_required: true,
+        },
+      );
+    }
     return c.json({
       ok: true,
-      provider,
-      external_message_id: externalMessageId,
-      daily_sent_count: state.dailySentCount + 1,
-      daily_send_cap: Number(mailbox.daily_send_cap ?? 100),
+      provider: sent.provider,
+      transport_provider: sent.provider,
+      sender_email: sent.senderEmail,
+      mailbox_id: mailboxId,
+      thread_id: sent.threadId,
+      delivery_status: sent.classified.delivery_status,
+      simulated: sent.classified.simulated,
+      external_message_id: sent.externalMessageId,
+      daily_sent_count: sent.dailySentCount,
+      daily_send_cap: Number(sent.mailbox.daily_send_cap ?? 100),
     });
   });
 
@@ -5214,6 +6190,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const redacted = prepareMailboxMessage(
       {
         externalMessageId: parsed.external_message_id,
+        threadId: parsed.thread_id ?? null,
+        rfcMessageId: parsed.rfc_message_id ?? null,
+        inReplyTo: parsed.in_reply_to ?? null,
         direction: isOutbound ? 'outbound' : 'inbound',
         fromEmail: parsed.from_email,
         toEmails: parsed.to_emails,
@@ -5845,171 +6824,377 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot generate 1:1 ABM buyer rooms');
     }
     const parsed = createAbmRoomRequestSchema.parse(await c.req.json().catch(() => ({})));
-    if (!parsed.company_id && !parsed.deal_id) {
-      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Provide either company_id or deal_id to generate a 1:1 buyer room');
+    if (!parsed.company_id && !parsed.deal_id && !parsed.quote_id) {
+      throw new CrmDomainError(
+        422,
+        'INVALID_REQUEST',
+        'Provide quote_id, deal_id, or company_id to generate a 1:1 buyer room',
+      );
     }
 
-    let dealId = parsed.deal_id ?? null;
-    let companyId = parsed.company_id ?? null;
-    let companyName = 'Your Team';
-    let dealTitle = '';
-    let existingAmountCents = 0;
+    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
+    const safeBooking = sanitizePublicHttpsUrl(parsed.booking_url);
 
-    if (dealId) {
-      const ctx360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
-      const d = ctx360.record as Record<string, unknown>;
-      dealTitle = String(d.title ?? 'Proposal');
-      existingAmountCents = Number(d.amount_cents ?? 0);
-      const comp = (ctx360.related?.company as Record<string, unknown> | null) ?? null;
-      if (comp?.id) companyId = String(comp.id);
-      if (comp?.name) companyName = String(comp.name);
-      else companyName = dealTitle;
-    } else if (companyId) {
-      const ctx360 = await cfg.repo.getRecordContext(actor, 'company', companyId);
-      const comp = ctx360.record as Record<string, unknown>;
-      companyName = String(comp.name ?? 'Prospect Account');
-      const existingDeals = (Array.isArray(ctx360.related?.deals) ? ctx360.related.deals : []) as Array<Record<string, unknown>>;
-      const openDeal = existingDeals.find((d) => String(d.status ?? 'open') === 'open') ?? existingDeals[0];
-      if (openDeal?.id) {
-        dealId = String(openDeal.id);
-        dealTitle = String(openDeal.title ?? `${companyName} Proposal`);
-        existingAmountCents = Number(openDeal.amount_cents ?? 0);
-      } else {
-        const defaultPackages = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
-        const initialEstimate = computeEstimatorTotals(
-          defaultPackages,
-          defaultPackages.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
-          'annual',
+    let roomResult: {
+      reused: boolean;
+      quoteCreated: boolean;
+      dealId: string;
+      companyId: string | null;
+      companyName: string;
+      quoteId: string;
+      token: string;
+      portalUrl: string;
+      portal: Record<string, unknown>;
+    };
+
+    if (typeof cfg.repo.issueBuyerRoomAtomic === 'function') {
+      roomResult = await cfg.repo.issueBuyerRoomAtomic(actor, {
+        companyId: parsed.company_id ?? null,
+        dealId: parsed.deal_id ?? null,
+        quoteId: parsed.quote_id ?? null,
+        createDraftQuote: parsed.create_draft_quote,
+        quoteTitle: parsed.quote_title ?? null,
+        packagePreset: parsed.package_preset,
+        currency: parsed.currency ?? null,
+        lineItems: parsed.line_items,
+        syncToDeal: parsed.sync_to_deal,
+        confirmOverwriteDealValue: parsed.confirm_overwrite_deal_value,
+        allowClosedDealRevision: parsed.allow_closed_deal_revision,
+        headline: parsed.headline ?? null,
+        welcomeNote: parsed.welcome_note ?? null,
+        bookingUrl: safeBooking,
+        expiresAt,
+        portalsBaseUrl,
+        mintToken: () => mintSignedPortalToken(actor.orgId, portalSecret),
+        verifyToken: (rawToken) => verifySignedPortalToken(rawToken, portalSecret),
+      });
+    } else {
+      // Fallback for unit tests injecting a lightweight mock repository: enforces identical domain boundaries.
+      const ELIGIBLE_OPEN_QUOTES = new Set(['draft', 'pending_approval', 'sent']);
+      const QUOTE_ROOM_TOKEN_RE =
+        /\/q\/(pt1\.[A-Za-z0-9_-]{1,128}\.[0-9a-f]{24}\.[0-9a-f]{16})(?:[?#]|$)/;
+
+      let dealId = parsed.deal_id ?? null;
+      let companyId = parsed.company_id ?? null;
+      let companyName = 'Your Team';
+      let dealTitle = '';
+      let dealCurrency = 'USD';
+      let dealStatus = 'open';
+      let existingAmountCents = 0;
+      let explicitQuote: Record<string, unknown> | null = null;
+
+      if (parsed.quote_id && typeof cfg.repo.getQuote === 'function') {
+        explicitQuote = await cfg.repo.getQuote(actor, parsed.quote_id);
+        const qDealId = String(explicitQuote.deal_id);
+        if (dealId && dealId !== qDealId) {
+          throw new CrmDomainError(
+            422,
+            'QUOTE_DEAL_MISMATCH',
+            `Quote '${parsed.quote_id}' does not belong to deal '${dealId}'`,
+          );
+        }
+        dealId = qDealId;
+      }
+
+      let deal360: Awaited<ReturnType<typeof cfg.repo.getRecordContext>> | null = null;
+
+      if (dealId) {
+        deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+        const d = deal360.record as Record<string, unknown>;
+        dealTitle = String(d.title ?? 'Proposal');
+        dealStatus = String(d.status ?? 'open').toLowerCase();
+        dealCurrency =
+          typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+        existingAmountCents = Number(d.amount_cents ?? 0);
+        const comp = (deal360.related?.company as Record<string, unknown> | null) ?? null;
+        if (comp?.id) companyId = String(comp.id);
+        if (comp?.name) companyName = String(comp.name);
+        else companyName = dealTitle;
+      } else if (companyId) {
+        const ctx360 = await cfg.repo.getRecordContext(actor, 'company', companyId);
+        const comp = ctx360.record as Record<string, unknown>;
+        companyName = String(comp.name ?? 'Prospect Account');
+        const existingDeals = (Array.isArray(ctx360.related?.deals) ? ctx360.related.deals : []) as Array<
+          Record<string, unknown>
+        >;
+        const openDeals = existingDeals.filter((d) => String(d.status ?? 'open').toLowerCase() === 'open');
+        if (openDeals.length === 0) {
+          if (existingDeals.length > 0) {
+            throw new CrmDomainError(
+              409,
+              'DEAL_ALREADY_CLOSED',
+              'Company has no open deal; closed deals cannot be shared into a buyer room without an explicit revision workflow.',
+              { company_id: companyId },
+            );
+          }
+          throw new CrmDomainError(
+            409,
+            'QUOTE_REQUIRED_FOR_BUYER_ROOM',
+            'Create a draft quote first before sharing a buyer room',
+            { company_id: companyId },
+          );
+        }
+        const selected = openDeals[0]!;
+        dealId = String(selected.id);
+        deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+        const d = deal360.record as Record<string, unknown>;
+        dealTitle = String(d.title ?? `${companyName} Proposal`);
+        dealStatus = String(d.status ?? 'open').toLowerCase();
+        dealCurrency =
+          typeof d.currency === 'string' && d.currency.trim() ? d.currency.trim().toUpperCase() : 'USD';
+        existingAmountCents = Number(d.amount_cents ?? 0);
+      }
+
+      if (!dealId || !deal360) {
+        throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Could not resolve a deal for this 1:1 buyer room');
+      }
+      if ((dealStatus === 'won' || dealStatus === 'lost') && !parsed.allow_closed_deal_revision) {
+        throw new CrmDomainError(
+          409,
+          'DEAL_ALREADY_CLOSED',
+          'Cannot share a buyer room for a closed deal without an explicit revision workflow.',
+          { deal_id: dealId, status: dealStatus },
         );
-        const createdDeal = await cfg.repo.createRecord(actor, 'deal', {
-          title: `${companyName} · 1:1 Tailored Proposal`,
-          company_id: companyId,
-          amount_cents: initialEstimate.quote_total_cents,
-          currency: 'USD',
-          owner_id: actor.actorId,
+      }
+
+      const existingQuotes = (Array.isArray(deal360.related?.quotes) ? deal360.related.quotes : []) as Array<
+        Record<string, unknown>
+      >;
+      let targetQuote: Record<string, unknown> | null = explicitQuote;
+      let quoteCreated = false;
+
+      if (targetQuote) {
+        const qStatus = String(targetQuote.status ?? '');
+        const allowedExplicit =
+          ELIGIBLE_OPEN_QUOTES.has(qStatus) ||
+          (parsed.allow_closed_deal_revision === true && qStatus === 'accepted');
+        if (!allowedExplicit) {
+          throw new CrmDomainError(
+            409,
+            'QUOTE_NOT_ELIGIBLE',
+            `Quote '${String(targetQuote.id)}' has status '${qStatus}' and cannot be shared in a buyer room`,
+          );
+        }
+      } else {
+        targetQuote =
+          existingQuotes.find((q) => ELIGIBLE_OPEN_QUOTES.has(String(q.status ?? 'draft').toLowerCase())) ?? null;
+      }
+
+      if (!targetQuote) {
+        if (!parsed.create_draft_quote) {
+          throw new CrmDomainError(
+            409,
+            'QUOTE_REQUIRED_FOR_BUYER_ROOM',
+            'Create a draft quote first before sharing a buyer room',
+            { deal_id: dealId, company_id: companyId, deal_currency: dealCurrency },
+          );
+        }
+        const shouldSyncToDeal = parsed.sync_to_deal === true;
+        if (shouldSyncToDeal && parsed.confirm_overwrite_deal_value !== true) {
+          throw new CrmDomainError(
+            409,
+            'DEAL_OVERWRITE_CONFIRMATION_REQUIRED',
+            'Explicit confirm_overwrite_deal_value: true is required when sync_to_deal is enabled for buyer room creation',
+            { deal_id: dealId },
+          );
+        }
+
+        let quoteCurrency = dealCurrency;
+        let lineItemsToCreate: Array<{
+          name: string;
+          sku?: string;
+          quantity: number;
+          unit_price_cents: number;
+          discount_bps?: number;
+          billing_interval?: string;
+          billing_frequency?: string;
+          commerce_variant_id?: string;
+          selling_plan_id?: string;
+        }>;
+
+        if (parsed.line_items && parsed.line_items.length > 0) {
+          if (!parsed.currency) {
+            throw new CrmDomainError(
+              422,
+              'CURRENCY_REQUIRED',
+              `Explicit currency matching the deal currency (${dealCurrency}) is required when creating a draft quote`,
+              { deal_currency: dealCurrency },
+            );
+          }
+          const reqCurrency = parsed.currency.trim().toUpperCase();
+          if (reqCurrency !== dealCurrency && !(shouldSyncToDeal && parsed.confirm_overwrite_deal_value === true)) {
+            throw new CrmDomainError(
+              422,
+              'QUOTE_CURRENCY_MISMATCH',
+              `Draft quote currency '${reqCurrency}' must match deal currency '${dealCurrency}'`,
+              { deal_currency: dealCurrency, requested_currency: reqCurrency },
+            );
+          }
+          quoteCurrency = reqCurrency;
+          lineItemsToCreate = parsed.line_items;
+        } else if (parsed.package_preset === 'custom_quote' && Number.isSafeInteger(existingAmountCents) && existingAmountCents > 0) {
+          if (
+            parsed.currency &&
+            parsed.currency.trim().toUpperCase() !== dealCurrency &&
+            !(shouldSyncToDeal && parsed.confirm_overwrite_deal_value === true)
+          ) {
+            throw new CrmDomainError(
+              422,
+              'QUOTE_CURRENCY_MISMATCH',
+              `Draft quote currency '${parsed.currency.trim().toUpperCase()}' must match deal currency '${dealCurrency}'`,
+              { deal_currency: dealCurrency, requested_currency: parsed.currency.trim().toUpperCase() },
+            );
+          }
+          quoteCurrency = dealCurrency;
+          lineItemsToCreate = [
+            {
+              name: dealTitle || `${companyName} Tailored Scope`,
+              sku: 'ABM-CUSTOM',
+              quantity: 1,
+              unit_price_cents: existingAmountCents,
+              discount_bps: 0,
+              billing_interval: 'one_time',
+              billing_frequency: 'one_time',
+            },
+          ];
+        } else {
+          throw new CrmDomainError(
+            422,
+            'LINE_ITEMS_REQUIRED',
+            `Explicit line_items and currency matching the deal (${dealCurrency}) are required when create_draft_quote is true`,
+            { deal_currency: dealCurrency },
+          );
+        }
+
+        const createdQuote = await cfg.repo.createQuote(actor, dealId, {
+          title: parsed.quote_title?.trim() || parsed.headline?.trim() || `Prepared exclusively for ${companyName}`,
+          currency: quoteCurrency,
+          sync_to_deal: shouldSyncToDeal && parsed.confirm_overwrite_deal_value === true,
+          line_items: lineItemsToCreate,
         });
-        dealId = String(createdDeal.id);
-        dealTitle = String(createdDeal.title ?? `${companyName} · 1:1 Tailored Proposal`);
-        existingAmountCents = initialEstimate.quote_total_cents;
+        targetQuote = createdQuote.quote;
+        quoteCreated = true;
+      }
+
+      const quoteId = String(targetQuote.id);
+      const existingRoomUrl =
+        typeof targetQuote.buyer_room_url === 'string' ? targetQuote.buyer_room_url.trim() : '';
+      const existingTokenMatch = QUOTE_ROOM_TOKEN_RE.exec(existingRoomUrl);
+      let reusedPortal: Record<string, unknown> | null = null;
+      let reusedToken: string | null = null;
+      if (existingTokenMatch?.[1] && typeof phase2.findActiveQuoteRoomToken === 'function') {
+        const verified = verifySignedPortalToken(existingTokenMatch[1], portalSecret);
+        if (verified.ok && verified.orgId === actor.orgId) {
+          const active = await phase2.findActiveQuoteRoomToken(actor, quoteId, verified.tokenSha256);
+          if (active) {
+            reusedPortal = active;
+            reusedToken = existingTokenMatch[1];
+          }
+        }
+      }
+
+      if (reusedPortal && reusedToken) {
+        roomResult = {
+          reused: true,
+          quoteCreated: false,
+          dealId,
+          companyId,
+          companyName,
+          quoteId,
+          token: reusedToken,
+          portalUrl: `${portalsBaseUrl}/q/${reusedToken}`,
+          portal: reusedPortal,
+        };
+      } else {
+        const minted = mintSignedPortalToken(actor.orgId, portalSecret);
+        const abmHeadline = parsed.headline?.trim() || `Prepared exclusively for ${companyName}`;
+        const abmWelcomeNote =
+          parsed.welcome_note?.trim() ||
+          `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
+        const portalRecord = await phase2.createPortalToken(actor, {
+          kind: 'quote_room',
+          slug: `abm_${companyName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'room'}`,
+          target_object_slug: 'quote',
+          target_record_id: quoteId,
+          tokenSha256: minted.tokenSha256,
+          expiresAt,
+          config: {
+            abm_microsite: true,
+            abm_headline: abmHeadline,
+            abm_welcome_note: abmWelcomeNote,
+            ...(safeBooking ? { booking_url: safeBooking } : {}),
+          },
+        });
+        roomResult = {
+          reused: false,
+          quoteCreated,
+          dealId,
+          companyId,
+          companyName,
+          quoteId,
+          token: minted.rawToken,
+          portalUrl: `${portalsBaseUrl}/q/${minted.rawToken}`,
+          portal: portalRecord,
+        };
       }
     }
 
-    if (!dealId) {
-      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Could not resolve or create a deal for this 1:1 buyer room');
-    }
+    if (!roomResult.reused) {
+      const existingMilestones = await dealRoom.listMilestones(actor.orgId, roomResult.dealId).catch(() => []);
+      if (existingMilestones.length === 0) {
+        const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+        await dealRoom
+          .upsertMilestone(actor, roomResult.dealId, {
+            title: `Live walkthrough & scope alignment with ${roomResult.companyName}`,
+            owner_side: 'joint',
+            due_date: plusDays(5),
+            status: 'in_progress',
+            position: 0,
+          })
+          .catch(() => null);
+        await dealRoom
+          .upsertMilestone(actor, roomResult.dealId, {
+            title: 'Security, SOC 2 & order form sign-off',
+            owner_side: 'buyer',
+            due_date: plusDays(12),
+            status: 'pending',
+            position: 1,
+          })
+          .catch(() => null);
+        await dealRoom
+          .upsertMilestone(actor, roomResult.dealId, {
+            title: 'White-glove onboarding & go-live kickoff',
+            owner_side: 'seller',
+            due_date: plusDays(21),
+            status: 'pending',
+            position: 2,
+          })
+          .catch(() => null);
+      }
 
-    const deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
-    const existingQuotes = (Array.isArray(deal360.related?.quotes) ? deal360.related.quotes : []) as Array<Record<string, unknown>>;
-    let quoteId = existingQuotes[0]?.id ? String(existingQuotes[0].id) : null;
-
-    if (!quoteId) {
-      const pkgs = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
-      const computed = computeEstimatorTotals(
-        pkgs,
-        pkgs.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
-        'annual',
-      );
-      const lineItems =
-        parsed.package_preset === 'custom_quote' && existingAmountCents > 0
-          ? [
-              {
-                name: dealTitle || `${companyName} Tailored Scope`,
-                sku: 'ABM-CUSTOM',
-                quantity: 1,
-                unit_price_cents: existingAmountCents,
-                discount_bps: 0,
-                billing_interval: 'annual' as const,
-              },
-            ]
-          : computed.line_items.map(({ line_total_cents: _lt, ...li }) => li);
-
-      const createdQuote = await cfg.repo.createQuote(actor, dealId, {
-        title: parsed.headline?.trim() || `Prepared exclusively for ${companyName}`,
-        currency: 'USD',
-        sync_to_deal: true,
-        line_items: lineItems,
-      });
-      quoteId = String(createdQuote.quote.id);
-    }
-
-    const existingMilestones = await dealRoom.listMilestones(actor.orgId, dealId).catch(() => []);
-    if (existingMilestones.length === 0) {
-      const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
-      await dealRoom
-        .upsertMilestone(actor, dealId, {
-          title: `Live walkthrough & scope alignment with ${companyName}`,
-          owner_side: 'joint',
-          due_date: plusDays(5),
-          status: 'in_progress',
-          position: 0,
-        })
-        .catch(() => null);
-      await dealRoom
-        .upsertMilestone(actor, dealId, {
-          title: 'Security, SOC 2 & order form sign-off',
-          owner_side: 'buyer',
-          due_date: plusDays(12),
-          status: 'pending',
-          position: 1,
-        })
-        .catch(() => null);
-      await dealRoom
-        .upsertMilestone(actor, dealId, {
-          title: 'White-glove onboarding & go-live kickoff',
-          owner_side: 'seller',
-          due_date: plusDays(21),
-          status: 'pending',
-          position: 2,
+      await cfg.repo
+        .createActivity(actor, {
+          object_slug: 'deal',
+          record_id: roomResult.dealId,
+          kind: 'note',
+          summary: `Generated 1:1 ABM Buyer Room for ${roomResult.companyName}: ${roomResult.portalUrl}`,
         })
         .catch(() => null);
     }
-
-    const minted = mintSignedPortalToken(actor.orgId, portalSecret);
-    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
-    const safeBooking = sanitizePublicHttpsUrl(parsed.booking_url);
-    const abmHeadline = parsed.headline?.trim() || `Prepared exclusively for ${companyName}`;
-    const abmWelcomeNote =
-      parsed.welcome_note?.trim() ||
-      `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
-
-    const portalRecord = await phase2.createPortalToken(actor, {
-      kind: 'quote_room',
-      slug: `abm_${companyName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'room'}`,
-      target_object_slug: 'quote',
-      target_record_id: quoteId,
-      tokenSha256: minted.tokenSha256,
-      expiresAt,
-      config: {
-        abm_microsite: true,
-        abm_preset: parsed.package_preset,
-        abm_headline: abmHeadline,
-        abm_welcome_note: abmWelcomeNote,
-        ...(safeBooking ? { booking_url: safeBooking } : {}),
-      },
-    });
-
-    const portalUrl = `${portalsBaseUrl}/q/${minted.rawToken}`;
-    await cfg.repo
-      .createActivity(actor, {
-        object_slug: 'deal',
-        record_id: dealId,
-        kind: 'note',
-        summary: `Generated 1:1 ABM Buyer Room for ${companyName}: ${portalUrl}`,
-      })
-      .catch(() => null);
 
     return c.json(
       {
         ok: true,
-        deal_id: dealId,
-        company_id: companyId,
-        quote_id: quoteId,
-        token: minted.rawToken,
-        portal_url: portalUrl,
-        embed_iframe_url: `${portalUrl}?embed=1`,
-        portal: portalRecord,
+        reused: roomResult.reused,
+        deal_id: roomResult.dealId,
+        company_id: roomResult.companyId,
+        quote_id: roomResult.quoteId,
+        token: roomResult.token,
+        portal_url: roomResult.portalUrl,
+        embed_iframe_url: `${roomResult.portalUrl}?embed=1`,
+        portal: roomResult.portal,
       },
-      201,
+      roomResult.reused ? 200 : 201,
     );
   });
 
@@ -6225,7 +7410,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
     const branding = await phase2.getPortalBranding(verified.orgId);
-    const pdf = renderQuotePdfBuffer({
+    const rendered = renderQuotePdfWithMeta({
       brandName: branding.brand_name,
       supportEmail: branding.support_email,
       quoteTitle: String(room.quote.title),
@@ -6242,14 +7427,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
         unit_price_cents: Number(li.unit_price_cents),
         discount_bps: Number(li.discount_bps ?? 0),
         line_total_cents: Number(li.line_total_cents),
+        billing_interval: li.billing_interval ? String(li.billing_interval) : 'one_time',
       })),
     });
-    return new Response(Buffer.from(pdf), {
+    return new Response(Buffer.from(rendered.pdfBytes), {
       status: 200,
       headers: {
         'content-type': 'application/pdf',
         'content-disposition': `inline; filename="quote-v${String(room.quote.version_num)}.pdf"`,
         'x-content-type-options': 'nosniff',
+        'X-Quote-PDF-Charset': rendered.headers['X-Quote-PDF-Charset'],
+        'X-Quote-PDF-Unsupported-Glyphs': rendered.headers['X-Quote-PDF-Unsupported-Glyphs'],
       },
     });
   });
@@ -6258,171 +7446,88 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const parsed = acceptPublicQuoteSchema.parse(await c.req.json());
-    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
-    const quoteId = String(room.quote.id);
-    const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId);
 
-    let finalSigners = existingSigners;
-    if (existingSigners.length > 0 && String(room.quote.status) !== 'accepted') {
-      const signerResult = await dealRoom.recordSignerAction(verified.orgId, quoteId, {
-        signer_email: parsed.signer_email,
-        action: 'signed',
-        po_number: parsed.po_number ?? null,
-      });
-      finalSigners = signerResult.signers;
-      if (!signerResult.allSigned) {
-        await notifyAndBroadcast(
-          {
-            orgId: verified.orgId,
-            actorId: parsed.signer_name,
-            actorKind: 'sync',
-            sourceKind: 'sync',
-            role: 'admin',
-          },
-          {
-            recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
-            kind: 'quote_signed',
-            title: `${parsed.signer_name} (${signerResult.signer.signer_role}) signed ${String(room.quote.title)}`,
-            body: signerResult.nextPendingSigner
-              ? `Waiting on ${signerResult.nextPendingSigner.signer_name} (${signerResult.nextPendingSigner.signer_role}).`
-              : 'Signer approval recorded.',
-            object_slug: room.deal?.id ? 'deal' : 'quote',
-            record_id: room.deal?.id ? String(room.deal.id) : quoteId,
-            href: room.deal?.id ? `/records/deal/${String(room.deal.id)}` : '/today',
-          },
-        );
-        return c.json({
-          ok: true,
-          allSigned: false,
-          signer: {
-            id: signerResult.signer.id,
-            signer_role: signerResult.signer.signer_role,
-            signer_name: signerResult.signer.signer_name,
-            signing_order: signerResult.signer.signing_order,
-            status: signerResult.signer.status,
-          },
-          nextPendingSigner: signerResult.nextPendingSigner
-            ? {
-                id: signerResult.nextPendingSigner.id,
-                signer_role: signerResult.nextPendingSigner.signer_role,
-                signer_name: signerResult.nextPendingSigner.signer_name,
-                signing_order: signerResult.nextPendingSigner.signing_order,
-              }
-            : null,
-          signers: signerResult.signers.map(({ org_id: _org, signer_email: _em, ...rest }) => rest),
-        });
-      }
-    }
-
+    // Single atomic PostgreSQL transaction handles quote lock, lifecycle check ('sent' only),
+    // multi-signer turn recording, final-signer acceptance, deal transition, audit log, and outbox enqueue.
     const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
-    const sanitizedOut = { ...out, quote: sanitizePublicQuote(out.quote) };
-    if (out.alreadyAccepted) {
-      return c.json({ ok: true, allSigned: true, already_accepted: true, ...sanitizedOut });
-    }
 
-    const signedAtIso = out.quote.signed_at ? new Date(String(out.quote.signed_at)).toISOString() : new Date().toISOString();
-    const handoffSigners =
-      finalSigners.length > 0
-        ? finalSigners
-        : [
-            {
-              id: 'single_signer',
-              org_id: verified.orgId,
-              quote_id: quoteId,
-              signer_role: 'business' as const,
-              signer_name: parsed.signer_name,
-              signer_email: parsed.signer_email,
-              signing_order: 1,
-              status: 'signed' as const,
-              po_number: parsed.po_number ?? null,
-              signed_at: new Date(signedAtIso),
-              created_at: new Date(signedAtIso),
-            },
-          ];
-
-    const estateHandoff = room.deal?.id
-      ? buildPostSignEstateHandoff({
+    if (out.allSigned === false && out.signer) {
+      const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256).catch(() => null);
+      const quoteId = String(out.quote.id);
+      await notifyAndBroadcast(
+        {
           orgId: verified.orgId,
-          quote: {
-            id: quoteId,
-            version_num: Number(out.quote.version_num),
-            title: String(out.quote.title),
-            currency: String(out.quote.currency ?? 'USD'),
-            signed_at: signedAtIso,
-            recipient_email: parsed.signer_email,
-          },
-          deal: {
-            id: String(room.deal.id),
-            title: String(room.deal.title ?? out.quote.title),
-            owner_id: room.deal.owner_id ? String(room.deal.owner_id) : null,
-          },
-          company: room.company
-            ? {
-                id: room.company.id ? String(room.company.id) : undefined,
-                name: String(room.company.name ?? ''),
-                domain_norm: room.company.domain_norm ? String(room.company.domain_norm) : null,
-                commerce_company_id: room.company.commerce_company_id ? String(room.company.commerce_company_id) : null,
-              }
-            : null,
-          signers: handoffSigners,
-          lineItems: room.line_items.map((li) => ({
-            id: String(li.id),
-            name: String(li.name),
-            sku: li.sku ? String(li.sku) : null,
-            quantity: Number(li.quantity),
-            unit_price_cents: Number(li.unit_price_cents),
-            discount_bps: Number(li.discount_bps ?? 0),
-            line_total_cents: Number(li.line_total_cents),
-            billing_interval: (String(li.billing_interval ?? 'one_time') as 'one_time' | 'monthly' | 'annual'),
-            commerce_variant_id: li.commerce_variant_id ? String(li.commerce_variant_id) : null,
-            selling_plan_id: li.selling_plan_id ? String(li.selling_plan_id) : null,
-          })),
-        })
-      : null;
-
-    await mailTransport.send({
-      to: [parsed.signer_email],
-      from: cfg.mailFrom,
-      ...quoteMessage(out.quote, parsed.signer_name),
-      category: 'quote_proposal',
-      idempotencyKey: `quote_accept_${String(out.quote.id)}`,
-      orgId: verified.orgId,
-      tags: { org_id: verified.orgId, quote_id: String(out.quote.id), deal_id: out.dealId },
-    });
-
-    if (out.dealTransitionedToWon) {
-      await events.emit(verified.orgId, 'crm_deal_won', {
-        deal_id: out.dealId,
-        stage_slug: out.wonStageSlug ?? 'closed_won',
-        amount_cents: Number(out.quote.total_cents),
-        currency: String(out.quote.currency),
-        estate_handoff_targets: [
-          ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
-          ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
-          ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
-        ],
-        occurred_at: new Date().toISOString(),
+          actorId: parsed.signer_name,
+          actorKind: 'sync',
+          sourceKind: 'sync',
+          role: 'admin',
+        },
+        {
+          recipient_actor_id: room?.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
+          kind: 'quote_signed',
+          title: `${parsed.signer_name} (${out.signer.signer_role}) signed ${String(out.quote.title ?? 'Quote')}`,
+          body: out.nextPendingSigner
+            ? `Waiting on ${out.nextPendingSigner.signer_name} (${out.nextPendingSigner.signer_role}).`
+            : 'Signer approval recorded.',
+          object_slug: out.dealId ? 'deal' : 'quote',
+          record_id: out.dealId || quoteId,
+          href: out.dealId ? `/records/deal/${out.dealId}` : '/today',
+        },
+      );
+      return c.json({
+        ok: true,
+        allSigned: false,
+        quote: sanitizePublicQuote(out.quote),
+        signer: {
+          id: out.signer.id,
+          signer_role: out.signer.signer_role,
+          signer_name: out.signer.signer_name,
+          signing_order: out.signer.signing_order,
+          status: out.signer.status,
+        },
+        nextPendingSigner: out.nextPendingSigner
+          ? {
+              id: out.nextPendingSigner.id,
+              signer_role: out.nextPendingSigner.signer_role,
+              signer_name: out.nextPendingSigner.signer_name,
+              signing_order: out.nextPendingSigner.signing_order,
+            }
+          : null,
+        signers: (out.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest),
       });
     }
-    await notifyAndBroadcast(
-      {
-        orgId: verified.orgId,
-        actorId: parsed.signer_name,
-        actorKind: 'sync',
-        sourceKind: 'sync',
-        role: 'admin',
-      },
-      {
-        recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
-        kind: 'quote_signed',
-        title: `${parsed.signer_name} signed ${String(out.quote.title)}`,
-        body: `Quote v${out.quote.version_num} accepted (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}).`,
-        object_slug: 'deal',
-        record_id: out.dealId,
-        href: `/records/deal/${out.dealId}`,
-      },
-    );
-    return c.json({ ok: true, allSigned: true, already_accepted: false, ...sanitizedOut, estate_handoff: estateHandoff });
+
+    const {
+      outboxEffectKey,
+      allSigned: _allSigned,
+      signer: _signer,
+      signers: _signers,
+      nextPendingSigner: _next,
+      ...acceptResult
+    } = out;
+    const sanitizedOut = { ...acceptResult, quote: sanitizePublicQuote(out.quote) };
+    if (out.alreadyAccepted) {
+      const existingOutbox = await buyerEffectOutbox.getByKey(verified.orgId, outboxEffectKey).catch(() => null);
+      const deliveryPending = existingOutbox ? existingOutbox.status !== 'completed' : false;
+      return c.json({
+        ok: true,
+        allSigned: true,
+        already_accepted: true,
+        ...sanitizedOut,
+        ...(deliveryPending ? { delivery_pending: true } : {}),
+      });
+    }
+
+    const dispatched = await buyerEffects.dispatchByKey(verified.orgId, outboxEffectKey);
+    return c.json({
+      ok: true,
+      allSigned: true,
+      already_accepted: false,
+      ...sanitizedOut,
+      estate_handoff: dispatched.estateHandoff,
+      delivery_pending: dispatched.deliveryPending,
+      ...(dispatched.deliveryPending ? { pending_effects: dispatched.pendingEffects } : {}),
+    });
   });
 
   app.post('/v1/public/quotes/:token/checkout', async (c) => {
@@ -6894,15 +7999,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     if (portalCfg.disable_auto_reply !== true) {
-      await mailTransport.send({
-        to: [parsed.email],
-        from: cfg.mailFrom,
-        ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
-        category: 'form_auto_reply',
-        idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
-        orgId: verified.orgId,
-        tags: { org_id: verified.orgId },
-      }).catch(() => console.error('CRM form auto-reply failed after assignment'));
+      const formEmailSuppressed =
+        String(routed.person?.consent_state ?? '') === 'withdrawn' ||
+        (await checkEmailSuppression(cfg.repo.pool, verified.orgId, parsed.email)).suppressed;
+      if (!formEmailSuppressed) {
+        await mailTransport.send({
+          to: [parsed.email],
+          from: cfg.mailFrom,
+          ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
+          category: 'form_auto_reply',
+          idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+          orgId: verified.orgId,
+          tags: { org_id: verified.orgId },
+        }).catch(() => console.error('CRM form auto-reply failed after assignment'));
+      }
     }
 
     await notifyAssignment(events, verified.orgId, routed, sourceLabel, {
@@ -6945,21 +8055,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
           ? String(portal.created_by)
           : null;
     const days = c.req.query('days') ? Number(c.req.query('days')) : 7;
+    const portalDurationMinutes =
+      typeof portalCfg.duration_minutes === 'number' &&
+      Number.isFinite(portalCfg.duration_minutes) &&
+      portalCfg.duration_minutes >= 15 &&
+      portalCfg.duration_minutes <= 120
+        ? Math.round(portalCfg.duration_minutes)
+        : undefined;
     const externalBusy = await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, { daysAhead: days });
     const [availability, branding] = await Promise.all([
       workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
         daysAhead: days,
+        durationMinutes: portalDurationMinutes,
         observedProvider: externalBusy.provider,
         externalBusy: externalBusy.busy,
       }),
       phase2.getPortalBranding(verified.orgId),
     ]);
+    const availabilityStatus =
+      externalBusy.availability_status === 'verified'
+        ? 'verified'
+        : externalBusy.availability_status === 'local_only' && availability.working_hours_only
+          ? 'local_only'
+          : 'unavailable';
     return c.json({
       ok: true,
       ...availability,
       branding,
+      availability_status: availabilityStatus,
       external_calendar_synced: externalBusy.synced,
       external_calendar_provider: externalBusy.provider,
+      ...(externalBusy.error ? { external_calendar_error: externalBusy.error } : {}),
       booking_meta: {
         slug: typeof portal.slug === 'string' ? portal.slug : 'discovery_call',
         eyebrow:
@@ -7008,82 +8134,200 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/public/bookings/:token', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
-    const parsed = publicBookingSubmitSchema.parse(await c.req.json());
-    const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed);
-    const hostOwnerId = out.booking?.host_owner_id ? String(out.booking.host_owner_id) : null;
-    const startAtIso = out.booking?.slot_start_at
-      ? new Date(String(out.booking.slot_start_at)).toISOString()
-      : new Date(parsed.slot_start_at).toISOString();
-    const fallbackDurationMin = parsed.duration_minutes ?? 30;
-    const endAtIso = out.booking?.slot_end_at
-      ? new Date(String(out.booking.slot_end_at)).toISOString()
-      : new Date(new Date(startAtIso).getTime() + fallbackDurationMin * 60_000).toISOString();
-    const effectiveDurationMin = Math.max(
-      1,
-      Math.round((new Date(endAtIso).getTime() - new Date(startAtIso).getTime()) / 60_000) || fallbackDurationMin,
-    );
-    const calendarEvent = await oauthBroker.createExternalCalendarEvent(verified.orgId, hostOwnerId, {
-      summary: `B2B Discovery Call · ${parsed.company_name || parsed.guest_name}`,
-      description: parsed.notes || 'Scheduled via Archway CRM Booking Portal.',
-      startAt: startAtIso,
-      endAt: endAtIso,
-      attendeeEmail: parsed.guest_email,
-      attendeeName: parsed.guest_name,
-      timezone: parsed.timezone,
-      createConferenceLink: true,
-    });
+    const rawBody = await c.req.raw.clone().text().catch(() => '');
+    const parsed = publicBookingSubmitSchema.parse(rawBody ? JSON.parse(rawBody) : await c.req.json());
 
-    await mailTransport.send({
-      to: [parsed.guest_email],
-      from: cfg.mailFrom,
-      ...bookingMessage(parsed.guest_name, effectiveDurationMin, startAtIso, parsed.timezone, calendarEvent?.meetingLink),
-      category: 'booking_confirmation',
-      idempotencyKey: `booking_${String(out.booking.id)}`,
-      orgId: verified.orgId,
-      tags: { org_id: verified.orgId },
-    });
+    const idemKey = c.req.header('idempotency-key')?.trim();
+    const usePublicIdem = Boolean(idemKey && idemKey.length <= 128 && restIdempotency);
+    let publicActorScope = '';
+    let publicDigest = '';
+    let publicClaimToken = '';
+    let publicCompletedInTx = false;
+    let publicShouldRelease = false;
 
-    const pausedCadences = out.personId
-      ? await phase2.pauseActiveCadencesForPerson(verified.orgId, out.personId, 'meeting_booked').catch(() => [])
-      : [];
-    for (const paused of pausedCadences) {
-      await events.emit(verified.orgId, 'crm_cadence_updated', {
-        cadence_run_id: paused.id,
-        cadence_slug: paused.cadence_slug,
-        action: 'pause',
-        status: 'paused',
-        reason: 'meeting_booked',
-        occurred_at: new Date().toISOString(),
+    if (usePublicIdem && idemKey && restIdempotency) {
+      const reqUrl = new URL(c.req.url, 'http://local');
+      publicActorScope = buildRestIdempotencyActorScope(
+        `public_booking:${verified.tokenSha256.slice(0, 32)}`,
+        'POST',
+        '/v1/public/bookings/:token',
+      );
+      publicDigest = computeRestIdempotencyDigest('POST', c.req.path, rawBody, {
+        searchParams: reqUrl.searchParams,
       });
+      const claimResult = await restIdempotency.claim(verified.orgId, {
+        actorScope: publicActorScope,
+        idempotencyKey: idemKey,
+        requestDigestSha256: publicDigest,
+        ttlMs: IDEMPOTENCY_TTL_MS,
+        staleInProgressMs: idempotencyStaleInProgressMs,
+        reconcileStaleClaim: buildPublicBookingStaleClaimReconciler(verified.tokenSha256),
+      });
+      if (claimResult.kind === 'conflict') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'IDEMPOTENCY_KEY_REUSED',
+              message: 'Idempotency-Key was already used with a different booking payload.',
+              remediation: buildErrorRemediation('IDEMPOTENCY_KEY_REUSED'),
+            },
+          },
+          409,
+        );
+      }
+      if (claimResult.kind === 'in_progress') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS',
+              message: 'A booking request with this Idempotency-Key is currently in progress. Retry shortly.',
+            },
+          },
+          409,
+          { 'retry-after': '1' },
+        );
+      }
+      if (claimResult.kind === 'receipt_uncertain') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'IDEMPOTENCY_RECEIPT_UNCERTAIN',
+              message:
+                'A prior booking request with this Idempotency-Key may have committed, but its durable receipt could not be saved.',
+              details: {
+                idempotency_key: idemKey,
+                prior_status: claimResult.statusCode,
+                reconciliation_required: true,
+                ...(claimResult.details ?? {}),
+              },
+              remediation: buildErrorRemediation('IDEMPOTENCY_RECEIPT_UNCERTAIN'),
+            },
+          },
+          409,
+        );
+      }
+      if (claimResult.kind === 'reconciled') {
+        return buildIdempotentReplayResponse(
+          claimResult.statusCode,
+          claimResult.contentType,
+          claimResult.responseBody,
+          idemKey,
+          { reconciled: true },
+        );
+      }
+      if (claimResult.kind === 'replay') {
+        return buildIdempotentReplayResponse(
+          claimResult.statusCode,
+          claimResult.contentType,
+          claimResult.responseBody,
+          idemKey,
+        );
+      }
+      publicClaimToken = claimResult.claimToken;
+      publicShouldRelease = true;
     }
 
-    await events.emit(verified.orgId, 'crm_booking_created', {
-      booking_id: String(out.booking.id),
-      guest_name: parsed.guest_name,
-      guest_email: parsed.guest_email,
-      slot_start_at: startAtIso,
-      cadences_paused: pausedCadences.length,
-      calendar_event_id: calendarEvent?.externalEventId ?? null,
-      occurred_at: new Date().toISOString(),
-    });
-    await notifyAndBroadcast(
-      {
-        orgId: verified.orgId,
-        actorId: parsed.guest_name,
-        actorKind: 'sync',
-        sourceKind: 'sync',
-        role: 'admin',
-      },
-      {
-        recipient_actor_id: hostOwnerId ?? 'operator',
-        kind: 'booking_created',
-        title: `${parsed.guest_name} booked a ${parsed.duration_minutes}m meeting`,
-        body: `${parsed.company_name ? `${parsed.company_name} · ` : ''}${parsed.slot_start_at} (${parsed.timezone})`,
-        href: '/today',
-      },
-    );
+    try {
+      const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'booking_link');
+      const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+      const hostOwnerId =
+        typeof portalCfg.host_owner_id === 'string' && portalCfg.host_owner_id.trim()
+          ? portalCfg.host_owner_id.trim()
+          : portal.created_by
+            ? String(portal.created_by)
+            : null;
+      const startMs = Date.parse(parsed.slot_start_at);
+      const externalBusy =
+        Number.isFinite(startMs) && startMs > Date.now()
+          ? await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, {
+              fromDate: new Date(startMs - 2 * 3_600_000),
+              daysAhead: 1,
+            })
+          : { availability_status: 'local_only' as const, synced: false, provider: null, busy: [], error: null };
 
-    return c.json({ ok: true, ...out, cadences_paused: pausedCadences.length, calendar_event: calendarEvent }, 201);
+      if (externalBusy.availability_status === 'unavailable') {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'CALENDAR_AVAILABILITY_UNAVAILABLE',
+              message:
+                'External calendar availability could not be verified right now. Please try booking again shortly.',
+              retryable: true,
+              details: {
+                availability_status: 'unavailable',
+                provider: externalBusy.provider,
+              },
+            },
+          },
+          503,
+        );
+      }
+
+      let publicCompletedInsideTx = false;
+      const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed, {
+        externalBusy: externalBusy.busy,
+        restIdempotencyKey: usePublicIdem ? idemKey : null,
+        ...(usePublicIdem && idemKey
+          ? {
+              onBeforeCommitTx: async (client, committed) => {
+                publicCompletedInsideTx = await completeRestIdempotencyKeyOnClient(client, verified.orgId, {
+                  actorScope: publicActorScope,
+                  idempotencyKey: idemKey,
+                  requestDigestSha256: publicDigest,
+                  claimToken: publicClaimToken,
+                  statusCode: 201,
+                  contentType: 'application/json; charset=utf-8',
+                  responseBody: JSON.stringify({
+                    ok: true,
+                    booking: committed.booking,
+                    personId: committed.personId,
+                    companyId: committed.companyId,
+                    availability_status: externalBusy.availability_status,
+                    delivery_pending: true,
+                  }),
+                  ttlMs: IDEMPOTENCY_TTL_MS,
+                });
+              },
+            }
+          : {}),
+      });
+      if (publicCompletedInsideTx) {
+        publicCompletedInTx = true;
+        publicShouldRelease = false;
+      }
+      const dispatched = await buyerEffects.dispatchByKey(verified.orgId, out.outboxEffectKey);
+
+      const responsePayload = {
+        ok: true,
+        booking: out.booking,
+        personId: out.personId,
+        companyId: out.companyId,
+        availability_status: externalBusy.availability_status,
+        cadences_paused: dispatched.cadencesPaused,
+        calendar_event: dispatched.calendarEvent,
+        delivery_pending: dispatched.deliveryPending,
+        ...(dispatched.deliveryPending ? { pending_effects: dispatched.pendingEffects } : {}),
+      };
+      if (usePublicIdem && idemKey) {
+        c.header('X-Idempotency-Key', idemKey);
+      }
+      return c.json(responsePayload, 201);
+    } finally {
+      if (publicShouldRelease && !publicCompletedInTx && restIdempotency && idemKey) {
+        await restIdempotency
+          .release(verified.orgId, {
+            actorScope: publicActorScope,
+            idempotencyKey: idemKey,
+            requestDigestSha256: publicDigest,
+            claimToken: publicClaimToken,
+          })
+          .catch(() => {});
+      }
+    }
   });
 
   // =========================================================================
@@ -7454,6 +8698,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const preset = typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(cfgJson.packages, preset);
     const annualDiscountPct = annualDiscount(cfgJson.annual_discount_pct);
+    const currency =
+      typeof cfgJson.currency === 'string' && cfgJson.currency.trim()
+        ? cfgJson.currency.trim().toUpperCase()
+        : 'USD';
     const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
       ok: true,
@@ -7461,6 +8709,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       estimator: {
         slug: typeof portal.slug === 'string' ? portal.slug : 'pricing-estimator',
         preset,
+        currency,
         eyebrow:
           typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Interactive Pricing & Scope',
         title:
@@ -7503,7 +8752,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const preset = typeof portalCfg.preset === 'string' ? portalCfg.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(portalCfg.packages, preset);
     const annualDiscountPct = annualDiscount(portalCfg.annual_discount_pct);
-    const totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct);
+    const estimatorCurrency =
+      typeof portalCfg.currency === 'string' && portalCfg.currency.trim()
+        ? portalCfg.currency.trim().toUpperCase()
+        : 'USD';
+    let totals;
+    try {
+      totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct, {
+        currency: estimatorCurrency,
+      });
+    } catch (err) {
+      if (err instanceof QuotePricingError) {
+        throw new CrmDomainError(err.status, err.code, err.message, err.details);
+      }
+      throw err;
+    }
     if (totals.line_items.length === 0) {
       throw new CrmDomainError(422, 'INVALID_SELECTIONS', 'Select at least one valid package to generate an estimate');
     }
@@ -7531,11 +8794,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
       company_name: inferredCompany,
       domain: parsed.domain,
       industry: parsed.industry,
-      estimated_annual_cents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      estimated_annual_cents:
+        totals.annualized_recurring_cents > 0 ? totals.annualized_recurring_cents : totals.quote_total_cents,
       source: `pricing_estimator:${formSlug}`,
       create_deal: true,
       deal_title: `Self-Serve Proposal: ${inferredCompany}`,
       deal_amount_cents: totals.quote_total_cents,
+      deal_currency: totals.currency,
       pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
@@ -7592,10 +8857,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const dealId = String(routed.deal.id);
       const quoteOut = await cfg.repo.createQuote(routeCtx, dealId, {
         title: `${inferredCompany} Custom Estimate (${parsed.billing_cycle === 'annual' ? 'Annual' : 'Monthly'})`,
-        currency: 'USD',
+        currency: totals.currency,
         recipient_email: parsed.email,
-        sync_to_deal: true,
-        line_items: totals.line_items.map(({ line_total_cents: _lt, ...li }) => li),
+        sync_to_deal: portalCfg.sync_quote_to_deal === true,
+        line_items: totals.line_items.map(({ line_total_cents: _lt, billing_frequency: _bf, ...li }) => li),
       });
       quoteId = String(quoteOut.quote.id);
 
@@ -7648,7 +8913,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       domain: parsed.domain,
       title: parsed.title,
       industry: parsed.industry,
-      estimatedAnnualCents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      estimatedAnnualCents:
+        totals.annualized_recurring_cents > 0 ? totals.annualized_recurring_cents : totals.quote_total_cents,
       notes: parsed.notes,
       heardAboutUs: parsed.heard_about_us,
       utmSource: parsed.utm_source,
@@ -7659,12 +8925,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       scoringPolicy,
     });
 
+    const estimateTotalFormatted = formatCanonicalMoney(totals.quote_total_cents, totals.currency, {
+      trimTrailingZeroDecimals: true,
+    });
+
     await workspace
       .createAccountMemory(routeCtx, {
         object_slug: routed.deal?.id ? 'deal' : 'company',
         record_id: String(routed.deal?.id ?? routed.company.id),
         category: 'enrichment',
-        summary: `${qual.rationale} Generated instant $${Math.round(totals.quote_total_cents / 100).toLocaleString()} proposal room.`,
+        summary: `${qual.rationale} Generated instant ${estimateTotalFormatted} proposal room.`,
         details: {
           grade: qual.grade,
           gtm_tier: qual.gtmTier,
@@ -7692,7 +8962,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         recordId: String(routed.deal?.id ?? routed.person.id),
         dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
         personId: String(routed.person.id),
-        headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : 'Self-Serve'} $${Math.round(totals.quote_total_cents / 100).toLocaleString()} estimate: follow up with ${parsed.first_name} at ${inferredCompany}`,
+        headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : 'Self-Serve'} ${estimateTotalFormatted} estimate: follow up with ${parsed.first_name} at ${inferredCompany}`,
         rationale: `${qual.rationale}${quoteRoomUrl ? ` Instant 1:1 Proposal Room: ${quoteRoomUrl}` : ''}`,
         draftReplySubject: qual.draftSubject,
         draftReplyText: `${qual.draftReplyText}${quoteRoomUrl ? `\n\nYour interactive proposal room is ready here: ${quoteRoomUrl}` : ''}`,
@@ -7756,10 +9026,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
         quote_room_url: quoteRoomUrl,
         quote_room_embed_url: quoteRoomEmbedUrl,
         booking_handoff_url: bookingHandoffUrl,
+        currency: totals.currency,
         quote_total_cents: totals.quote_total_cents,
         monthly_recurring_cents: totals.monthly_recurring_cents,
         annual_recurring_cents: totals.annual_recurring_cents,
         one_time_cents: totals.one_time_cents,
+        one_time_total_cents: totals.one_time_total_cents,
+        initial_due_cents: totals.initial_due_cents,
+        contract_term_months: totals.contract_term_months,
+        total_contract_value_cents: totals.total_contract_value_cents,
         gtm_tier: qual.gtmTier,
         qualification_score: qual.score,
       },
@@ -7845,8 +9120,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const nowIso = new Date().toISOString();
     const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
 
+    const incomingConsent: 'granted' | 'withdrawn' | undefined =
+      parsed.person?.consent_state === 'withdrawn'
+        ? 'withdrawn'
+        : parsed.person?.consent_state === 'granted'
+          ? 'granted'
+          : undefined;
+
+    const resolveStickyConsent = (
+      storedConsent: unknown,
+    ): 'granted' | 'withdrawn' | 'unknown' => {
+      const existing =
+        storedConsent === 'withdrawn' || storedConsent === 'granted' || storedConsent === 'unknown'
+          ? storedConsent
+          : 'unknown';
+      if (existing === 'withdrawn' || incomingConsent === 'withdrawn') return 'withdrawn';
+      if (incomingConsent === 'granted') return 'granted';
+      return existing;
+    };
+
     // Pre-check person-level submission idempotency before creating any company without a business domain,
     // so retries with consumer domains or missing domains never spawn duplicate company records.
+    // Never short-circuit when the incoming payload withdraws consent on a non-withdrawn contact.
     if (submissionId && parsed.person?.email) {
       const preEmail = parsed.person.email.trim().toLowerCase();
       const preLookup = await cfg.repo
@@ -7857,10 +9152,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .catch(() => ({ rows: [] as Record<string, unknown>[] }));
       const existingPrePerson = preLookup.rows[0];
       const existingPreCf = (existingPrePerson?.custom_fields as Record<string, unknown> | undefined) ?? {};
-      if (existingPrePerson && findDuplicateCaptureSubmission(existingPreCf, submissionId)) {
+      let preDurablySuppressed = false;
+      if (existingPrePerson) {
+        const preEmails = [
+          preEmail,
+          ...extractPersonEmailIdentities(existingPrePerson).allEmails,
+        ];
+        preDurablySuppressed = await withOrgRead(cfg.repo.pool, actor.orgId, async (client) => {
+          const supEmails = await findSuppressedEmailsTx(client, preEmails);
+          if (supEmails.size > 0) return true;
+          const supIds = await findSuppressedPersonIdsTx(client, [String(existingPrePerson.id)]);
+          return supIds.has(String(existingPrePerson.id));
+        });
+      }
+      const needsConsentWithdrawal =
+        (incomingConsent === 'withdrawn' || preDurablySuppressed) &&
+        existingPrePerson?.consent_state !== 'withdrawn';
+      if (existingPrePerson && !needsConsentWithdrawal && findDuplicateCaptureSubmission(existingPreCf, submissionId)) {
         const lockedOrigin = normalizeOriginBucket(existingPreCf.origin_bucket, parsed.origin_bucket);
         const laneRaw = typeof existingPreCf.gtm_motion_lane === 'string' ? existingPreCf.gtm_motion_lane.toUpperCase() : 'LOW';
         const lane = laneRaw === 'HIGH' ? 'HIGH' : laneRaw === 'MID' ? 'MID' : 'LOW';
+        const existingConsent = preDurablySuppressed
+          ? 'withdrawn'
+          : String(existingPrePerson.consent_state ?? 'unknown');
         return c.json(
           {
             ok: true,
@@ -7881,6 +9195,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
               total_score: typeof existingPreCf.gtm_score === 'number' ? existingPreCf.gtm_score : 0,
               promoted: Boolean(existingPreCf.gtm_promoted),
             },
+            consent_state: existingConsent,
+            suppressed_contacts: existingConsent === 'withdrawn' ? 1 : 0,
             proposal_queued: false,
             notification_status: 'skipped',
           },
@@ -8058,6 +9374,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         last_name: lastName,
         ...(parsed.person.title ? { title: parsed.person.title } : {}),
         ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
+        ...(incomingConsent ? { consent_state: incomingConsent } : {}),
         custom_fields: buildPersonCf(null),
       };
       if (email) {
@@ -8068,6 +9385,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           { ...baseFields, primary_email: email },
           (stored, patch) => ({
             ...patch,
+            consent_state: resolveStickyConsent(stored.consent_state),
             custom_fields: buildPersonCf(stored),
           }),
         );
@@ -8079,6 +9397,34 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const primaryRecord = personRecord ?? companyRecord;
     const primarySlug = personRecord ? 'person' : 'company';
     const primaryId = String(primaryRecord!.id);
+    const captureCandidateEmails = [
+      ...(parsed.person?.email ? [parsed.person.email] : []),
+      ...(personRecord ? extractPersonEmailIdentities(personRecord).allEmails : []),
+    ];
+    let durablySuppressed = false;
+    if (captureCandidateEmails.length > 0 || personRecord?.id) {
+      durablySuppressed = await withOrgRead(cfg.repo.pool, actor.orgId, async (client) => {
+        if (captureCandidateEmails.length > 0) {
+          const sup = await findSuppressedEmailsTx(client, captureCandidateEmails);
+          if (sup.size > 0) return true;
+        }
+        if (personRecord?.id) {
+          const supIds = await findSuppressedPersonIdsTx(client, [String(personRecord.id)]);
+          if (supIds.has(String(personRecord.id))) return true;
+        }
+        return false;
+      });
+    }
+    const effectivePersonConsent = personRecord
+      ? durablySuppressed
+        ? 'withdrawn'
+        : String(personRecord.consent_state ?? 'unknown')
+      : durablySuppressed
+        ? 'withdrawn'
+        : null;
+    const isConsentWithdrawn = effectivePersonConsent === 'withdrawn' || durablySuppressed;
+    const suppressedContacts = isConsentWithdrawn ? 1 : 0;
+
     if (deduplicated) {
       const existingCf = (primaryRecord!.custom_fields as Record<string, unknown> | undefined) ?? {};
       const lockedOrigin = normalizeOriginBucket(existingCf.origin_bucket, parsed.origin_bucket);
@@ -8104,6 +9450,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
             total_score: typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : 0,
             promoted: Boolean(existingCf.gtm_promoted),
           },
+          consent_state: effectivePersonConsent,
+          suppressed_contacts: suppressedContacts,
           proposal_queued: false,
           notification_status: 'skipped',
         },
@@ -8116,11 +9464,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         object_slug: primarySlug,
         record_id: primaryId,
         kind: 'note',
-        summary: `GTM Router (${decision.motion_lane} lane · ${decision.total_score}/100 · origin=${mergedOrigin.origin_bucket}${decision.promoted ? ' · PROMOTED' : ''})`,
+        summary: `GTM Router (${decision.motion_lane} lane · ${decision.total_score}/100 · origin=${mergedOrigin.origin_bucket}${decision.promoted ? ' · PROMOTED' : ''}${isConsentWithdrawn ? ' · OPT-OUT SUPPRESSED' : ''})`,
         body_text: [
           `Latest capture bucket: ${parsed.origin_bucket} (${parsed.event_type})`,
           `Immutable origin bucket: ${mergedOrigin.origin_bucket}`,
           `Signals: ${decision.reasons.join(' · ')}`,
+          ...(isConsentWithdrawn ? ['Consent state: withdrawn (outbound outreach and auto-enrichment suppressed)'] : []),
           ...(parsed.note?.trim() ? [`Note: ${parsed.note.trim()}`] : []),
           ...(parsed.source_url ? [`Source: ${parsed.source_url}`] : []),
         ].join('\n'),
@@ -8128,7 +9477,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       .catch(() => null);
 
     let proposalQueued = false;
-    if (decision.motion_lane === 'HIGH') {
+    if (decision.motion_lane === 'HIGH' && !isConsentWithdrawn) {
       const existingPending = await wave6.listAgentProposals(actor, { status: 'pending', limit: 50 }).catch(() => []);
       const alreadyPending = existingPending.some(
         (p) => String(p.record_id) === primaryId && String(p.intent) === 'gtm_router_high_lane',
@@ -8191,6 +9540,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           capture_event_count: mergedOrigin.capture_event_count,
           distinct_bucket_count: mergedOrigin.distinct_bucket_count,
           router: decision,
+          consent_state: effectivePersonConsent,
+          suppressed_contacts: suppressedContacts,
           proposal_queued: proposalQueued,
           notification_status: notificationStatus,
         },
@@ -8211,6 +9562,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         capture_event_count: mergedOrigin.capture_event_count,
         distinct_bucket_count: mergedOrigin.distinct_bucket_count,
         router: decision,
+        consent_state: effectivePersonConsent,
+        suppressed_contacts: suppressedContacts,
         proposal_queued: proposalQueued,
         notification_status: 'skipped',
       },
@@ -9202,6 +10555,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         const mailboxes = await phase2.listMailboxes(actor);
         const existingRuns = await openRuns(recordIds);
         const eligibilityFlags = await phase2.getCommercialEligibilityFlags(actor, recordIds);
+        const suppressedPersonIds = await findSuppressedPersonIds(cfg.repo.pool, actor.orgId, recordIds);
 
         const people = personRecords
           .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
@@ -9212,7 +10566,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
               id: pid,
               primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
               primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
-              consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
+              consent_state: suppressedPersonIds.has(pid)
+                ? 'withdrawn'
+                : typeof r.consent_state === 'string'
+                  ? r.consent_state
+                  : 'unknown',
               is_existing_customer: flags?.is_existing_customer ?? false,
               has_open_critical_support: flags?.has_open_critical_support ?? false,
             };
@@ -9340,7 +10698,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       hasApprovalWarrant = true;
     }
     const out = await advanceRepCadenceStep(workerDeps, actor, cadenceId, { hasApprovalWarrant });
-    return c.json({ ok: true, ...out });
+    return c.json({
+      ok: true,
+      ...out,
+      ...(out.proposalId ? { proposal_id: out.proposalId } : {}),
+      ...(out.governanceUrl ? { governance_url: out.governanceUrl } : {}),
+    });
   });
 
   app.post('/v1/cadences/:id/pause', async (c) => {
@@ -9378,13 +10741,85 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
     const parsed = chunkedCsvIngestRequestSchema.parse(await c.req.json());
-    const out = await runChunkedCsvIngest(workerDeps, actor, {
-      objectSlug: parsed.object_slug,
-      uniqueField: parsed.unique_field,
-      csvText: parsed.csv_text,
-      chunkSize: parsed.chunk_size,
-    });
-    return c.json({ ok: true, ...out }, 201);
+    const idemCtx = c.get('restIdempotency');
+    try {
+      const out = await runChunkedCsvIngest(workerDeps, actor, {
+        objectSlug: parsed.object_slug,
+        uniqueField: parsed.unique_field,
+        csvText: parsed.csv_text,
+        chunkSize: parsed.chunk_size,
+        chunkIndex: parsed.chunk_index,
+        manifestId: parsed.manifest_id,
+        fileSha256: parsed.file_sha256,
+        resume: parsed.resume,
+        mapping: parsed.mapping,
+        restIdempotencyKey: idemCtx?.idempotencyKey ?? null,
+      });
+      return c.json({ ok: true, ...out }, 201);
+    } catch (err) {
+      if (err instanceof CsvMalformedError) {
+        throw new CrmDomainError(422, 'MALFORMED_CSV', err.message, err.details);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/bulk/csv/manifests', async (c) => {
+    const actor = c.get('actor');
+    const rawObjectSlug = c.req.query('object_slug')?.trim();
+    const rawFileSha256 = c.req.query('file_sha256')?.trim();
+    const rawUniqueField = c.req.query('unique_field')?.trim();
+    const rawLimit = c.req.query('limit')?.trim();
+
+    let objectSlug: string | undefined;
+    if (rawObjectSlug) {
+      const check = slugSchema.safeParse(rawObjectSlug);
+      if (!check.success) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', `Invalid object_slug '${rawObjectSlug}'`);
+      }
+      objectSlug = check.data;
+    }
+
+    let fileSha256: string | undefined;
+    if (rawFileSha256) {
+      if (!/^[0-9a-f]{64}$/i.test(rawFileSha256)) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'file_sha256 must be a 64-character lowercase hex SHA-256 digest');
+      }
+      fileSha256 = rawFileSha256.toLowerCase();
+    }
+
+    let uniqueField: string | undefined;
+    if (rawUniqueField) {
+      const check = fieldSlugSchema.safeParse(rawUniqueField);
+      if (!check.success) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', `Invalid unique_field '${rawUniqueField}'`);
+      }
+      uniqueField = check.data;
+    }
+
+    let limit = 20;
+    if (rawLimit) {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'limit must be an integer between 1 and 100');
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'limit must be an integer between 1 and 100');
+      }
+      limit = parsedLimit;
+    }
+
+    c.header('cache-control', 'no-store');
+    const manifests =
+      typeof cfg.repo.listIncompleteImportManifests === 'function'
+        ? await cfg.repo.listIncompleteImportManifests(actor, {
+            objectSlug,
+            fileSha256,
+            uniqueField,
+            limit,
+          })
+        : [];
+    return c.json({ ok: true, manifests });
   });
 
   // =========================================================================
@@ -9455,17 +10890,49 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/snapshots/export.ndjson', async (c) => {
     const actor = c.get('actor');
     const policy = await snapshotReportPolicy(actor);
-    const rows = await phase4.listSnapshotExportRows(actor.orgId);
-    const filtered = filterAndMaskRevenueReport({ rows }, policy);
+    const rawLimit = c.req.query('limit');
+    let limit = DEFAULT_SNAPSHOT_EXPORT_LIMIT;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new CrmDomainError(
+          422,
+          'INVALID_REQUEST',
+          `limit must be an integer between 1 and ${MAX_SNAPSHOT_EXPORT_LIMIT}`,
+        );
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_SNAPSHOT_EXPORT_LIMIT) {
+        throw new CrmDomainError(
+          422,
+          'INVALID_REQUEST',
+          `limit must be an integer between 1 and ${MAX_SNAPSHOT_EXPORT_LIMIT}`,
+        );
+      }
+      limit = parsedLimit;
+    }
+    const cursor = c.req.query('cursor') || undefined;
+    const page = await phase4.listSnapshotExportPage(actor.orgId, { limit, cursor });
+    const filtered = filterAndMaskRevenueReport({ rows: page.rows }, policy);
     const hideDealId = getObjectRule(policy, 'deal').hidden_fields.includes('id');
     const ndjson = filtered.rows.map((row) => {
       const visible = applyReadFieldMask(row, policy, 'deal');
       if (hideDealId) delete visible.deal_id;
       return JSON.stringify(visible);
     }).join('\n');
+    const headers: Record<string, string> = {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'x-export-row-count': String(filtered.rows.length),
+      'x-export-truncated': page.truncated ? 'true' : 'false',
+      'x-export-limit-rows': String(page.limit),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    };
+    if (page.truncated && page.nextCursor) {
+      headers['x-export-next-cursor'] = page.nextCursor;
+    }
     return new Response(ndjson, {
       status: 200,
-      headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+      headers,
     });
   });
 
@@ -9481,7 +10948,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       dealsCsv: parsed.deals_csv,
       dryRun: parsed.dry_run,
       numberFormat: parsed.number_format,
+      dateFormat: parsed.date_format,
       confirmAmbiguousMatches: parsed.confirm_ambiguous_matches,
+      stageMap: parsed.stage_map,
     });
     return c.json({ ok: true, ...out }, parsed.dry_run ? 200 : 201);
   });
@@ -9681,7 +11150,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue proposals');
     }
-    const parsed = queueAgentProposalRequestSchema.parse(await c.req.json());
+    const rawBody = (await c.req.json()) as Record<string, unknown> | null;
+    if (rawBody && typeof rawBody === 'object' && rawBody.kind === 'cadence_send') {
+      throw new CrmDomainError(
+        403,
+        'CADENCE_PROPOSAL_SYSTEM_ONLY',
+        "Proposals with kind 'cadence_send' are system-managed by the cadence worker and cannot be queued externally.",
+      );
+    }
+    const parsed = queueAgentProposalRequestSchema.parse(rawBody);
     const proposal = await wave6.createAgentProposal(actor, {
       kind: parsed.kind,
       intent: parsed.intent,
@@ -9715,6 +11192,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot decide agent proposals');
     }
+    if (isAgentActor(actor) || /^(?:agent|mcp):/i.test((actor.actorId ?? '').trim())) {
+      throw new CrmDomainError(
+        403,
+        'AGENT_APPROVAL_FORBIDDEN',
+        'Agents cannot approve or decline agent proposals; human review is required.',
+      );
+    }
     const proposalId = c.req.param('id');
     const parsed = decideAgentProposalRequestSchema.parse(await c.req.json());
     const proposal = await wave6.getAgentProposal(actor, proposalId);
@@ -9724,6 +11208,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     if (proposal.status !== 'pending') {
       throw new CrmDomainError(409, 'PROPOSAL_ALREADY_DECIDED', 'This proposal already has a decision. Refresh to review it.');
+    }
+
+    if (proposal.kind === 'cadence_send') {
+      const cadenceResult = await decideCadenceSendProposal(
+        {
+          workerDeps,
+          wave6,
+          phase2,
+          effectiveLedger: effectiveLedger ?? null,
+          emitEvent: async (orgId, eventName, props) => {
+            await events.emit(orgId, eventName, props);
+          },
+          isAgentActor,
+        },
+        actor,
+        proposal,
+        parsed,
+        c.req.header('x-archway-warrant') ?? undefined,
+      );
+      return c.json(cadenceResult.body, cadenceResult.status as 200 | 202);
     }
 
     if (parsed.decision === 'decline') {
@@ -9764,8 +11268,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return c.json({ ok: true, status: 'approved', proposal: reviewed });
     }
 
+    const proposalExecutorDeps = {
+      repo: cfg.repo,
+      wave6,
+      mailTransport,
+      mailFrom: cfg.mailFrom,
+      replyToDomain: cfg.replyToDomain,
+      replySigningSecret: cfg.replySigningSecret,
+      shadowEnabled: shadow?.enabled,
+      resolveActorPolicy,
+      emitEvent: async (orgId: string, eventName: string, props: Record<string, unknown>) => {
+        await events.emit(orgId, eventName, props);
+      },
+    };
+
+    const prevalidation = await prevalidateProposalExecution(proposalExecutorDeps, actor, approval);
+
+    if (approval.kind === 'reply') {
+      const recipientSup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, approval.recipient);
+      if (recipientSup.suppressed) {
+        throw new CrmDomainError(
+          403,
+          'CONSENT_WITHDRAWN',
+          'The recipient email is suppressed and cannot receive outbound mail.',
+        );
+      }
+      const suppressedIds = await findSuppressedPersonIds(cfg.repo.pool, actor.orgId, [approval.personId]);
+      if (suppressedIds.has(approval.personId)) {
+        throw new CrmDomainError(
+          403,
+          'CONSENT_WITHDRAWN',
+          'The recipient has a suppressed email address and cannot receive outbound mail.',
+        );
+      }
+    }
+
     let grant: { ledger: ActionLedgerPort; actionId: string; warrant: string } | undefined;
-    if (approval.kind === 'reply' || proposal.risk === 'high') {
+    const requiresWarrant =
+      approval.kind === 'reply' || proposal.risk === 'high' || prevalidation.requiresWarrant;
+    if (requiresWarrant) {
       if (!effectiveLedger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to approve this proposal.');
       }
@@ -9827,69 +11368,91 @@ export function createCrmApp(cfg: CrmApiConfig) {
     };
 
     const ledgerActionId = grant?.actionId ?? null;
-    // Commit the winning decision before delivery. An interrupted send stays approved for reconciliation.
+    // Enforce strict lifecycle: pending -> approved -> executing -> executed | failed | delivery_uncertain.
     await wave6.updateAgentProposalDecision(actor, proposalId, {
       status: 'approved',
       ledgerActionId,
       recipient: approval.kind === 'reply' ? { email: approval.recipient, personId: approval.personId } : undefined,
     });
+    await wave6.updateAgentProposalDecision(actor, proposalId, {
+      status: 'executing',
+      ledgerActionId,
+    });
 
-    let mailResult: { provider: string; messageId: string } | null = null;
-    if (approval.kind === 'reply') {
-      const replyTo = buildSignedRecordReplyTo(
-        actor.orgId,
-        'proposal',
-        proposalId,
-        cfg.replyToDomain,
-        cfg.replySigningSecret,
-      );
-      try {
-        const sent = await mailTransport.send({
-          to: [approval.recipient],
-          from: cfg.mailFrom,
-          replyTo,
-          subject: approval.subject,
-          text: approval.text,
-          category: 'quote_proposal',
-          idempotencyKey: `agent_prop_${proposalId}`,
-          orgId: actor.orgId,
-          tags: { org_id: actor.orgId, proposal_id: proposalId },
-        });
-        if (!sent.messageId?.trim()) throw new Error('Missing delivery acknowledgement');
-        mailResult = { provider: sent.provider, messageId: sent.messageId };
-      } catch (err) {
-        const blocked = err instanceof MailPolicyError;
-        await completeLedger(blocked ? 'failed' : 'unknown');
-        if (blocked) throw err;
-        throw new CrmDomainError(502, 'DELIVERY_UNCONFIRMED', 'Delivery could not be confirmed. Check the provider before sending another reply.');
-      }
+    const outcome = await executeClaimedProposalEffect(proposalExecutorDeps, actor, proposal, approval, {
+      proposalId,
+      ledgerActionId,
+      hasApprovalWarrant: Boolean(grant),
+      completeLedger,
+    });
+
+    let ledgerReceiptId: string | null = null;
+    try {
+      ledgerReceiptId = await completeLedger('succeeded');
+    } catch (err) {
+      await wave6
+        .updateAgentProposalDecision(actor, proposalId, {
+          status: 'delivery_uncertain',
+          ledgerActionId,
+          failureReason: err instanceof Error ? err.message : 'LEDGER_RECEIPT_UNCONFIRMED',
+          executionResult: outcome.effect,
+        })
+        .catch(() => null);
+      throw err;
     }
 
-    const ledgerReceiptId = await completeLedger('succeeded');
     const updated = await wave6.updateAgentProposalDecision(actor, proposalId, {
       status: 'executed',
       ledgerActionId,
       ledgerReceiptId,
-      activitySummary: mailResult && approval.kind === 'reply'
-        ? `Approved & sent Reply Agent response (${String(proposal.intent)}) to ${approval.recipient} via ${mailResult.provider}`
-        : `Approved & executed Reply Agent proposal (${String(proposal.intent)}): ${String(proposal.headline)}`,
+      executionResult: outcome.effect,
+      activitySummary: outcome.activitySummary,
     });
+
+    const decidedAt = new Date().toISOString();
+    const { mailResult, mailClassification } = outcome;
+    if (mailResult && mailClassification && approval.kind === 'reply') {
+      await events.emit(actor.orgId, mailClassification.event_name, {
+        proposal_id: proposalId,
+        object_slug: String(proposal.object_slug ?? 'deal'),
+        record_id: String(proposal.record_id ?? ''),
+        to_email: approval.recipient,
+        sender_email: cfg.mailFrom,
+        subject: approval.subject,
+        provider: mailResult.provider,
+        transport_provider: mailResult.provider,
+        provider_message_id: mailResult.messageId,
+        simulated: mailClassification.simulated,
+        delivery_status: mailClassification.delivery_status,
+        occurred_at: decidedAt,
+      });
+    }
 
     await events.emit(actor.orgId, 'crm_agent_proposal_executed', {
       proposal_id: proposalId,
       intent: String(proposal.intent),
       kind: String(proposal.kind),
+      effect: outcome.effect,
       provider: mailResult?.provider ?? null,
+      simulated: mailClassification?.simulated ?? false,
+      delivery_status: mailClassification?.delivery_status ?? null,
       ledger_receipt_id: ledgerReceiptId,
-      occurred_at: new Date().toISOString(),
+      occurred_at: decidedAt,
     });
 
     return c.json({
       ok: true,
       status: 'executed',
       proposal: updated,
+      effect: outcome.effect,
+      ...(outcome.deal ? { deal: outcome.deal } : {}),
+      ...(outcome.task ? { task: outcome.task } : {}),
+      ...(outcome.activity ? { activity: outcome.activity } : {}),
+      ...(outcome.link ? { link: outcome.link } : {}),
       provider: mailResult?.provider ?? null,
       providerMessageId: mailResult?.messageId ?? null,
+      simulated: mailClassification?.simulated ?? false,
+      delivery_status: mailClassification?.delivery_status ?? null,
       ledgerActionId,
       ledgerReceiptId,
     });
@@ -10236,69 +11799,323 @@ export function createCrmApp(cfg: CrmApiConfig) {
     // Validate target record exists under FORCE RLS before any external mail send
     await cfg.repo.getRecord(actor, slug, recordId);
 
-    // Fail closed if recipient has withdrawn consent in this org
-    const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
-    if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
-      throw new MailPolicyError(
-        'CONSENT_WITHDRAWN',
-        `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+    const headerIdemKey = c.req.header('idempotency-key')?.trim() || '';
+    const requestDigest = computeComposeEmailIntentDigest(slug, recordId, parsed);
+    const intentKey = headerIdemKey
+      ? headerIdemKey.length <= 240
+        ? `compose:${headerIdemKey}`
+        : `compose:sha256:${createHash('sha256').update(headerIdemKey).digest('hex')}`
+      : `compose_once:${randomUUID()}`;
+    const stableKey = headerIdemKey || `compose_${requestDigest.slice(0, 32)}`;
+    const useDurableIntent = isLivePostgresPool(cfg.repo.pool);
+
+    let transportProvider = '';
+    let providerMessageId = '';
+    let senderEmail = '';
+    let mailboxId: string | null = parsed.mailbox_id ?? null;
+    let resolvedThreadId: string | null = parsed.thread_id?.trim() || null;
+    let resolvedRfcMessageId: string | null = null;
+    let replyTo: string | null = null;
+    let classified!: ClassifiedMailDelivery;
+    let mailboxSendMeta: { personId: string | null; privacyTier: string } | null = null;
+    let skipTransport = false;
+
+    if (useDurableIntent) {
+      const intentRes = await beginOutboundMailIntent(
+        { pool: cfg.repo.pool, orgId: actor.orgId },
+        {
+          intentKey,
+          requestDigest,
+          recipientEmail: parsed.to_email,
+          mailboxId: parsed.mailbox_id ?? null,
+        },
       );
+      if (intentRes.kind === 'conflict') {
+        throw new CrmDomainError(
+          409,
+          'IDEMPOTENCY_KEY_REUSED',
+          'Idempotency-Key was already used with a different compose-email payload.',
+          { intent_key: intentKey },
+        );
+      }
+      if (intentRes.kind === 'delivery_uncertain') {
+        throw new CrmDomainError(
+          409,
+          'EMAIL_DELIVERY_UNCERTAIN',
+          'A prior outbound email with this Idempotency-Key is still in flight or has an uncertain delivery status. Reconcile sent mail before retrying with a fresh key.',
+          {
+            intent_key: intentKey,
+            state: intentRes.intent.state,
+            provider_message_id: intentRes.intent.provider_message_id,
+            reconciliation_required: true,
+          },
+        );
+      }
+      if (intentRes.kind === 'completed' && intentRes.intent.response_json) {
+        return c.json(intentRes.intent.response_json, 201);
+      }
+      if (intentRes.kind === 'resume_after_accept') {
+        skipTransport = true;
+        const meta = (intentRes.intent.response_json ?? {}) as Record<string, unknown>;
+        transportProvider =
+          intentRes.intent.transport_provider ??
+          (typeof meta.transport_provider === 'string' ? meta.transport_provider : mailTransport.provider);
+        providerMessageId =
+          intentRes.intent.provider_message_id ??
+          (typeof meta.provider_message_id === 'string' ? meta.provider_message_id : '');
+        senderEmail = typeof meta.sender_email === 'string' ? meta.sender_email : cfg.mailFrom;
+        mailboxId = intentRes.intent.mailbox_id ?? (typeof meta.mailbox_id === 'string' ? meta.mailbox_id : mailboxId);
+        resolvedThreadId = typeof meta.thread_id === 'string' ? meta.thread_id : resolvedThreadId;
+        resolvedRfcMessageId = typeof meta.rfc_message_id === 'string' ? meta.rfc_message_id : null;
+        replyTo = typeof meta.reply_to === 'string' ? meta.reply_to : null;
+        classified = classifyMailDeliveryResult({
+          provider: transportProvider,
+          messageId: providerMessageId,
+          simulated: intentRes.intent.simulated,
+          delivery_status:
+            typeof meta.delivery_status === 'string'
+              ? (meta.delivery_status as MailboxDeliveryStatus)
+              : undefined,
+        });
+        if (mailboxId) {
+          mailboxSendMeta = {
+            personId: typeof meta.person_id === 'string' ? meta.person_id : null,
+            privacyTier: typeof meta.privacy_tier === 'string' ? meta.privacy_tier : 'metadata_only',
+          };
+        }
+      }
     }
 
-    const replyTo = buildSignedRecordReplyTo(
-      actor.orgId,
-      slug,
-      recordId,
-      cfg.replyToDomain,
-      cfg.replySigningSecret,
-    );
-    const stableKey =
-      c.req.header('idempotency-key')?.trim() ||
-      `compose_${createHash('sha256')
-        .update(`${actor.orgId}:${recordId}:${parsed.to_email.toLowerCase()}:${parsed.subject}:${parsed.text}`)
-        .digest('hex')
-        .slice(0, 32)}`;
-    const sent = await mailTransport.send({
-      to: [parsed.to_email],
-      from: cfg.mailFrom,
-      replyTo,
-      subject: parsed.subject,
-      text: parsed.text,
-      category: 'quote_proposal',
-      idempotencyKey: stableKey,
-      orgId: actor.orgId,
-      tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
-    });
+    if (!skipTransport) {
+      try {
+        if (parsed.mailbox_id) {
+          const sent = await executeMailboxSendForActor(actor, parsed.mailbox_id, {
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            threadId: parsed.thread_id,
+            inReplyTo: parsed.in_reply_to_message_id,
+            references: parsed.references,
+            idempotencyKey: stableKey,
+            explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
+          });
+          transportProvider = sent.provider;
+          providerMessageId = sent.externalMessageId;
+          senderEmail = sent.senderEmail;
+          resolvedThreadId = sent.threadId;
+          resolvedRfcMessageId = sent.rfcMessageId;
+          classified = sent.classified;
+          mailboxSendMeta = {
+            personId: sent.state.personId,
+            privacyTier: String(sent.mailbox.privacy_tier ?? 'metadata_only'),
+          };
+        } else {
+          // Fail closed if recipient has durable suppression or withdrawn consent (primary, secondary, renamed, or archived)
+          if (isLivePostgresPool(cfg.repo.pool)) {
+            const sup = await checkEmailSuppression(cfg.repo.pool, actor.orgId, parsed.to_email);
+            if (sup.suppressed) {
+              throw new MailPolicyError(
+                'CONSENT_WITHDRAWN',
+                `Cannot send email to ${parsed.to_email}: recipient is suppressed (${sup.reason ?? 'consent_withdrawn'})`,
+              );
+            }
+          } else {
+            const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
+            if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
+              throw new MailPolicyError(
+                'CONSENT_WITHDRAWN',
+                `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+              );
+            }
+          }
+
+          replyTo = buildSignedRecordReplyTo(
+            actor.orgId,
+            slug,
+            recordId,
+            cfg.replyToDomain,
+            cfg.replySigningSecret,
+          );
+          const sent = await mailTransport.send({
+            to: [parsed.to_email],
+            from: cfg.mailFrom,
+            replyTo,
+            subject: parsed.subject,
+            text: parsed.text,
+            category: 'quote_proposal',
+            idempotencyKey: stableKey,
+            orgId: actor.orgId,
+            tags: { org_id: actor.orgId, object_slug: slug, record_id: recordId },
+          });
+          transportProvider = sent.provider;
+          providerMessageId = sent.messageId;
+          senderEmail = cfg.mailFrom;
+          classified = classifyMailDeliveryResult({
+            provider: sent.provider,
+            messageId: sent.messageId,
+            shadow: shadow?.enabled,
+          });
+        }
+      } catch (transportErr) {
+        if (useDurableIntent) {
+          const errCode =
+            transportErr instanceof CrmDomainError || transportErr instanceof MailPolicyError
+              ? transportErr.code
+              : null;
+          const isUncertain =
+            errCode === 'MAILBOX_DELIVERY_UNCONFIRMED' || errCode === 'MAILBOX_SEND_DELIVERY_UNCERTAIN';
+          const errMsg = transportErr instanceof Error ? transportErr.message : String(transportErr);
+          if (isUncertain) {
+            await markOutboundMailIntentUncertain(
+              { pool: cfg.repo.pool, orgId: actor.orgId },
+              { intentKey, error: errMsg, transportProvider: transportProvider || null },
+            ).catch(() => {});
+          } else {
+            await markOutboundMailIntentFailed(
+              { pool: cfg.repo.pool, orgId: actor.orgId },
+              { intentKey, error: errMsg, transportProvider: transportProvider || null },
+            ).catch(() => {});
+          }
+        }
+        throw transportErr;
+      }
+
+      if (useDurableIntent) {
+        try {
+          await markOutboundMailIntentAccepted(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              intentKey,
+              transportProvider,
+              providerMessageId,
+              simulated: classified.simulated,
+              mailboxId,
+              acceptedMetadata: {
+                object_slug: slug,
+                record_id: recordId,
+                actor_id: actor.actorId,
+                transport_provider: transportProvider,
+                provider_message_id: providerMessageId,
+                sender_email: senderEmail,
+                mailbox_id: mailboxId,
+                thread_id: resolvedThreadId,
+                rfc_message_id: resolvedRfcMessageId,
+                reply_to: replyTo,
+                delivery_status: classified.delivery_status,
+                event_name: classified.event_name,
+                person_id: mailboxSendMeta?.personId ?? null,
+                privacy_tier: mailboxSendMeta?.privacyTier ?? null,
+              },
+            },
+          );
+        } catch (acceptErr) {
+          await markOutboundMailIntentUncertain(
+            { pool: cfg.repo.pool, orgId: actor.orgId },
+            {
+              intentKey,
+              error: acceptErr instanceof Error ? acceptErr.message : String(acceptErr),
+              transportProvider,
+              providerMessageId,
+            },
+          ).catch(() => {});
+          throw acceptErr;
+        }
+      }
+    }
+
+    const summary = classified.simulated
+      ? mailboxId
+        ? `[Simulated (${transportProvider})] Email via ${senderEmail} to ${parsed.to_email}: ${parsed.subject}`
+        : `[Simulated (${transportProvider})] Email to ${parsed.to_email}: ${parsed.subject}`
+      : mailboxId
+        ? `Email via ${senderEmail} to ${parsed.to_email}: ${parsed.subject}`
+        : `Email to ${parsed.to_email}: ${parsed.subject}`;
 
     const activity = await cfg.repo.createActivity(actor, {
       object_slug: slug,
       record_id: recordId,
       kind: 'email',
-      summary: `Email to ${parsed.to_email}: ${parsed.subject}`,
+      summary,
       body_text: parsed.text,
       visibility_level: 'workspace',
+      skip_contact_touch: classified.simulated,
     });
 
-    await events.emit(actor.orgId, 'crm_email_sent', {
+    if (mailboxId && mailboxSendMeta && !classified.simulated) {
+      await phase2.recordOutboundMailboxSendEvent(actor, {
+        mailboxId,
+        externalMessageId: providerMessageId,
+        toEmail: parsed.to_email,
+        personId: slug === 'person' ? recordId : mailboxSendMeta.personId,
+        companyId: slug === 'company' ? recordId : null,
+        activityId: typeof activity.id === 'string' ? activity.id : null,
+        privacyTier: mailboxSendMeta.privacyTier,
+        threadId: resolvedThreadId,
+        rfcMessageId: resolvedRfcMessageId,
+        inReplyTo: parsed.in_reply_to_message_id ?? null,
+        subjectMetadata: parsed.subject,
+      });
+    }
+
+    const deliveryMetadata = {
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
+      transport: transportProvider,
+      sender_email: senderEmail,
+      ...(mailboxId ? { mailbox_id: mailboxId } : {}),
+      ...(resolvedThreadId ? { thread_id: resolvedThreadId } : {}),
+    };
+
+    const activityResponse = {
+      ...activity,
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
+      transport: transportProvider,
+      delivery_metadata: deliveryMetadata,
+    };
+
+    const responseBody = {
+      ok: true,
+      provider: transportProvider,
+      transport_provider: transportProvider,
+      sender_email: senderEmail,
+      mailbox_id: mailboxId,
+      thread_id: resolvedThreadId,
+      providerMessageId,
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
+      replyTo,
+      activity: activityResponse,
+    };
+
+    if (useDurableIntent) {
+      await completeOutboundMailIntent(
+        { pool: cfg.repo.pool, orgId: actor.orgId },
+        {
+          intentKey,
+          activityId: typeof activity.id === 'string' ? activity.id : null,
+          responseJson: responseBody,
+        },
+      );
+    }
+
+    await events.emit(actor.orgId, classified.event_name, {
       object_slug: slug,
       record_id: recordId,
       to_email: parsed.to_email,
+      sender_email: senderEmail,
+      mailbox_id: mailboxId,
+      thread_id: resolvedThreadId,
       subject: parsed.subject,
-      provider: sent.provider,
-      provider_message_id: sent.messageId,
+      provider: transportProvider,
+      transport_provider: transportProvider,
+      provider_message_id: providerMessageId,
+      simulated: classified.simulated,
+      delivery_status: classified.delivery_status,
       occurred_at: new Date().toISOString(),
     });
 
-    return c.json(
-      {
-        ok: true,
-        provider: sent.provider,
-        providerMessageId: sent.messageId,
-        replyTo,
-        activity,
-      },
-      201,
-    );
+    return c.json(responseBody, 201);
   });
 
   app.get('/v1/memory', async (c) => {
@@ -10388,11 +12205,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/inbox/threads', async (c) => {
     const actor = c.get('actor');
-    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
+    const rawLimit = c.req.query('limit');
+    let limit = 50;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new CrmDomainError(422, 'INVALID_LIMIT', 'limit must be an integer between 1 and 100');
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        throw new CrmDomainError(422, 'INVALID_LIMIT', 'limit must be an integer between 1 and 100');
+      }
+      limit = parsedLimit;
+    }
+    const cursor = c.req.query('cursor') || undefined;
     const status = c.req.query('status') || undefined;
     const assignee = c.req.query('assignee') || undefined;
-    const threads = await mcpRuntime.listInboxThreads(actor, { limit, status, assignee });
-    return c.json({ ok: true, threads });
+    const normalizedAssignee =
+      assignee === 'unassigned' ? '__unassigned__' : assignee === 'mine' ? actor.actorId : assignee;
+    const [page, policy] = await Promise.all([
+      workspace.listInboxThreadsPage(actor, { limit, cursor, status, assignee: normalizedAssignee }),
+      resolveActorPolicy(actor),
+    ]);
+    const threads = filterAndMaskInboxThreads(page.threads, policy, actor.actorId, actor.teamIds ?? []);
+    return c.json({ ok: true, threads, next_cursor: page.next_cursor });
   });
 
   app.patch('/v1/inbox/threads/:threadKey/state', async (c) => {
@@ -10481,133 +12316,156 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(422, 'INVALID_REQUEST', 'session_id and action_id are required');
     }
 
-    const session = await v22.getAskSession(actor, sessionId);
-    if (!session) {
-      throw new CrmDomainError(404, 'ASK_SESSION_NOT_FOUND', 'Ask session not found or not accessible');
-    }
-    const proposed = (Array.isArray(session.proposed_actions_json) ? session.proposed_actions_json : []) as unknown as AskProposedAction[];
-    const action = proposed.find((a) => a.id === actionId);
-    if (!action) {
-      throw new CrmDomainError(404, 'ASK_ACTION_NOT_FOUND', `Action '${actionId}' not found on Ask session`);
-    }
-
     const policy = await resolveActorPolicy(actor);
-    const shouldQueue =
-      mode === 'queue_autopilot' ||
-      action.kind === 'queue_autopilot_proposal' ||
-      action.kind === 'stage_move';
+    const pendingNotifications: Array<{
+      title: string;
+      body: string;
+      object_slug: string;
+      record_id: string | null;
+    }> = [];
 
-    let status: 'executed' | 'queued_autopilot' = 'executed';
-    let summary = action.title;
-    let result: Record<string, unknown> = {};
+    const execution = await v22.executeAskActionOnce(actor, sessionId, actionId, async (session) => {
+      const proposed = (
+        Array.isArray(session.proposed_actions_json) ? session.proposed_actions_json : []
+      ) as unknown as AskProposedAction[];
+      const action = proposed.find((a) => a.id === actionId);
+      if (!action) {
+        throw new CrmDomainError(404, 'ASK_ACTION_NOT_FOUND', `Action '${actionId}' not found on Ask session`);
+      }
 
-    if (shouldQueue) {
-      const targetSlug = action.object_slug || 'deal';
-      const targetId =
-        action.record_id ||
-        (typeof action.payload.deal_id === 'string' ? action.payload.deal_id : null) ||
-        session.record_id ||
-        '00000000-0000-0000-0000-000000000000';
-      const proposal = await wave6.createAgentProposal(actor, {
-        kind: action.kind === 'stage_move' ? 'stage_move' : 'reply_response',
-        intent: `ask_agent_${action.kind}`,
-        confidenceBps: 8500,
-        risk: action.risk === 'high' ? 'high' : 'standard',
-        objectSlug: targetSlug,
-        recordId: targetId,
-        dealId: targetSlug === 'deal' ? targetId : undefined,
-        headline: action.title,
-        rationale: action.rationale,
-        payload: { ...action.payload, ask_session_id: session.id, ask_action_id: action.id },
-      });
+      const shouldQueue =
+        mode === 'queue_autopilot' ||
+        action.kind === 'queue_autopilot_proposal' ||
+        String(action.kind) === 'stale_deal_rescue' ||
+        action.kind === 'stage_move';
+
+      if (shouldQueue) {
+        const { proposalInput, targetSlug, targetId } = materializeAskProposalInput(actor, session, action);
+        const { proposal, deduplicated } = await wave6.createOrGetAskAgentProposal(actor, proposalInput);
+        if (!deduplicated) {
+          pendingNotifications.push({
+            title: `Revenue Agent queued: ${action.title}`,
+            body: action.rationale,
+            object_slug: targetSlug,
+            record_id: targetId,
+          });
+        }
+        return {
+          kind: action.kind,
+          mode,
+          status: 'queued_autopilot',
+          summary: `Queued in Today approvals (${String(proposal.id)})`,
+          result: { proposal },
+          deduplicated,
+        };
+      }
+
+      if (action.kind === 'create_task') {
+        const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
+        const targetId = String(action.payload.record_id ?? action.record_id ?? '');
+        if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Task action requires record_id');
+        assertObjectAccess(policy, targetSlug, 'update');
+        const task = await cfg.repo.createTask(actor, {
+          object_slug: targetSlug,
+          record_id: targetId,
+          title: String(action.payload.title ?? action.title),
+          priority: (action.payload.priority === 'urgent' || action.payload.priority === 'high' ? action.payload.priority : 'normal'),
+          due_at: typeof action.payload.due_at === 'string' ? action.payload.due_at : undefined,
+          assignee_id: typeof action.payload.assignee_id === 'string' ? action.payload.assignee_id : actor.actorId,
+        });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Created task: ${String(task.title ?? action.title)}`,
+          result: { task },
+        };
+      }
+
+      if (action.kind === 'log_note') {
+        const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
+        const targetId = String(action.payload.record_id ?? action.record_id ?? '');
+        if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Note action requires record_id');
+        assertObjectAccess(policy, targetSlug, 'update');
+        const activity = await cfg.repo.createActivity(actor, {
+          object_slug: targetSlug,
+          record_id: targetId,
+          kind: 'note',
+          summary: String(action.payload.summary ?? action.title),
+          body_text: String(action.payload.body_text ?? action.rationale),
+        });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Logged note on ${targetSlug}`,
+          result: { activity },
+        };
+      }
+
+      if (action.kind === 'pause_cadence') {
+        const cadenceRunId = String(action.payload.cadence_run_id ?? action.record_id ?? '');
+        if (!cadenceRunId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Cadence action requires cadence_run_id');
+        const paused = await mcpRuntime.manageCadenceRun(actor, {
+          cadence_run_id: cadenceRunId,
+          action: 'pause',
+          reason: typeof action.payload.reason === 'string' ? action.payload.reason : 'Paused via Revenue Agent Ask',
+        });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Paused sequence run ${cadenceRunId.slice(0, 8)}`,
+          result: paused as Record<string, unknown>,
+        };
+      }
+
+      if (action.kind === 'assign_thread') {
+        const threadKey =
+          typeof action.payload.thread_key === 'string'
+            ? action.payload.thread_key
+            : action.object_slug && action.record_id
+              ? `${action.object_slug}:${action.record_id}`
+              : '';
+        if (!threadKey) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Thread action requires thread_key');
+        const assignee =
+          typeof action.payload.assignee_actor_id === 'string' && action.payload.assignee_actor_id.trim()
+            ? action.payload.assignee_actor_id.trim()
+            : actor.actorId;
+        const updated = await updateInboxThreadStateForActor(actor, threadKey, { assignee_actor_id: assignee });
+        return {
+          kind: action.kind,
+          mode,
+          status: 'executed',
+          summary: `Assigned thread ${threadKey} to ${assignee}`,
+          result: updated as Record<string, unknown>,
+        };
+      }
+
+      throw new CrmDomainError(422, 'UNSUPPORTED_ACTION', `Unsupported Ask action kind '${String(action.kind)}'`);
+    });
+
+    const queuedNotification = pendingNotifications[0];
+    if (queuedNotification && !execution.idempotentReplay) {
       await notifyAndBroadcast(actor, {
         recipient_actor_id: actor.actorId,
         kind: 'autopilot_queued',
-        title: `Revenue Agent queued: ${action.title}`,
-        body: action.rationale,
-        object_slug: targetSlug,
-        record_id: targetId === '00000000-0000-0000-0000-000000000000' ? null : targetId,
+        title: queuedNotification.title,
+        body: queuedNotification.body,
+        object_slug: queuedNotification.object_slug,
+        record_id: queuedNotification.record_id,
         href: '/today',
       });
-      status = 'queued_autopilot';
-      summary = `Queued in Today approvals (${String(proposal.id)})`;
-      result = { proposal };
-    } else if (action.kind === 'create_task') {
-      const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
-      const targetId = String(action.payload.record_id ?? action.record_id ?? '');
-      if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Task action requires record_id');
-      assertObjectAccess(policy, targetSlug, 'update');
-      const task = await cfg.repo.createTask(actor, {
-        object_slug: targetSlug,
-        record_id: targetId,
-        title: String(action.payload.title ?? action.title),
-        priority: (action.payload.priority === 'urgent' || action.payload.priority === 'high' ? action.payload.priority : 'normal'),
-        due_at: typeof action.payload.due_at === 'string' ? action.payload.due_at : undefined,
-        assignee_id: typeof action.payload.assignee_id === 'string' ? action.payload.assignee_id : actor.actorId,
-      });
-      summary = `Created task: ${String(task.title ?? action.title)}`;
-      result = { task };
-    } else if (action.kind === 'log_note') {
-      const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
-      const targetId = String(action.payload.record_id ?? action.record_id ?? '');
-      if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Note action requires record_id');
-      assertObjectAccess(policy, targetSlug, 'update');
-      const activity = await cfg.repo.createActivity(actor, {
-        object_slug: targetSlug,
-        record_id: targetId,
-        kind: 'note',
-        summary: String(action.payload.summary ?? action.title),
-        body_text: String(action.payload.body_text ?? action.rationale),
-      });
-      summary = `Logged note on ${targetSlug}`;
-      result = { activity };
-    } else if (action.kind === 'pause_cadence') {
-      const cadenceRunId = String(action.payload.cadence_run_id ?? action.record_id ?? '');
-      if (!cadenceRunId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Cadence action requires cadence_run_id');
-      const paused = await mcpRuntime.manageCadenceRun(actor, {
-        cadence_run_id: cadenceRunId,
-        action: 'pause',
-        reason: typeof action.payload.reason === 'string' ? action.payload.reason : 'Paused via Revenue Agent Ask',
-      });
-      summary = `Paused sequence run ${cadenceRunId.slice(0, 8)}`;
-      result = paused as Record<string, unknown>;
-    } else if (action.kind === 'assign_thread') {
-      const threadKey =
-        typeof action.payload.thread_key === 'string'
-          ? action.payload.thread_key
-          : action.object_slug && action.record_id
-            ? `${action.object_slug}:${action.record_id}`
-            : '';
-      if (!threadKey) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Thread action requires thread_key');
-      const assignee =
-        typeof action.payload.assignee_actor_id === 'string' && action.payload.assignee_actor_id.trim()
-          ? action.payload.assignee_actor_id.trim()
-          : actor.actorId;
-      const updated = await updateInboxThreadStateForActor(actor, threadKey, { assignee_actor_id: assignee });
-      summary = `Assigned thread ${threadKey} to ${assignee}`;
-      result = updated as Record<string, unknown>;
-    } else {
-      throw new CrmDomainError(422, 'UNSUPPORTED_ACTION', `Unsupported Ask action kind '${String(action.kind)}'`);
     }
-
-    const receipt = {
-      action_id: action.id,
-      kind: action.kind,
-      mode,
-      status,
-      summary,
-      executed_by: actor.actorId,
-      executed_at: new Date().toISOString(),
-    };
-    await v22.appendExecutedAskAction(actor, session.id, receipt);
 
     return c.json({
       ok: true,
-      action_id: action.id,
-      mode,
-      status,
-      summary,
-      result,
+      ...(execution.idempotentReplay ? { idempotent_replay: true } : {}),
+      action_id: String(execution.receipt.action_id ?? actionId),
+      mode: execution.receipt.mode ?? mode,
+      status: execution.receipt.status,
+      summary: execution.receipt.summary,
+      result: (execution.receipt.result as Record<string, unknown>) ?? {},
     });
   });
 
@@ -10691,6 +12549,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const body = (await c.req.json().catch(() => ({}))) as {
       scope_preset?: string;
+      privacy_tier?: string;
+      privacy_mode?: string;
       return_to?: string;
       login_hint?: string;
     };
@@ -10701,6 +12561,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const started = await oauthBroker.startAuthorization(actor, {
       provider,
       scopePreset: preset,
+      privacyTier: body.privacy_tier ?? body.privacy_mode,
       returnTo: body.return_to,
       loginHint: body.login_hint,
     });
@@ -11440,12 +13301,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const policy = await resolveActorPolicy(actor);
     const canReadPeople = getObjectRule(policy, 'person').object_access.read;
     const canReadDeals = getObjectRule(policy, 'deal').object_access.read;
-    const [threads, support, peopleRes, dealsRes] = await Promise.all([
-      mcpRuntime.listInboxThreads(actor, { limit: 50 }).catch(() => []),
+    const [threadsPage, support, peopleRes, dealsRes] = await Promise.all([
+      workspace.listInboxThreadsPage(actor, { limit: 50 }).catch(() => ({ threads: [], next_cursor: null as string | null })),
       workspace.getInboxSupportBootstrap(actor).catch(() => null),
       canReadPeople ? cfg.repo.queryRecords(actor, 'person', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
       canReadDeals ? cfg.repo.queryRecords(actor, 'deal', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
     ]);
+    const threads = filterAndMaskInboxThreads(threadsPage.threads, policy, actor.actorId, actor.teamIds ?? []);
     const mailboxes = (support?.mailboxes ?? []).map((m) => serializeMailboxForActor(actor, m));
     const integrations = support
       ? {
@@ -11470,6 +13332,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({
       ok: true,
       threads,
+      next_cursor: threadsPage.next_cursor,
       templates: support?.templates ?? [],
       cadences: support?.cadences ?? [],
       mailboxes,
@@ -11643,7 +13506,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         : undefined;
 
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, existingDreamFile] = await Promise.all([
-      phase2.getRevenueAnalytics(actor).catch(() => null),
+      phase2.getRevenueAnalytics(actor, { quarter }).catch(() => null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
       revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
@@ -11677,13 +13540,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
         })
       : null;
 
+    const revMeasures = ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null;
+    const forecastCur =
+      typeof forecastFiltered?.currency === 'string' && /^[A-Z]{3}$/.test(forecastFiltered.currency)
+        ? forecastFiltered.currency
+        : null;
+    const hasMissingFx = Array.isArray(forecastFiltered?.missing_fx_pairs) && (forecastFiltered.missing_fx_pairs as unknown[]).length > 0;
+    const revCurrencies = new Set(
+      [revMeasures?.closed_won_currency, revMeasures?.open_pipeline_currency]
+        .filter((cur): cur is string => typeof cur === 'string' && /^[A-Z]{3}$/.test(cur.trim().toUpperCase()))
+        .map((cur) => cur.trim().toUpperCase()),
+    );
+    const singleCur = revCurrencies.size === 1 ? [...revCurrencies][0]! : null;
+    let forecastForDigest = forecastFiltered;
+    let attrForDigest = attrFiltered;
+    if (!currency && hasMissingFx && singleCur && singleCur !== forecastCur) {
+      const [refetchedForecast, refetchedAttr] = await Promise.all([
+        revenue.getQuarterlyForecast(actor, { quarter, currency: singleCur }).catch(() => null),
+        revenue.getMultiTouchAttribution(actor, { currency: singleCur }).catch(() => null),
+      ]);
+      if (refetchedForecast) {
+        forecastForDigest = (
+          filterAndMaskRevenueReport({ forecast: refetchedForecast }, policy) as { forecast: Record<string, unknown> }
+        ).forecast;
+      }
+      if (refetchedAttr) {
+        attrForDigest = (
+          filterAndMaskRevenueReport({ attribution: refetchedAttr }, policy) as { attribution: Record<string, unknown> }
+        ).attribution;
+      }
+    }
+    const effectiveForecastCur =
+      typeof forecastForDigest?.currency === 'string' && /^[A-Z]{3}$/.test(forecastForDigest.currency)
+        ? forecastForDigest.currency
+        : null;
+    const effectiveMissingFx =
+      Array.isArray(forecastForDigest?.missing_fx_pairs) && (forecastForDigest.missing_fx_pairs as unknown[]).length > 0;
+    const digestCurrency = currency ?? (effectiveForecastCur && !effectiveMissingFx ? effectiveForecastCur : singleCur) ?? undefined;
+
     const digest = buildExecutivePipelineDigest({
       quarter,
-      // Forecast conversion does not apply to the unconverted revenue measures.
-      measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
+      currency: digestCurrency,
+      measures: revMeasures,
       board: (boardFiltered as Record<string, unknown> | null) ?? null,
-      forecast: forecastFiltered,
-      attribution: attrFiltered,
+      forecast: forecastForDigest,
+      attribution: attrForDigest,
       funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
       renewals,
       originBuckets,
@@ -11717,7 +13618,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, widgets, metadata] = await Promise.all([
-      canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor, quarter ? { quarter } : undefined).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
@@ -12089,8 +13990,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     wave6,
     workerDeps,
     aiClient: cfg.ai,
-    publicBaseUrl: (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, ''),
-    appBaseUrl: (process.env.CRM_APP_PUBLIC_URL ?? 'https://crm.archwayai.com').replace(/\/+$/, ''),
+    publicBaseUrl,
+    appBaseUrl,
     trackingSecret: process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret,
     slackMasterSigningSecret: process.env.CRM_SLACK_SIGNING_SECRET ?? webhookMasterSecret,
     buildAskSnapshot: buildAskSnapshotForActor,
@@ -12130,6 +14031,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
   });
 
   registerCsvExportRoutes(app, { repo: cfg.repo, resolveActorPolicy });
+  registerOpsHealthRoutes(app, {
+    pool: cfg.repo.pool,
+    buyerEffectOutbox,
+    drainBuyerEffectOutbox: buyerEffects.drainBuyerEffectOutbox,
+    dispatchBuyerEffectByKey: buyerEffects.dispatchByKey,
+  });
 
   // =========================================================================
   // AGENT-SAFE MCP ENDPOINT (JSON-RPC 2.0)
@@ -12137,10 +14044,33 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.post('/v1/mcp', async (c) => {
     const actor = c.get('actor');
-    const rpc = (await c.req.json()) as JsonRpcRequest;
+    let rpc: JsonRpcRequest;
+    try {
+      rpc = (await c.req.json()) as JsonRpcRequest;
+    } catch {
+      return c.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } },
+        400,
+      );
+    }
+    if (
+      !rpc ||
+      typeof rpc !== 'object' ||
+      Array.isArray(rpc) ||
+      rpc.jsonrpc !== '2.0' ||
+      typeof rpc.method !== 'string'
+    ) {
+      return c.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
+        400,
+      );
+    }
     const response = await handleCrmMcpRequest(mcpRuntime, actor, rpc);
+    if (response === null) {
+      return c.body(null, 202);
+    }
     return c.json(response);
   });
 
-  return { app, events: emitter };
+  return { app, events: emitter, drainBuyerEffectOutbox: buyerEffects.drainBuyerEffectOutbox };
 }

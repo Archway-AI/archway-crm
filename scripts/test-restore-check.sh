@@ -36,6 +36,8 @@ SELECT set_config('crm.backup_password', gen_random_uuid()::text, true) AS unuse
 INSERT INTO public.crm_deals(org_id,title) VALUES ('test_a','Sample'),('test_b','Sample');
 INSERT INTO public.crm_connections_outbox(org_id,event_id,destination_sha256,payload,next_attempt_at)
   SELECT org_id,'sample',repeat('a',64),'{}',now()-interval '1 minute' FROM public.crm_deals;
+INSERT INTO public.crm_buyer_effect_outbox(org_id,effect_key,kind,payload_json,next_attempt_at)
+  SELECT org_id,'booking_create:sample','booking_created','{}'::jsonb,now()-interval '1 minute' FROM public.crm_deals;
 COMMIT;
 SQL
 check="$repo/deploy/single-host/verify-restore.sql"
@@ -53,10 +55,11 @@ discovery() {
     SELECT current_user, current_setting('row_security'), coalesce(current_setting('app.org_id',true),''),
       (SELECT count(*) FROM public.crm_deals),
       (SELECT count(*) FROM public.crm_discover_active_orgs(10)),
-      (SELECT count(*) FROM public.crm_connections_due_orgs(repeat('a',64)));"
+      (SELECT count(*) FROM public.crm_connections_due_orgs(repeat('a',64))),
+      (SELECT count(*) FROM public.crm_buyer_effect_due_orgs(10));"
 }
 [[ "$(admin -f "$check")" == CRM_RESTORE_READY ]]
-[[ "$(discovery)" == 'crm_app|on||0|2|2' ]]
+[[ "$(discovery)" == 'crm_app|on||0|2|2|2' ]]
 echo 'App role sees no direct rows and discovers both organizations'
 expect_failure 'snapshot recapture column' 'ALTER TABLE public.crm_pipeline_snapshots RENAME COLUMN superseded_at TO old_superseded_at'
 expect_failure 'Helpdesk ticket metadata column' 'ALTER TABLE public.crm_activities RENAME COLUMN helpdesk_ticket_json TO old_ticket_json'
@@ -67,18 +70,25 @@ GRANT EXECUTE ON FUNCTION public.archway_org_id() TO test_owner;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO test_owner;
 ALTER FUNCTION public.crm_discover_active_orgs(integer) OWNER TO test_owner;
 ALTER FUNCTION public.crm_connections_due_orgs(text) OWNER TO test_owner;
+ALTER FUNCTION public.crm_buyer_effect_due_orgs(integer) OWNER TO test_owner;
 SQL
-[[ "$(discovery)" == 'crm_app|on||0|0|0' ]]
+[[ "$(discovery)" == 'crm_app|on||0|0|0|0' ]]
 echo 'Restricted function owner hides both organizations'
 expect_failure 'worker function ownership' 'SELECT 1'
 admin -c 'ALTER ROLE test_owner BYPASSRLS'
 [[ "$(admin -f "$check")" == CRM_RESTORE_READY ]]
-[[ "$(discovery)" == 'crm_app|on||0|2|2' ]]
+[[ "$(discovery)" == 'crm_app|on||0|2|2|2' ]]
 echo 'Dedicated owner restores discovery'
 expect_failure 'worker function ownership' 'REVOKE SELECT ON public.crm_deals FROM test_owner'
 expect_failure 'worker function ownership' 'REVOKE SELECT ON public.crm_connections_outbox FROM test_owner'
+expect_failure 'worker function ownership' 'REVOKE SELECT ON public.crm_buyer_effect_outbox FROM test_owner'
 expect_failure 'scheduler column' 'ALTER TABLE public.crm_cadence_runs RENAME COLUMN scheduler_polled_at TO approval_polled_at'
 expect_failure 'scheduler column' 'ALTER TABLE public.crm_cadence_runs ALTER COLUMN scheduler_polled_at TYPE timestamp'
 expect_failure 'function search path' 'ALTER FUNCTION public.crm_connections_due_orgs(text) RESET search_path'
+expect_failure 'function search path' 'ALTER FUNCTION public.crm_buyer_effect_due_orgs(integer) RESET search_path'
 expect_failure 'similarity function grant' 'REVOKE EXECUTE ON FUNCTION public.crm_cosine_similarity(real[], real[]) FROM crm_app'
 expect_failure 'tenant helper grant' 'REVOKE EXECUTE ON FUNCTION public.archway_org_id() FROM crm_app'
+expect_failure 'idempotency receipt_uncertain state' 'ALTER TABLE public.crm_rest_idempotency_keys DROP CONSTRAINT crm_rest_idempotency_keys_state_check'
+expect_failure 'mailbox sync threading columns' 'ALTER TABLE public.crm_mailbox_sync_events DROP COLUMN provider_thread_id'
+expect_failure 'application grants' 'GRANT DELETE ON public.crm_outbound_mail_intents TO crm_app'
+expect_failure 'application grants' 'GRANT DELETE ON public.crm_mailbox_daily_sends TO crm_app'

@@ -6,6 +6,7 @@ import {
   collectFilterFields,
   getObjectRule,
   matchesRowScope,
+  minorUnitsToMajorString,
   parseNaturalLanguageFilter,
   RbacDeniedError,
   slugSchema,
@@ -368,16 +369,48 @@ function formatLocalDateYmd(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+function isMinorUnitHeader(label: string): boolean {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .endsWith('_cents');
+}
+
+function formatExactIntegerMinorUnits(raw: bigint, minorUnit: boolean, currency?: string | null): string {
+  if (minorUnit) return raw.toString();
+  return minorUnitsToMajorString(raw, currency);
+}
+
 export function formatExportCellValue(
   value: unknown,
   col: ExportColumnSpec,
   dateOnlyFields?: ReadonlySet<string>,
+  currency?: string | null,
 ): string {
   if (value === null || value === undefined || value === '') return '';
   if (col.money) {
+    const minorUnit = isMinorUnitHeader(col.label);
+    if (typeof value === 'bigint') {
+      return formatExactIntegerMinorUnits(value, minorUnit, currency);
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      // Preserve arbitrary-precision Postgres bigint integer strings verbatim without IEEE-754 Number precision loss.
+      if (/^-?\d+$/.test(trimmed)) {
+        return formatExactIntegerMinorUnits(BigInt(trimmed), minorUnit, currency);
+      }
+    }
     const cents = Number(value);
     if (Number.isFinite(cents)) {
-      return (cents / 100).toFixed(2);
+      // Columns whose header ends in `_cents` must emit exact integer minor units so
+      // re-importing the exported CSV reconciles to the exact minor unit with zero scaling loss.
+      // Spreadsheet-friendly display headers (e.g. `amount`, `customer_arr`, `ACV`) emit currency-aware major units.
+      if (minorUnit) {
+        return String(Math.trunc(cents));
+      }
+      return minorUnitsToMajorString(cents, currency);
     }
   }
   const isDateOnly = col.fieldSlug === 'close_date' || (dateOnlyFields?.has(col.fieldSlug) ?? false);
@@ -597,10 +630,16 @@ export function registerCsvExportRoutes(
           const batchLines: string[] = [];
           for (const rawRow of pageSlice) {
             const maskedRow = applyReadFieldMask(rawRow, policy, slug);
+            const rowCurrency =
+              typeof maskedRow.currency === 'string' && maskedRow.currency.trim()
+                ? maskedRow.currency.trim()
+                : typeof rawRow.currency === 'string' && rawRow.currency.trim()
+                  ? rawRow.currency.trim()
+                  : undefined;
             const line = visibleColumns
               .map((col) =>
                 quoteExportCsvCell(
-                  formatExportCellValue(readRowExportValue(slug, maskedRow, col), col, dateOnlyFields),
+                  formatExportCellValue(readRowExportValue(slug, maskedRow, col), col, dateOnlyFields, rowCurrency),
                 ),
               )
               .join(',');
@@ -654,6 +693,8 @@ export function registerCsvExportRoutes(
         'content-disposition': `attachment; filename="${slug}-export.csv"`,
         'x-export-truncated': truncated ? 'true' : 'false',
         'x-export-row-count': String(exportedCount),
+        'x-export-limit-rows': String(req.maxRows),
+        'x-export-limit-bytes': String(maxExportBytes),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
       },

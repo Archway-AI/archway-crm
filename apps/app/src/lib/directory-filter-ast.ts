@@ -1,4 +1,9 @@
-import type { FilterNode } from '@archwayai/crm-contracts';
+import {
+  getCurrencyMinorUnitExponent,
+  minorUnitsToMajorString,
+  parseCanonicalMoney,
+  type FilterNode,
+} from '@archwayai/crm-contracts';
 
 export type FilterFieldType =
   | 'text'
@@ -173,35 +178,46 @@ export function joinListInput(values: readonly string[]): string {
   return values.map((v) => (/[",]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)).join(', ');
 }
 
-function toKernelValue(type: FilterFieldType, raw: string): unknown {
+function toKernelValue(type: FilterFieldType, raw: string, currency?: string): unknown {
   if (!raw.trim()) return undefined;
-  if (type === 'number' || type === 'money') {
+  if (type === 'money') {
+    const parsed = parseCanonicalMoney({ rawAmount: raw, rawCurrency: currency });
+    return parsed.ok && !parsed.amountOmitted ? parsed.minorUnits : undefined;
+  }
+  if (type === 'number') {
     const digits = raw.replace(/[$,\s]/g, '');
     const num = digits ? Number(digits) : Number.NaN;
-    if (!Number.isFinite(num)) return undefined;
-    return type === 'money' ? Math.round(num * 100) : num;
+    return Number.isFinite(num) ? num : undefined;
   }
   if (type === 'date' || type === 'timestamptz') return ISO_DAY_PREFIX.test(raw) ? raw : undefined;
   if (type === 'boolean') return raw === 'true' ? true : raw === 'false' ? false : undefined;
   return raw;
 }
 
-function toRuleText(type: FilterFieldType, value: unknown): string | null {
-  if (type === 'money') return Number.isInteger(value) ? String((value as number) / 100) : null;
+function toRuleText(type: FilterFieldType, value: unknown, currency?: string): string | null {
+  if (type === 'money') {
+    if (!Number.isInteger(value)) return null;
+    const major = minorUnitsToMajorString(value as number, currency);
+    if (!major) return null;
+    const exp = getCurrencyMinorUnitExponent(currency);
+    if (exp === 0) return major;
+    // Strip trailing `.00` on whole amounts (e.g. 4_000_000 USD -> '40000') while preserving exact fractional precision.
+    return major.replace(/\.0+$/, '');
+  }
   if (type === 'number') return typeof value === 'number' ? String(value) : null;
   if (type === 'boolean') return typeof value === 'boolean' ? String(value) : null;
   return typeof value === 'string' ? value : null;
 }
 
 /** Returns null while a rule is incomplete or uses an operator the kernel rejects for that type. */
-export function ruleToNode(rule: FilterRule, fields: readonly FilterField[]): FilterNode | null {
+export function ruleToNode(rule: FilterRule, fields: readonly FilterField[], currency?: string): FilterNode | null {
   if (rule.kind === 'nested') return rule.node;
   const type = fields.find((f) => f.key === rule.field)?.type;
   if (!type) return null;
   const { field, op } = rule;
   if (isNullOperator(op)) return { op, field };
 
-  const values = rule.values.map((v) => toKernelValue(type, v));
+  const values = rule.values.map((v) => toKernelValue(type, v, currency));
   if (values.length === 0 || values.includes(undefined)) return null;
   if (isListOperator(op)) return { op, field, values };
 
@@ -216,9 +232,10 @@ export function ruleToNode(rule: FilterRule, fields: readonly FilterField[]): Fi
 export function buildFilterAstFromRules(
   ruleSet: FilterRuleSet,
   fields: readonly FilterField[],
+  currency?: string,
 ): FilterNode | null {
   const children = ruleSet.rules
-    .map((rule) => ruleToNode(rule, fields))
+    .map((rule) => ruleToNode(rule, fields, currency))
     .filter((node): node is FilterNode => node !== null);
   return children.length > 0 ? { op: ruleSet.combinator, children } : null;
 }
@@ -229,13 +246,13 @@ function flattenSameOperator(node: FilterNode, combinator: FilterCombinator): Fi
     : [node];
 }
 
-function nodeToRule(node: FilterNode, fields: readonly FilterField[], id: string): FilterRule {
+function nodeToRule(node: FilterNode, fields: readonly FilterField[], id: string, currency?: string): FilterRule {
   const nested: NestedRule = { kind: 'nested', id, node };
   if (node.op === 'and' || node.op === 'or' || node.op === 'not') return nested;
   const type = fields.find((f) => f.key === node.field)?.type;
   if (!type) return nested;
   const rawValues = 'values' in node ? node.values : 'value' in node ? [node.value] : [];
-  const values = rawValues.map((v) => toRuleText(type, v));
+  const values = rawValues.map((v) => toRuleText(type, v, currency));
   if (values.includes(null)) return nested;
   const rule: ConditionRule = {
     kind: 'condition',
@@ -244,19 +261,20 @@ function nodeToRule(node: FilterNode, fields: readonly FilterField[], id: string
     op: node.op,
     values: values as string[],
   };
-  return ruleToNode(rule, fields) ? rule : nested;
+  return ruleToNode(rule, fields, currency) ? rule : nested;
 }
 
 export function parseFilterAstToRules(
   ast: FilterNode | null | undefined,
   fields: readonly FilterField[],
+  currency?: string,
 ): FilterRuleSet {
   if (!ast) return { combinator: 'and', rules: [] };
   // An empty `or` matches nothing, so it must survive as a rule instead of flattening to "no filter".
   const combinator = ast.op === 'or' && ast.children.length > 0 ? 'or' : 'and';
   return {
     combinator,
-    rules: flattenSameOperator(ast, combinator).map((node, i) => nodeToRule(node, fields, `rule_${i + 1}`)),
+    rules: flattenSameOperator(ast, combinator).map((node, i) => nodeToRule(node, fields, `rule_${i + 1}`, currency)),
   };
 }
 

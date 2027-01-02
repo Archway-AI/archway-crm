@@ -479,10 +479,76 @@ test('an unnamed record blocks the write and its queue action', () => {
 });
 
 test('approving a queued suggestion does not claim the record changed', () => {
-  const { approvalResult } = require('../src/components/TodayWorkspace.tsx');
+  const {
+    approvalResult,
+    classifyQuoteDecisionResponse,
+    isSimulatedDeliveryProvider,
+  } = require('../src/components/TodayWorkspace.tsx');
   assert.match(approvalResult(false, null), /Approval recorded.*check the record/i);
   assert.match(approvalResult(true, null), /Sample/);
   assert.match(approvalResult(false, 'sandbox'), /No email sent/);
+  assert.match(approvalResult(false, 'shadow_sink'), /No email sent/);
+
+  assert.equal(isSimulatedDeliveryProvider('sandbox'), true);
+  assert.equal(isSimulatedDeliveryProvider('shadow_sink'), true);
+  assert.equal(isSimulatedDeliveryProvider('shadow'), true);
+  assert.equal(isSimulatedDeliveryProvider('resend'), false);
+  assert.equal(isSimulatedDeliveryProvider(null), false);
+
+  assert.deepEqual(classifyQuoteDecisionResponse({ simulated: true }), {
+    kind: 'simulated',
+    bannerText: 'Sample quote reviewed. No email sent.',
+  });
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ simulated: true, provider: 'shadow_sink', status: 'draft' }),
+    {
+      kind: 'simulated',
+      bannerText: 'Quote delivery simulated via shadow sink. No external email sent.',
+    },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ provider: 'shadow', delivery_status: 'simulated' }),
+    {
+      kind: 'simulated',
+      bannerText: 'Quote delivery simulated via shadow sink. No external email sent.',
+    },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ provider: 'shadow_sink', simulated: true }, true),
+    {
+      kind: 'simulated',
+      bannerText: 'Sample quote reviewed. No email sent.',
+    },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ provider: 'sandbox', status: 'draft', delivery_status: 'simulated' }),
+    {
+      kind: 'simulated',
+      bannerText: 'Sample quote reviewed. No email sent.',
+    },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ status: 'pending_approval' }),
+    { kind: 'pending_approval' },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ status: 'sent', provider: 'resend', simulated: false }),
+    {
+      kind: 'sent',
+      bannerText: 'Quote sent.',
+    },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ status: 'sent', provider: 'resend' }, true),
+    {
+      kind: 'sent',
+      bannerText: 'Sample quote reviewed. No email sent.',
+    },
+  );
+  assert.deepEqual(
+    classifyQuoteDecisionResponse({ status: 'draft', provider: 'resend', simulated: false }),
+    { kind: 'uncertain' },
+  );
 });
 
 test('unavailable question keeps its title beside the warning and in history', () => {

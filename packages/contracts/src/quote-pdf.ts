@@ -1,3 +1,10 @@
+import { formatCanonicalMoney } from './money.js';
+import {
+  formatBillingFrequencyLabel,
+  normalizeBillingFrequency,
+  summarizeQuoteCommercialTerms,
+  type BillingFrequency,
+} from './quote-pricing.js';
 import faces from './quote-glyphs.js';
 
 export interface QuotePdfLineItem {
@@ -7,6 +14,8 @@ export interface QuotePdfLineItem {
   unit_price_cents: number;
   discount_bps?: number;
   line_total_cents: number;
+  billing_interval?: string | null;
+  billing_frequency?: BillingFrequency | string | null;
 }
 
 export interface QuotePdfInput {
@@ -18,6 +27,7 @@ export interface QuotePdfInput {
   companyName: string;
   currency: string;
   totalCents: number;
+  contractTermMonths?: number | null;
   expiresAt?: string | null;
   notes?: string | null;
   lineItems: QuotePdfLineItem[];
@@ -93,11 +103,20 @@ function unicodeToWinAnsiByte(codePoint: number): number | undefined {
   return WINANSI_SPECIAL_TO_BYTE.get(codePoint);
 }
 
-function transliterateToWinAnsiBytes(
+interface WinAnsiTransliterationStats {
+  bytes: number[];
+  unsupportedCount: number;
+  unsupportedChars: string[];
+}
+
+function transliterateToWinAnsiWithStats(
   raw: string,
   face?: Record<number, { width: number; path: string; unicode?: number }>,
-): number[] {
+): WinAnsiTransliterationStats {
   const bytes: number[] = [];
+  let unsupportedCount = 0;
+  const unsupportedChars: string[] = [];
+
   const pushChar = (ch: string) => {
     const cp = ch.codePointAt(0);
     if (cp === undefined) return;
@@ -135,6 +154,8 @@ function transliterateToWinAnsiBytes(
       }
     }
     if (!emitted) {
+      unsupportedCount += 1;
+      unsupportedChars.push(ch);
       bytes.push(0x3f); // '?'
     }
   };
@@ -142,7 +163,63 @@ function transliterateToWinAnsiBytes(
   for (const ch of raw) {
     pushChar(ch);
   }
-  return bytes;
+  return { bytes, unsupportedCount, unsupportedChars };
+}
+
+function transliterateToWinAnsiBytes(
+  raw: string,
+  face?: Record<number, { width: number; path: string; unicode?: number }>,
+): number[] {
+  return transliterateToWinAnsiWithStats(raw, face).bytes;
+}
+
+export interface UnsupportedPdfCharactersReport {
+  hasUnsupported: boolean;
+  count: number;
+  samples: string[];
+}
+
+const MAX_UNSUPPORTED_SAMPLES = 12;
+
+/**
+ * Inspects all rendered text fields in a quote PDF input against the exact WinAnsi / NFKD
+ * Latin encoder used by the Type3 PDF renderer so callers can surface honest metadata
+ * (e.g. `X-Quote-PDF-Charset: winansi`, `X-Quote-PDF-Unsupported-Glyphs: <count>`)
+ * instead of silently hiding `?` substitutions for non-Latin scripts (CJK, Arabic, Cyrillic, Hebrew).
+ */
+export function detectUnsupportedPdfCharacters(input: QuotePdfInput): UnsupportedPdfCharactersReport {
+  const regularFace = faces[0];
+  const semiboldFace = faces[1];
+  const fields: Array<{ text: string; face?: Record<number, { width: number; path: string; unicode?: number }> }> = [
+    { text: input.brandName?.trim() || '', face: semiboldFace },
+    { text: input.supportEmail?.trim() || '', face: regularFace },
+    { text: input.quoteTitle ?? '', face: semiboldFace },
+    { text: input.companyName ?? '', face: regularFace },
+    { text: input.notes ?? '', face: regularFace },
+    ...input.lineItems.map((item) => ({ text: item.name ?? '', face: regularFace })),
+  ];
+
+  let count = 0;
+  const seenSamples = new Set<string>();
+  const samples: string[] = [];
+
+  for (const field of fields) {
+    if (!field.text) continue;
+    const stats = transliterateToWinAnsiWithStats(field.text, field.face);
+    count += stats.unsupportedCount;
+    for (const ch of stats.unsupportedChars) {
+      if (!seenSamples.has(ch) && samples.length < MAX_UNSUPPORTED_SAMPLES) {
+        seenSamples.add(ch);
+        samples.push(ch);
+      }
+    }
+  }
+
+  return {
+    hasUnsupported: count > 0,
+    count,
+    samples,
+  };
 }
 
 function encodePdfBytes(bytes: number[]): string {
@@ -158,23 +235,8 @@ function encodePdfBytes(bytes: number[]): string {
 }
 
 function formatCents(cents: number, currency: string): string {
-  const code = (currency || 'USD').toUpperCase();
-  const negative = cents < 0;
-  const absFormatted = (Math.abs(cents) / 100).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  const prefix =
-    code === 'USD'
-      ? '$'
-      : code === 'EUR'
-        ? '€'
-        : code === 'GBP'
-          ? '£'
-          : code === 'JPY'
-            ? '¥'
-            : `${code} `;
-  return `${negative ? '-' : ''}${prefix}${absFormatted}`;
+  const code = (currency || 'USD').trim().toUpperCase() || 'USD';
+  return formatCanonicalMoney(cents, code, { winAnsiSafe: true });
 }
 
 function formatDiscountPct(discountBps: number): string {
@@ -310,6 +372,34 @@ function columnWidth(bytes: number[], size: number): number {
   return (total * size) / 1000;
 }
 
+export interface RenderedQuotePdfWithMeta {
+  pdfBytes: Uint8Array;
+  charset: 'winansi';
+  unsupportedGlyphCount: number;
+  unsupportedSamples: string[];
+  headers: {
+    'X-Quote-PDF-Charset': 'winansi';
+    'X-Quote-PDF-Unsupported-Glyphs': string;
+  };
+}
+
+export function renderQuotePdfWithMeta(input: QuotePdfInput): RenderedQuotePdfWithMeta {
+  const report = detectUnsupportedPdfCharacters(input);
+  const pdfBytes = renderQuotePdfBuffer(input);
+  return {
+    pdfBytes,
+    charset: 'winansi',
+    unsupportedGlyphCount: report.count,
+    unsupportedSamples: report.samples,
+    headers: {
+      'X-Quote-PDF-Charset': 'winansi',
+      'X-Quote-PDF-Unsupported-Glyphs': String(report.count),
+    },
+  };
+}
+
+export const renderQuotePdf = renderQuotePdfBuffer;
+
 export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
   const pages: string[][] = [];
   const used = [new Set<number>(), new Set<number>()] as const;
@@ -392,10 +482,16 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
 
   newTablePage();
   for (const item of input.lineItems) {
+    const freq = normalizeBillingFrequency(item.billing_frequency ?? item.billing_interval);
+    const freqTitle = formatBillingFrequencyLabel(freq, 'title');
+    const freqShort = formatBillingFrequencyLabel(freq, 'short');
+    const isRecurring = freq === 'monthly' || freq === 'annual';
+    const priceSuffix = isRecurring ? ` ${freqShort}` : '';
     const lines = wrapWords(item.name, 26);
     if (item.discount_bps && item.discount_bps > 0) {
       lines.push(`${formatDiscountPct(item.discount_bps)}% discount`);
     }
+    lines.push(isRecurring ? `${freqTitle} (${freqShort})` : freqTitle);
     if (y < 125 + lines.length * 14 && y < top - 50) newTablePage();
     else if (y < top - 50) {
       y += 20;
@@ -403,8 +499,8 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
       y -= 20;
     }
     write(328, String(item.quantity), 10, true);
-    write(436, formatCents(item.unit_price_cents, input.currency), 10, true);
-    write(564, formatCents(item.line_total_cents, input.currency), 10, true);
+    write(436, `${formatCents(item.unit_price_cents, input.currency)}${priceSuffix}`, 10, true);
+    write(564, `${formatCents(item.line_total_cents, input.currency)}${priceSuffix}`, 10, true);
     for (const line of lines) {
       if (y < 125) newTablePage();
       write(48, line);
@@ -421,8 +517,37 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
   const totalDiscountCents = Math.max(0, grossSubtotalCents - input.totalCents);
   const hasDiscounts =
     totalDiscountCents > 0 || input.lineItems.some((item) => (item.discount_bps ?? 0) > 0);
+  const commercial = summarizeQuoteCommercialTerms(input.lineItems, {
+    contractTermMonths: input.contractTermMonths,
+  });
+  const commercialRows: Array<[string, string]> = [];
+  if (commercial.has_recurring) {
+    if (commercial.one_time_total_cents > 0) {
+      commercialRows.push(['One-time', formatCents(commercial.one_time_total_cents, input.currency)]);
+    }
+    if (commercial.monthly_recurring_cents > 0) {
+      commercialRows.push([
+        'Monthly recurring',
+        `${formatCents(commercial.monthly_recurring_cents, input.currency)} /mo`,
+      ]);
+    }
+    if (commercial.annual_recurring_cents > 0) {
+      commercialRows.push([
+        'Annual recurring',
+        `${formatCents(commercial.annual_recurring_cents, input.currency)} /yr`,
+      ]);
+    }
+    commercialRows.push(['Due initially', formatCents(commercial.initial_due_cents, input.currency)]);
+    if (commercial.contract_term_months !== null) {
+      const termUnit = commercial.contract_term_months === 1 ? '1 mo' : `${commercial.contract_term_months} mo`;
+      commercialRows.push([
+        `Total contract value (${termUnit})`,
+        formatCents(commercial.total_contract_value_cents, input.currency),
+      ]);
+    }
+  }
 
-  const summaryHeight = hasDiscounts ? 66 : 36;
+  const summaryHeight = (hasDiscounts ? 66 : 36) + commercialRows.length * 15;
   if (y - summaryHeight < 60) {
     startPageChrome();
   }
@@ -437,6 +562,14 @@ export function renderQuotePdfBuffer(input: QuotePdfInput): Uint8Array {
     y -= 18;
   } else {
     y -= 12;
+  }
+  if (commercialRows.length > 0) {
+    for (const [label, value] of commercialRows) {
+      write(436, label, 9.5, true);
+      write(564, value, 9.5, true);
+      y -= 15;
+    }
+    y -= 4;
   }
   write(564, 'Total  ' + formatCents(input.totalCents, input.currency), 17.25, true);
 

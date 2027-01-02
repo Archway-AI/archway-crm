@@ -1,11 +1,12 @@
 import type { PoolClient } from 'pg';
 import type { ActorContext } from './repository.js';
+import { suppressAllPersonEmailsTx } from './suppressions.js';
 
 export async function withdrawConsent(
   client: PoolClient,
   ctx: ActorContext,
   personId: string,
-  opts: { reason: string; dealId?: string | null },
+  opts: { reason: string; dealId?: string | null; extraEmails?: readonly string[] },
 ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
   const pRes = await client.query<{ id: string }>(
     `UPDATE public.crm_people
@@ -14,11 +15,20 @@ export async function withdrawConsent(
      RETURNING id`,
     [personId],
   );
+  await suppressAllPersonEmailsTx(client, ctx.orgId, [personId], {
+    reason: /bounce/i.test(opts.reason)
+      ? 'hard_bounce'
+      : /unsub|opt[\s-]?out/i.test(opts.reason)
+        ? 'unsubscribe'
+        : 'consent_withdrawn',
+    provenance: opts.reason || 'withdraw_consent',
+    extraEmails: opts.extraEmails,
+  });
   await client.query(
     `UPDATE public.crm_agent_proposals
      SET status = 'expired', updated_at = now()
      WHERE org_id = $1 AND person_id = $2 AND status = 'pending'
-       AND (kind = 'reply_response' OR payload_json ? 'from_email')`,
+       AND (kind IN ('reply_response', 'cadence_send') OR payload_json ? 'from_email')`,
     [ctx.orgId, personId],
   );
   const stoppedRes = await client.query<{ id: string }>(

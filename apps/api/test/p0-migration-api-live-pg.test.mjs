@@ -181,17 +181,15 @@ describe('P0 migration HTTP API, dry_run, opt-out outbound enforcement, and pros
     assert.equal(mail.sent.length, 0);
     assert.equal(sentOutbound.length, 0);
 
-    // 4. Cadence send to imported opt-out stops immediately with stopped_consent and 0 sends
+    // 4. Cadence enrollment for imported opt-out is blocked fail-closed with 403 CONSENT_WITHDRAWN and 0 sends
     const supEnroll = await api('POST', '/v1/cadences/enroll', {
       cadence_slug: 'optout_check',
       mailbox_id: mailboxId,
       person_id: suppressedPerson.id,
       steps: [{ delay_hours: 0, subject: 'Hi', body_text: 'Body' }],
     });
-    assert.equal(supEnroll.status, 201, JSON.stringify(supEnroll.json));
-    const supAdvance = await api('POST', `/v1/cadences/${supEnroll.json.run.id}/advance`, {});
-    assert.equal(supAdvance.status, 200);
-    assert.equal(supAdvance.json.outcome, 'stopped_consent');
+    assert.equal(supEnroll.status, 403, JSON.stringify(supEnroll.json));
+    assert.equal(supEnroll.json.error.code, 'CONSENT_WITHDRAWN');
     assert.equal(mail.sent.length, 0);
     assert.equal(sentOutbound.length, 0);
 
@@ -209,5 +207,53 @@ describe('P0 migration HTTP API, dry_run, opt-out outbound enforcement, and pros
     assert.equal(buyerAdvance.json.outcome, 'completed');
     assert.equal(sentOutbound.length, 1);
     assert.equal(sentOutbound[0].toEmail, 'buyer@prospect5m.example');
+
+    // 6. R4 P0-3 HTTP API verification:
+    // (a) Malformed unterminated quote returns 422 MALFORMED_CSV identifying line 2
+    const malformedRes = await api('POST', '/v1/import/migrate', {
+      source: 'hubspot',
+      dry_run: true,
+      people_csv: 'Email,Name,Unsubscribed\na@example.org,"Hello,Yes\nb@example.org,B,Yes',
+    });
+    assert.equal(malformedRes.status, 422, JSON.stringify(malformedRes.json));
+    assert.equal(malformedRes.json.error.code, 'MALFORMED_CSV');
+    assert.match(malformedRes.json.error.message, /line 2/i);
+
+    // (b) Folk colliding list slugs (VIP! vs VIP+) plan 2 distinct lists
+    const folkDry = await api('POST', '/v1/import/migrate', {
+      source: 'folk',
+      dry_run: true,
+      people_csv: 'Email,Groups\nvip1@prospect5m.example,VIP!\nvip2@prospect5m.example,VIP+',
+    });
+    assert.equal(folkDry.status, 200);
+    assert.equal(folkDry.json.lists_planned, 2);
+    assert.equal(folkDry.json.list_memberships_planned, 2);
+
+    // (c) HubSpot Email hard bounce reason suppresses contact and blocks rep 1:1 send with 403 CONSENT_WITHDRAWN
+    const bounceRes = await api('POST', '/v1/import/migrate', {
+      source: 'hubspot',
+      people_csv: 'Record ID - Contacts,Email,Record ID - Companies,Email hard bounce reason\nhs_b_1,hardbounce@prospect5m.example,co_1,UNKNOWN_USER',
+    });
+    assert.equal(bounceRes.status, 201, JSON.stringify(bounceRes.json));
+    assert.equal(bounceRes.json.suppressed_contacts, 1);
+    const bounceBlocked = await api('POST', `/v1/mailboxes/${mailboxId}/send`, {
+      to_email: 'hardbounce@prospect5m.example',
+      subject: 'Check',
+      text: 'Hi',
+    });
+    assert.equal(bounceBlocked.status, 403);
+    assert.equal(bounceBlocked.json.error.code, 'CONSENT_WITHDRAWN');
+
+    // (d) Invalid deal currency is quarantined and excluded from USD totals
+    const invCcyDry = await api('POST', '/v1/import/migrate', {
+      source: 'hubspot',
+      dry_run: true,
+      deals_csv: 'Record ID,Deal Name,Deal Stage,Amount,Currency\nd_inv,Bad Ccy,Proposal,50000,INVALID',
+    });
+    assert.equal(invCcyDry.status, 200);
+    assert.equal(invCcyDry.json.would_create.deals, 0);
+    assert.deepEqual(invCcyDry.json.total_deal_amount_by_currency, {});
+    assert.equal(invCcyDry.json.conflicts.length, 1);
+    assert.equal(invCcyDry.json.conflicts[0].reason, 'invalid_currency');
   });
 });

@@ -5,6 +5,7 @@ import {
   askPipelineProposalSchema,
   askProposedActionKindV24Schema,
   askSchemaProposalSchema,
+  formatCanonicalMoney,
   PIPELINE_STARTER_TEMPLATES,
   type AskArtifactChart,
   type AskArtifactTable,
@@ -15,8 +16,10 @@ import {
   type PipelineStageInput,
 } from '@archwayai/crm-contracts';
 import {
+  computePipelineSummaryFromDeals,
   CrmV24Repository,
   type ActorContext,
+  type AuthoritativePipelineSummary,
   type RelationshipScoreRow,
   type SemanticEmbeddingRow,
 } from '@archwayai/crm-db';
@@ -54,6 +57,8 @@ export interface AskV24Result {
   schema_proposals: AskSchemaProposal[];
   pipeline_proposals?: AskPipelineProposal[];
   ai_meta: CrmAiExecutionMeta;
+  data_unavailable?: boolean;
+  pipeline_summary?: AuthoritativePipelineSummary | null;
 }
 
 export type AskStreamEvent =
@@ -210,15 +215,8 @@ function toTitleCase(slug: string): string {
 
 function formatMoneyCents(cents: number | null, currency = 'USD'): string {
   if (cents === null) return 'hidden';
-  try {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: currency || 'USD',
-      maximumFractionDigits: cents % 100 === 0 ? 0 : 2,
-    }).format(cents / 100);
-  } catch {
-    return `${(cents / 100).toFixed(0)} ${currency || 'USD'}`;
-  }
+  const code = currency || 'USD';
+  return formatCanonicalMoney(cents, code, { trimTrailingZeroDecimals: true }) || `${cents} ${code}`;
 }
 
 function recordHref(slug: string, id: string): string {
@@ -743,7 +741,8 @@ function buildDealsTableArtifact(deals: Row[], title: string): AskArtifactTable 
     href: str(d.id) ? recordHref('deal', str(d.id)) : undefined,
     company: str(d.company_name) || '—',
     stage: str(d.stage_name ?? d.stage_slug) || 'open',
-    amount_cents: num(d.amount_cents) ?? 0,
+    amount_cents: num(d.amount_cents),
+    currency: str(d.currency).toUpperCase() || 'USD',
     days_in_stage: num(d.days_in_stage) ?? 0,
     close_date: str(d.close_date).slice(0, 10) || '—',
     owner: str(d.owner_id) || 'Unassigned',
@@ -787,47 +786,135 @@ function buildCompaniesTableArtifact(companies: Row[], title: string): AskArtifa
       industry: str(c.industry) || 'Unspecified',
       domain: str(c.domain_norm) || '—',
       arr_cents: num(c.arr_cents) ?? 0,
+      currency: str(c.currency).toUpperCase() || 'USD',
       lifecycle_stage: str(c.lifecycle_stage) || 'prospect',
     })),
   });
 }
 
-function buildPipelineChartArtifact(deals: Row[], question: string): AskArtifactChart | null {
-  const openDeals = deals.filter((d) => !str(d.status) || str(d.status) === 'open');
-  if (openDeals.length === 0) return null;
+interface PipelineBreakdownArtifactResult {
+  chart: AskArtifactChart | null;
+  stageBreakdownText: string | null;
+}
 
-  const grouped = new Map<string, { label: string; amountCents: number; count: number; hasAmount: boolean }>();
-  for (const deal of openDeals) {
-    const slug = str(deal.stage_slug) || 'unspecified';
-    const displayLabel = str(deal.stage_name) || toTitleCase(slug);
-    const amount = num(deal.amount_cents);
-    const entry = grouped.get(slug) ?? { label: displayLabel, amountCents: 0, count: 0, hasAmount: false };
-    entry.count += 1;
-    if (amount !== null) {
-      entry.amountCents += amount;
-      entry.hasAmount = true;
-    }
-    grouped.set(slug, entry);
+function buildPipelineChartArtifact(
+  deals: Row[],
+  question: string,
+  pipelineSummary?: AuthoritativePipelineSummary | null,
+): PipelineBreakdownArtifactResult {
+  const summary = pipelineSummary ?? computePipelineSummaryFromDeals(deals, { status: 'open' });
+  if (summary.completeness.truncated && !summary.completeness.authoritative) {
+    return { chart: null, stageBreakdownText: null };
+  }
+  if (summary.openDealCount === 0 || summary.byStageByCurrency.length === 0) {
+    return { chart: null, stageBreakdownText: null };
   }
 
-  const entries = [...grouped.entries()].sort((a, b) => b[1].amountCents - a[1].amountCents || b[1].count - a[1].count);
-  const useCurrency = entries.some(([, v]) => v.hasAmount && v.amountCents > 0);
-  const chartType: AskArtifactChart['chart_type'] = /\bfunnel|conversion\b/i.test(question) ? 'funnel' : 'bar';
+  const stageMap = new Map<
+    string,
+    {
+      slug: string;
+      label: string;
+      totalCount: number;
+      maxAmountCents: number;
+      currencies: Map<string, { totalCents: number; count: number; hiddenCount: number }>;
+    }
+  >();
+  const distinctCurrencies = new Set<string>();
 
-  return askArtifactChartSchema.parse({
+  for (const row of summary.byStageByCurrency) {
+    const slug = str(row.stage_slug) || 'unspecified';
+    const displayLabel = str(row.stage_name) || toTitleCase(slug);
+    const currency = str(row.currency).toUpperCase() || 'USD';
+    distinctCurrencies.add(currency);
+    let stage = stageMap.get(slug);
+    if (!stage) {
+      stage = { slug, label: displayLabel, totalCount: 0, maxAmountCents: 0, currencies: new Map() };
+      stageMap.set(slug, stage);
+    }
+    stage.totalCount += row.deal_count;
+    const cur = stage.currencies.get(currency) ?? { totalCents: 0, count: 0, hiddenCount: 0 };
+    cur.totalCents += row.total_cents;
+    cur.count += row.deal_count;
+    cur.hiddenCount += row.hidden_amount_count ?? 0;
+    stage.currencies.set(currency, cur);
+    if (cur.totalCents > stage.maxAmountCents) {
+      stage.maxAmountCents = cur.totalCents;
+    }
+  }
+
+  const stages = [...stageMap.values()].sort(
+    (a, b) => b.maxAmountCents - a.maxAmountCents || b.totalCount - a.totalCount || a.label.localeCompare(b.label),
+  );
+  const allAmountsHidden = Boolean(summary.amount_hidden);
+  const useCurrency =
+    !allAmountsHidden &&
+    stages.some((st) => [...st.currencies.values()].some((c) => c.totalCents > 0 && c.hiddenCount < c.count));
+  const chartType: AskArtifactChart['chart_type'] = /\bfunnel|conversion\b/i.test(question) ? 'funnel' : 'bar';
+  const isMultiCurrency = distinctCurrencies.size > 1;
+  const singleCurrency = distinctCurrencies.size === 1 ? [...distinctCurrencies][0]! : 'USD';
+
+  const stageBreakdownText = stages
+    .slice(0, 4)
+    .map((st) => {
+      const countText = `${st.totalCount} ${st.totalCount === 1 ? 'deal' : 'deals'}`;
+      if (!useCurrency) return `${st.label}: ${countText}`;
+      const currencyParts = [...st.currencies.entries()]
+        .sort((a, b) => b[1].totalCents - a[1].totalCents || a[0].localeCompare(b[0]))
+        .filter(([, agg]) => agg.hiddenCount < agg.count)
+        .map(([currency, agg]) => formatMoneyCents(agg.totalCents, currency));
+      if (currencyParts.length === 0) return `${st.label}: amount hidden (${countText})`;
+      return `${st.label}: ${currencyParts.join(' + ')} (${countText})`;
+    })
+    .join(' · ');
+
+  let series: AskArtifactChart['series'];
+  let subtitle: string;
+  if (!useCurrency) {
+    series = stages.slice(0, 12).map((st) => ({
+      label: st.label,
+      value: st.totalCount,
+      href: `/deals?stage=${encodeURIComponent(st.slug)}`,
+    }));
+    subtitle = `${summary.openDealCount} open ${summary.openDealCount === 1 ? 'deal' : 'deals'} grouped by stage`;
+  } else if (!isMultiCurrency) {
+    series = stages.slice(0, 12).map((st) => {
+      const cur = st.currencies.get(singleCurrency);
+      return {
+        label: singleCurrency === 'USD' ? st.label : `${st.label} (${singleCurrency})`,
+        value: cur?.totalCents ?? 0,
+        secondary_value: st.totalCount,
+        href: `/deals?stage=${encodeURIComponent(st.slug)}`,
+      };
+    });
+    subtitle = `${summary.openDealCount} open ${summary.openDealCount === 1 ? 'deal' : 'deals'} grouped by stage · ${singleCurrency}`;
+  } else {
+    series = stages
+      .flatMap((st) =>
+        [...st.currencies.entries()]
+          .sort((a, b) => b[1].totalCents - a[1].totalCents || a[0].localeCompare(b[0]))
+          .map(([currency, cur]) => ({
+            label: `${st.label} (${currency})`,
+            value: cur.totalCents,
+            secondary_value: cur.count,
+            href: `/deals?stage=${encodeURIComponent(st.slug)}`,
+          })),
+      )
+      .slice(0, 24);
+    subtitle = `${summary.openDealCount} open ${summary.openDealCount === 1 ? 'deal' : 'deals'} grouped by stage and currency (${[...distinctCurrencies].sort().join(', ')})`;
+  }
+
+  const chart = askArtifactChartSchema.parse({
     id: 'art_pipeline_chart',
     kind: 'chart',
     chart_type: chartType,
     title: chartType === 'funnel' ? 'Pipeline Stage Funnel' : 'Open Pipeline by Stage',
-    subtitle: `${openDeals.length} open ${openDeals.length === 1 ? 'deal' : 'deals'} grouped by stage`,
+    subtitle,
     unit: useCurrency ? 'currency_cents' : 'count',
-    series: entries.slice(0, 12).map(([slug, entry]) => ({
-      label: entry.label,
-      value: useCurrency ? entry.amountCents : entry.count,
-      secondary_value: useCurrency ? entry.count : undefined,
-      href: `/deals?stage=${encodeURIComponent(slug)}`,
-    })),
+    series,
   });
+
+  return { chart, stageBreakdownText };
 }
 
 function buildRelationshipsArtifacts(
@@ -1051,7 +1138,18 @@ export async function runAskV24(
   let relationshipScores: RelationshipScoreRow[] = [];
   let relationshipNameById = new Map<string, string>();
   let pipelineChart: AskArtifactChart | null = null;
+  let pipelineBreakdownText: string | null = null;
   let dealsQueried: Row[] = [];
+  const dealsUnavailable = Boolean(input.snapshot.dataUnavailable?.deals);
+  const resolvedPipelineSummary =
+    input.snapshot.pipelineSummary ??
+    computePipelineSummaryFromDeals(asRows(input.snapshot.deals), {
+      status: 'open',
+      truncated: Boolean(input.snapshot.dealsTruncated),
+    });
+  const dealsTruncated = Boolean(
+    resolvedPipelineSummary.completeness.truncated && !resolvedPipelineSummary.completeness.authoritative,
+  );
 
   const qLower = effectiveQuery.toLowerCase();
   const schemaIntent = detectSchemaAndBackfillIntent(
@@ -1126,44 +1224,98 @@ export async function runAskV24(
       });
     }
 
-    if (wantsDeals || (!wantsRelationships && !wantsAccounts && !schemaIntent.wantsSchema && !pipelineIntent.wantsPipeline && asRows(input.snapshot.deals).length > 0)) {
+    if (
+      wantsDeals ||
+      (!wantsRelationships &&
+        !wantsAccounts &&
+        !schemaIntent.wantsSchema &&
+        !pipelineIntent.wantsPipeline &&
+        (asRows(input.snapshot.deals).length > 0 || resolvedPipelineSummary.openDealCount > 0))
+    ) {
       const started = Date.now();
       const focusRotting = /\b(rotting|stale|stuck|overdue|at[\s-]?risk)\b/i.test(qLower);
-      const sourceDeals = focusRotting && asRows(input.snapshot.rottingDeals).length > 0
-        ? asRows(input.snapshot.rottingDeals)
-        : asRows(input.snapshot.deals);
-      dealsQueried = [...sourceDeals].sort((a, b) => (num(b.amount_cents) ?? 0) - (num(a.amount_cents) ?? 0));
-      const table = buildDealsTableArtifact(
-        dealsQueried,
-        focusRotting ? 'Rotting & At-Risk Deals' : 'Workspace Deals',
-      );
-      if (table) artifacts.push(table);
-      for (const d of dealsQueried.slice(0, 6)) {
-        const id = str(d.id);
-        if (id) extraCitationIds.push(id);
+      if (dealsUnavailable) {
+        toolCalls.push({
+          id: `tool_query_deals_${toolCalls.length + 1}`,
+          tool: 'query_deals',
+          args_summary: `focus=${focusRotting ? 'rotting' : 'open'}`,
+          result_summary: 'Deal data unavailable.',
+          duration_ms: Math.max(0, Date.now() - started),
+        });
+      } else {
+        const mergedOpenDeals = (() => {
+          const byId = new Map<string, Row>();
+          for (const d of asRows(input.snapshot.deals)) {
+            const id = str(d.id);
+            if (id) byId.set(id, d);
+          }
+          for (const top of resolvedPipelineSummary.topDeals ?? []) {
+            if (top.id && !byId.has(top.id)) {
+              byId.set(top.id, { ...top });
+            }
+          }
+          return [...byId.values()];
+        })();
+        const sourceDeals =
+          focusRotting && asRows(input.snapshot.rottingDeals).length > 0
+            ? asRows(input.snapshot.rottingDeals)
+            : mergedOpenDeals;
+        dealsQueried = [...sourceDeals].sort((a, b) => (num(b.amount_cents) ?? 0) - (num(a.amount_cents) ?? 0));
+        const table = buildDealsTableArtifact(
+          dealsQueried,
+          focusRotting ? 'Rotting & At-Risk Deals' : 'Workspace Deals',
+        );
+        if (table) artifacts.push(table);
+        for (const d of dealsQueried.slice(0, 6)) {
+          const id = str(d.id);
+          if (id) extraCitationIds.push(id);
+        }
+        toolCalls.push({
+          id: `tool_query_deals_${toolCalls.length + 1}`,
+          tool: 'query_deals',
+          args_summary: `focus=${focusRotting ? 'rotting' : 'open'}`,
+          result_summary:
+            !focusRotting && resolvedPipelineSummary.completeness.authoritative
+              ? `Aggregated ${resolvedPipelineSummary.openDealCount} open deals (showing top ${Math.min(25, dealsQueried.length)} sorted by value).`
+              : `Returned ${dealsQueried.length} deals sorted by value.`,
+          duration_ms: Math.max(0, Date.now() - started),
+        });
       }
-      toolCalls.push({
-        id: `tool_query_deals_${toolCalls.length + 1}`,
-        tool: 'query_deals',
-        args_summary: `focus=${focusRotting ? 'rotting' : 'open'}`,
-        result_summary: `Returned ${dealsQueried.length} deals sorted by value.`,
-        duration_ms: Math.max(0, Date.now() - started),
-      });
     }
 
-    if (wantsBreakdown && asRows(input.snapshot.deals).length > 0) {
+    if (wantsBreakdown && (asRows(input.snapshot.deals).length > 0 || resolvedPipelineSummary.openDealCount > 0 || dealsUnavailable)) {
       const started = Date.now();
-      pipelineChart = buildPipelineChartArtifact(asRows(input.snapshot.deals), effectiveQuery);
-      if (pipelineChart) artifacts.push(pipelineChart);
-      toolCalls.push({
-        id: `tool_pipeline_breakdown_${toolCalls.length + 1}`,
-        tool: 'pipeline_breakdown',
-        args_summary: `group_by=stage_slug chart_type=${pipelineChart?.chart_type ?? 'bar'}`,
-        result_summary: pipelineChart
-          ? `Aggregated ${pipelineChart.series.length} stages.`
-          : 'No open deals available to chart.',
-        duration_ms: Math.max(0, Date.now() - started),
-      });
+      if (dealsUnavailable) {
+        toolCalls.push({
+          id: `tool_pipeline_breakdown_${toolCalls.length + 1}`,
+          tool: 'pipeline_breakdown',
+          args_summary: 'group_by=stage_slug,currency',
+          result_summary: 'Pipeline breakdown unavailable because deal data could not be retrieved.',
+          duration_ms: Math.max(0, Date.now() - started),
+        });
+      } else if (dealsTruncated) {
+        toolCalls.push({
+          id: `tool_pipeline_breakdown_${toolCalls.length + 1}`,
+          tool: 'pipeline_breakdown',
+          args_summary: 'group_by=stage_slug,currency',
+          result_summary: 'Pipeline breakdown omitted because deal retrieval was truncated without an authoritative aggregate.',
+          duration_ms: Math.max(0, Date.now() - started),
+        });
+      } else {
+        const built = buildPipelineChartArtifact(asRows(input.snapshot.deals), effectiveQuery, resolvedPipelineSummary);
+        pipelineChart = built.chart;
+        pipelineBreakdownText = built.stageBreakdownText;
+        if (pipelineChart) artifacts.push(pipelineChart);
+        toolCalls.push({
+          id: `tool_pipeline_breakdown_${toolCalls.length + 1}`,
+          tool: 'pipeline_breakdown',
+          args_summary: `group_by=stage_slug,currency chart_type=${pipelineChart?.chart_type ?? 'bar'}`,
+          result_summary: pipelineChart
+            ? `Aggregated ${pipelineChart.series.length} stage/currency series across ${resolvedPipelineSummary.openDealCount} open deals.`
+            : 'No open deals available to chart.',
+          duration_ms: Math.max(0, Date.now() - started),
+        });
+      }
     }
 
     if (wantsAccounts && asRows(input.snapshot.companies).length > 0) {
@@ -1381,16 +1533,8 @@ export async function runAskV24(
     deterministicSections.push(baseline.answer_markdown);
   }
 
-  if (pipelineChart && pipelineChart.series.length > 0 && !schemaIntent.proposal && !pipelineIntent.proposal) {
-    const topStages = pipelineChart.series
-      .slice(0, 4)
-      .map((s) =>
-        pipelineChart!.unit === 'currency_cents'
-          ? `${s.label}: ${formatMoneyCents(s.value)} (${s.secondary_value ?? 0} deals)`
-          : `${s.label}: ${s.value} deals`,
-      )
-      .join(' · ');
-    deterministicSections.push(`**Pipeline Breakdown:** ${topStages}`);
+  if (pipelineBreakdownText && !schemaIntent.proposal && !pipelineIntent.proposal) {
+    deterministicSections.push(`**Pipeline Breakdown:** ${pipelineBreakdownText}`);
   }
 
   if (relationshipScores.length > 0) {
@@ -1422,7 +1566,7 @@ export async function runAskV24(
     ...baseline.proposed_actions.map(upgradeLegacyAction),
   ]);
 
-  if (!deps.aiClient?.configured) {
+  if (!deps.aiClient?.configured || dealsUnavailable) {
     return {
       answer_markdown: deterministicAnswer,
       citations: mergedCitations,
@@ -1432,6 +1576,8 @@ export async function runAskV24(
       schema_proposals: schemaProposals,
       pipeline_proposals: pipelineProposals,
       ai_meta: { ...DETERMINISTIC_V24_META },
+      ...(dealsUnavailable ? { data_unavailable: true } : {}),
+      ...(input.snapshot.pipelineSummary ? { pipeline_summary: input.snapshot.pipelineSummary } : {}),
     };
   }
 
@@ -1494,6 +1640,7 @@ export async function runAskV24(
         usedLlm: true,
         latencyMs: llmRes.latencyMs,
       },
+      ...(input.snapshot.pipelineSummary ? { pipeline_summary: input.snapshot.pipelineSummary } : {}),
     };
   } catch (err) {
     return {
@@ -1508,6 +1655,7 @@ export async function runAskV24(
         ...DETERMINISTIC_V24_META,
         fallbackReason: err instanceof Error ? err.message.slice(0, 200) : 'LLM call failed',
       },
+      ...(input.snapshot.pipelineSummary ? { pipeline_summary: input.snapshot.pipelineSummary } : {}),
     };
   }
 }

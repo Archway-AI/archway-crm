@@ -166,20 +166,30 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
     assert.equal(adv1.status, 200);
     assert.equal(adv1.json.outcome, 'stopped_reply');
 
-    // 5. Consent withdrawal stops cadence before sending
-    await api('POST', '/v1/cdp/cohort-sync', {
-      cohort_slug: 'optouts',
-      cohort_name: 'Optouts',
-      members: [{ email: 'casey@summitgoods.io', consent_state: 'withdrawn' }],
-    });
+    // 5. Consent withdrawal stops active cadence before sending and blocks re-enrollment
     const cad2 = await api('POST', '/v1/cadences/enroll', {
       cadence_slug: 'wholesale_followup',
       mailbox_id: mailboxId,
       person_id: p2Id,
       steps: [{ delay_hours: 0, subject: 'Hi', body_text: 'Should not send' }],
     });
+    assert.equal(cad2.status, 201);
+    await api('POST', '/v1/cdp/cohort-sync', {
+      cohort_slug: 'optouts',
+      cohort_name: 'Optouts',
+      members: [{ email: 'casey@summitgoods.io', consent_state: 'withdrawn' }],
+    });
     const adv2 = await api('POST', `/v1/cadences/${cad2.json.run.id}/advance`, {});
     assert.equal(adv2.json.outcome, 'stopped_consent');
+
+    const blockedReenroll = await api('POST', '/v1/cadences/enroll', {
+      cadence_slug: 'wholesale_followup_after_optout',
+      mailbox_id: mailboxId,
+      person_id: p2Id,
+      steps: [{ delay_hours: 0, subject: 'Hi', body_text: 'Blocked at enroll' }],
+    });
+    assert.equal(blockedReenroll.status, 403);
+    assert.equal(blockedReenroll.json.error.code, 'CONSENT_WITHDRAWN');
 
     await t.test('manual approval requires a verified warrant and cannot override withdrawal', async t => {
       const send = t.mock.fn(async () => ({ externalMessageId: 'synthetic-receipt' }));
@@ -198,6 +208,15 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
         email_address: 'approver@fixture.example', provider: 'imap_smtp',
         connect_binding_ref: 'connect:fixture/test',
       });
+      const p4 = await api('POST', '/v1/objects/person/records', {
+        first_name: 'Taylor',
+        last_name: 'WithdrawnLater',
+        email: 'taylor@summitgoods.io',
+        company_id: comp.json.results.co.id,
+        consent_state: 'granted',
+      });
+      assert.equal(p4.status, 201);
+      const p4Id = p4.json.record.id;
       const enroll = async person_id => {
         const enrolled = await api('POST', '/v1/cadences/enroll', {
           cadence_slug: 'approval_fixture', mailbox_id: box.json.mailbox.id, person_id,
@@ -217,7 +236,10 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
         return { status: res.status, body: await res.json() };
       };
       const eligible = await enroll(p3Id);
-      const withdrawn = await enroll(p2Id);
+      const withdrawn = await enroll(p4Id);
+      await withOrgTx(appPool, 'org_p3_a', (client) =>
+        client.query(`UPDATE public.crm_people SET consent_state = 'withdrawn' WHERE id = $1`, [p4Id]),
+      );
       assert.equal((await advance(eligible)).body.outcome, 'awaiting_approval');
       assert.equal((await advance(eligible, 'unverified')).status, 403);
       assert.equal((await advance(withdrawn, approvedWarrant)).body.outcome, 'stopped_consent');

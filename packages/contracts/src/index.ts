@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { safeEmailHeaderTokenSchema } from './enterprise.js';
+import { isValidIsoCurrency } from './money.js';
 import { upsertPlaybookRuleSchema } from './rbac.js';
 import { viewColumnsConfigSchema } from './v24.js';
 
@@ -8,7 +10,10 @@ export const CRM_EVENT_SCHEMA = 'archway.event.v1' as const;
 export const slugSchema = z.string().regex(/^[a-z][a-z0-9_]{1,62}$/);
 export const fieldSlugSchema = z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 export const orgIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-export const currencySchema = z.string().regex(/^[A-Z]{3}$/);
+export const currencySchema = z
+  .string()
+  .regex(/^[A-Z]{3}$/)
+  .refine((code) => isValidIsoCurrency(code), 'Invalid ISO-4217 currency code');
 export const secretRefSchema = z.object({
   $secretRef: z.string().regex(/^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/),
 }).strict();
@@ -169,13 +174,16 @@ export const batchUpsertRequestSchema = z.object({
   records: z.array(z.record(z.unknown())).min(1).max(100),
 }).strict();
 
+export const billingFrequencySchema = z.enum(['one_time', 'monthly', 'annual']);
+
 export const quoteLineItemInputSchema = z.object({
   name: z.string().min(1).max(256),
   sku: z.string().max(128).optional(),
   quantity: z.number().int().min(1),
   unit_price_cents: z.number().int().min(0),
   discount_bps: z.number().int().min(0).max(10000).default(0),
-  billing_interval: z.enum(['one_time', 'monthly', 'annual']).default('one_time'),
+  billing_interval: billingFrequencySchema.optional(),
+  billing_frequency: billingFrequencySchema.optional(),
   commerce_variant_id: z.string().max(128).optional(),
   selling_plan_id: z.string().max(128).optional(),
 }).strict();
@@ -187,7 +195,7 @@ export const createQuoteRequestSchema = z.object({
   expires_at: z.string().datetime().optional(),
   recipient_email: z.string().email().optional(),
   line_items: z.array(quoteLineItemInputSchema).min(1),
-  sync_to_deal: z.boolean().default(true),
+  sync_to_deal: z.boolean().default(false),
 }).strict();
 
 export const mergeRecordsRequestSchema = z.object({
@@ -355,7 +363,9 @@ export const syncMailboxRequestSchema = z.object({
     .array(
       z.object({
         external_message_id: z.string().min(1).max(256),
-        thread_id: z.string().max(256).optional(),
+        thread_id: z.string().max(320).optional(),
+        rfc_message_id: safeEmailHeaderTokenSchema.optional(),
+        in_reply_to: safeEmailHeaderTokenSchema.optional(),
         direction: z.enum(['inbound', 'outbound']),
         from_email: z.string().min(3).max(255),
         to_emails: z.array(z.string().min(3).max(255)).min(1),
@@ -374,12 +384,18 @@ export const sendMailboxEmailRequestSchema = z.object({
   subject: z.string().min(1).max(250),
   text: z.string().min(1).max(16000),
   deal_id: z.string().uuid().optional(),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to_message_id: safeEmailHeaderTokenSchema.optional(),
+  references: z.array(safeEmailHeaderTokenSchema).max(20).optional(),
   idempotency_key: z.string().min(4).max(128).optional(),
 }).strict();
 
 export const inboundBccWebhookSchema = z.object({
   bcc_address: z.string().email(),
   external_message_id: z.string().min(1).max(256),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  rfc_message_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to: safeEmailHeaderTokenSchema.optional(),
   from_email: z.string().min(3).max(255),
   to_emails: z.array(z.string().min(3).max(255)).min(1),
   subject: z.string().max(500).default(''),
@@ -390,6 +406,9 @@ export const inboundBccWebhookSchema = z.object({
 export const inboundReplyWebhookSchema = z.object({
   reply_address: z.string().email(),
   external_message_id: z.string().min(1).max(256),
+  thread_id: safeEmailHeaderTokenSchema.optional(),
+  rfc_message_id: safeEmailHeaderTokenSchema.optional(),
+  in_reply_to: safeEmailHeaderTokenSchema.optional(),
   from_email: z.string().min(3).max(255),
   to_emails: z.array(z.string().min(3).max(255)).min(1),
   subject: z.string().max(500).default(''),
@@ -591,9 +610,17 @@ export const publicPricingEstimatorSubmitSchema = z.object({
 export const createAbmRoomRequestSchema = z.object({
   company_id: z.string().uuid().optional(),
   deal_id: z.string().uuid().optional(),
+  quote_id: z.string().uuid().optional(),
   headline: z.string().trim().max(180).optional(),
   welcome_note: z.string().trim().max(1500).optional(),
-  package_preset: z.enum(['saas_growth', 'agency_retainer', 'custom_quote']).default('saas_growth'),
+  package_preset: z.enum(['saas_growth', 'agency_retainer', 'custom_quote']).optional(),
+  create_draft_quote: z.boolean().default(false),
+  quote_title: z.string().trim().min(1).max(256).optional(),
+  currency: currencySchema.optional(),
+  line_items: z.array(quoteLineItemInputSchema).min(1).optional(),
+  sync_to_deal: z.boolean().default(false),
+  confirm_overwrite_deal_value: z.boolean().default(false),
+  allow_closed_deal_revision: z.boolean().default(false),
   booking_url: z
     .string()
     .trim()
@@ -694,12 +721,31 @@ export const enrollCadenceRequestSchema = z.object({
   steps: z.array(cadenceStepSchema).min(1).max(12),
 }).strict();
 
+/** Maximum HTTP request body size (bytes) for CSV bulk and migration routes. */
+export const LARGE_CSV_BODY_LIMIT_BYTES = 5 * 1024 * 1024;
+/** Maximum combined UTF-8 byte length across CSV string fields within a single JSON request (fits inside 5 MiB HTTP body). */
+export const MAX_MIGRATION_CSV_BYTES = 4 * 1024 * 1024;
+
 export const chunkedCsvIngestRequestSchema = z.object({
   object_slug: slugSchema,
   unique_field: fieldSlugSchema,
-  csv_text: z.string().min(1).max(5_000_000),
+  csv_text: z.string().min(1).max(MAX_MIGRATION_CSV_BYTES),
   chunk_size: z.number().int().min(1).max(1000).default(250),
-}).strict();
+  chunk_index: z.number().int().min(0).optional(),
+  manifest_id: z.string().uuid().optional(),
+  file_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  resume: z.boolean().optional(),
+  mapping: z.record(z.string(), z.string()).optional(),
+}).strict().superRefine((val, ctx) => {
+  const bytes = new TextEncoder().encode(val.csv_text).byteLength;
+  if (bytes > MAX_MIGRATION_CSV_BYTES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['csv_text'],
+      message: `csv_text exceeds ${MAX_MIGRATION_CSV_BYTES} UTF-8 bytes (${bytes} bytes)`,
+    });
+  }
+});
 
 export const transcriptIngestRequestSchema = z.object({
   object_slug: slugSchema,
@@ -710,17 +756,33 @@ export const transcriptIngestRequestSchema = z.object({
 }).strict();
 
 export const migrationNumberFormatSchema = z.enum(['auto', 'us', 'eu']);
+export const migrationDateFormatSchema = z.enum(['auto', 'iso', 'mdy', 'dmy']);
 
 export const migrationImportRequestSchema = z.object({
   source: z.enum(['salesforce', 'hubspot', 'folk', 'attio', 'apollo']),
   default_pipeline_slug: slugSchema.optional(),
-  companies_csv: z.string().max(5_000_000).optional(),
-  people_csv: z.string().max(5_000_000).optional(),
-  deals_csv: z.string().max(5_000_000).optional(),
+  companies_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
+  people_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
+  deals_csv: z.string().max(MAX_MIGRATION_CSV_BYTES).optional(),
   dry_run: z.boolean().optional(),
   number_format: migrationNumberFormatSchema.optional(),
+  date_format: migrationDateFormatSchema.optional(),
   confirm_ambiguous_matches: z.boolean().optional(),
-}).strict();
+  stage_map: z.record(z.string(), z.string()).optional(),
+}).strict().superRefine((val, ctx) => {
+  const encoder = new TextEncoder();
+  const totalBytes =
+    (val.companies_csv ? encoder.encode(val.companies_csv).byteLength : 0) +
+    (val.people_csv ? encoder.encode(val.people_csv).byteLength : 0) +
+    (val.deals_csv ? encoder.encode(val.deals_csv).byteLength : 0);
+  if (totalBytes > MAX_MIGRATION_CSV_BYTES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['companies_csv'],
+      message: `Combined CSV payload exceeds ${MAX_MIGRATION_CSV_BYTES} UTF-8 bytes (${totalBytes} bytes; HTTP body limit is ${LARGE_CSV_BODY_LIMIT_BYTES} bytes)`,
+    });
+  }
+});
 
 export const pipelineWaterfallRequestSchema = z.object({
   start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -789,15 +851,31 @@ export const simulateActionRequestSchema = z.discriminatedUnion('kind', [
   }).strict(),
 ]);
 
+export const externalAgentProposalKindSchema = z.enum([
+  'reply_response',
+  'quote_revision',
+  'stage_move',
+  'buying_committee_add',
+  'opt_out_compliance',
+  'portal_link_send',
+]);
+
+export type ExternalAgentProposalKind = z.infer<typeof externalAgentProposalKindSchema>;
+
+export const agentProposalKindSchema = z.enum([
+  'reply_response',
+  'quote_revision',
+  'stage_move',
+  'buying_committee_add',
+  'opt_out_compliance',
+  'portal_link_send',
+  'cadence_send',
+]);
+
+export type AgentProposalKind = z.infer<typeof agentProposalKindSchema>;
+
 export const queueAgentProposalRequestSchema = z.object({
-  kind: z.enum([
-    'reply_response',
-    'quote_revision',
-    'stage_move',
-    'buying_committee_add',
-    'opt_out_compliance',
-    'portal_link_send',
-  ]),
+  kind: externalAgentProposalKindSchema,
   intent: z.string().min(1).max(80).default('agent_recommendation'),
   risk: z.enum(['low', 'standard', 'high']).default('standard'),
   confidence_bps: z.number().int().min(0).max(10000).default(8500),
@@ -820,6 +898,8 @@ export type SimulateActionRequest = z.infer<typeof simulateActionRequestSchema>;
 
 export * from './filter-types.js';
 export * from './nl-filter.js';
+export * from './money.js';
+export * from './quote-pricing.js';
 export * from './csv.js';
 export * from './importers.js';
 export * from './enterprise.js';

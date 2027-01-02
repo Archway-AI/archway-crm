@@ -35,6 +35,13 @@ test('scheduled cadence work must respect a newer stop, step or due time',
     const mailbox = await new CrmPhase2Repository(pool, repo).createMailbox(ctx, {
       email_address: 'rep@fixture.example', provider: 'imap_smtp', connect_binding_ref: 'connect:fixture/test',
     });
+    const freshSyncIso = new Date().toISOString();
+    await withOrgWriteQuery(
+      pool,
+      ctx.orgId,
+      `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+      [mailbox.id, JSON.stringify({ syncHealth: 'healthy', lastSyncedAt: freshSyncIso, lastHealthySyncAt: freshSyncIso })],
+    );
 
     async function fixture({ requiresApproval = false, finalStep = false } = {}) {
       const person = await repo.createRecord(ctx, 'person', {
@@ -385,14 +392,19 @@ test('scheduled cadence work must respect a newer stop, step or due time',
         const box = await phase2.createMailbox(actor, {
           email_address: 'sender@fixture.example', provider: 'imap_smtp', connect_binding_ref: 'connect:fixture/test',
         });
+        const boxFreshIso = new Date().toISOString();
+        await withOrgWriteQuery(
+          pool,
+          actor.orgId,
+          `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb WHERE id = $1`,
+          [box.id, JSON.stringify({ syncHealth: 'healthy', lastSyncedAt: boxFreshIso, lastHealthySyncAt: boxFreshIso })],
+        );
         const send = t.mock.fn(async () => ({ externalMessageId: randomUUID() }));
         const deps = { repo, pool, phase2, adapters: { imap_smtp: { send } } };
         const person = email => repo.createRecord(actor, 'person', { first_name: 'Buyer', primary_email_norm: email });
         const missing = await person('missing@fixture.example');
         const archived = await person('archived@fixture.example');
         const valid = await person('ready@fixture.example');
-        await withOrgWriteQuery(pool, actor.orgId, 'UPDATE public.crm_people SET primary_email_norm = NULL WHERE id = $1', [missing.id]);
-        await withOrgWriteQuery(pool, actor.orgId, 'UPDATE public.crm_people SET archived_at = now() WHERE id = $1', [archived.id]);
 
         const enroll = (id, index) => enrollRepCadence(deps, actor, {
           mailbox_id: box.id, person_id: id, cadence_slug: 'ordinary_' + index,
@@ -400,6 +412,8 @@ test('scheduled cadence work must respect a newer stop, step or due time',
         });
         for (let i = 0; i < 20; i++) await enroll(i < errors ? missing.id : archived.id, i);
         const ready = await enroll(valid.id, 20);
+        await withOrgWriteQuery(pool, actor.orgId, 'UPDATE public.crm_people SET primary_email_norm = NULL WHERE id = $1', [missing.id]);
+        await withOrgWriteQuery(pool, actor.orgId, 'UPDATE public.crm_people SET archived_at = now() WHERE id = $1', [archived.id]);
         const blocked = async () => (await withOrgReadQuery(pool, actor.orgId,
           'SELECT id, status, current_step, next_run_at, updated_at FROM public.crm_cadence_runs WHERE id <> $1 ORDER BY id',
           [ready.id])).rows;

@@ -13,6 +13,13 @@ import { RecordPanel } from './RecordPanel';
 import { NewRecord, RememberRecord } from './TitleTools';
 import { Changes, RecordHistory } from './RecordEvents';
 import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
+import {
+  buildComposeEmailHeaders,
+  createDraftIdempotencyState,
+  resolveDraftIdempotencyKey,
+  rotateDraftIdempotencyState,
+  type DraftIdempotencyState,
+} from '@/lib/composer-idempotency';
 import { PageActions } from '@archwayai/ui/frame';
 import { Badge, Button, Checkbox, DataTable, SidePanel, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 
@@ -193,6 +200,57 @@ export function MemoryStatus({status, retry}: {status:MemoryRead; retry:() => vo
   return <p>{status === 'loading' ? 'Loading…' : 'No notes saved.'}</p>;
 }
 
+const ELIGIBLE_BUYER_ROOM_QUOTE_STATUSES = new Set(['draft', 'pending_approval', 'sent']);
+
+export type BuyerRoomSharePlan =
+  | { action: 'share_quote'; body: { deal_id: string; quote_id: string; headline: string } }
+  | { action: 'share_company'; body: { company_id: string; headline: string } }
+  | { action: 'create_draft_quote'; notice: string }
+  | { action: 'blocked_closed'; notice: string };
+
+export function planBuyerRoomShareAction(input: {
+  slug: string;
+  recordId: string;
+  title: string;
+  recordStatus?: unknown;
+  quotes?: ReadonlyArray<Record<string, unknown>>;
+}): BuyerRoomSharePlan {
+  const headline = `Prepared exclusively for ${input.title}`;
+  if (input.slug === 'deal') {
+    const status = String(input.recordStatus ?? 'open').toLowerCase();
+    if (status === 'won' || status === 'lost') {
+      return {
+        action: 'blocked_closed',
+        notice: 'This deal is already closed. Start an explicit revision workflow before sharing a buyer room.',
+      };
+    }
+    const eligibleQuote = (input.quotes ?? []).find(
+      (q) => q?.id && ELIGIBLE_BUYER_ROOM_QUOTE_STATUSES.has(String(q.status ?? 'draft').toLowerCase()),
+    );
+    if (!eligibleQuote?.id) {
+      return {
+        action: 'create_draft_quote',
+        notice: 'Create a draft quote first before sharing a buyer room.',
+      };
+    }
+    return {
+      action: 'share_quote',
+      body: {
+        deal_id: input.recordId,
+        quote_id: String(eligibleQuote.id),
+        headline,
+      },
+    };
+  }
+  return {
+    action: 'share_company',
+    body: {
+      company_id: input.recordId,
+      headline,
+    },
+  };
+}
+
 export function Record360View({
   slug,
   initialContext,
@@ -265,7 +323,13 @@ export function Record360View({
   const [emailTemplates, setEmailTemplates] = useState<Array<{slug:string; name:string; subject_template:string; body_template:string}>>([]);
   const [emailTemplate, setEmailTemplate] = useState('');
   const [emailTemplatesUnavailable, setEmailTemplatesUnavailable] = useState(false);
-  const [retainedEmail, setRetainedEmail] = useState<{to_email:string; subject:string; text:string} | null>(null);
+  const [retainedEmail, setRetainedEmail] = useState<{
+    to_email: string;
+    subject: string;
+    text: string;
+    idempotencyKey: string;
+  } | null>(null);
+  const emailDraftIdemRef = useRef<DraftIdempotencyState>(createDraftIdempotencyState('rec360'));
   const unresolvedEmailFields = extractTemplateVariables(`${emailSubject}\n${emailBody}`);
   const uploadPicker = useRef<HTMLInputElement>(null);
   const [fileOpen, setFileOpen] = useState(false);
@@ -536,33 +600,70 @@ export function Record360View({
     e?.preventDefault();
     if (busy || unresolvedEmailFields.length || (e && retainedEmail)) return;
     if (!emailTo.trim() || !emailSubject.trim() || !emailBody.trim()) return;
-    const submission = retainedEmail ?? {to_email:emailTo.trim(), subject:emailSubject.trim(), text:emailBody.trim()};
+    const payload = retainedEmail
+      ? {
+          to_email: retainedEmail.to_email,
+          subject: retainedEmail.subject,
+          text: retainedEmail.text,
+        }
+      : { to_email: emailTo.trim(), subject: emailSubject.trim(), text: emailBody.trim() };
+    let idempotencyKey: string;
+    if (retainedEmail) {
+      idempotencyKey = retainedEmail.idempotencyKey;
+    } else {
+      const resolved = resolveDraftIdempotencyKey(emailDraftIdemRef.current, payload, 'rec360');
+      emailDraftIdemRef.current = resolved.nextState;
+      idempotencyKey = resolved.key;
+    }
+    const submissionWithKey = { ...payload, idempotencyKey };
     setBusy(true);
     setEmailNotice(null);
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/compose-email`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(submission),
+        headers: buildComposeEmailHeaders(idempotencyKey),
+        body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { ok?: boolean; providerMessageId?: string; activity?: Record<string, unknown>; provider?: string; error?: { message?: string } };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        providerMessageId?: string;
+        activity?: Record<string, unknown>;
+        provider?: string;
+        simulated?: boolean;
+        delivery_status?: string;
+        error?: { message?: string };
+      };
       const failure = emailFailure(res, json);
       if (failure) {
-        if (failure === unconfirmedEmail) setRetainedEmail(submission);
+        if (failure === unconfirmedEmail) setRetainedEmail(submissionWithKey);
         setEmailNotice(failure);
         return;
       }
       if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
-      setEmailNotice(initialContext.source === 'preview' || json.provider === 'sandbox'
-        ? 'Sample email. No message sent.'
-        : json.activity ? 'Email submitted and logged.' : 'Email submitted. Logging was not confirmed.');
+      const isSimulated =
+        initialContext.source === 'preview' ||
+        json.simulated === true ||
+        json.delivery_status === 'simulated' ||
+        json.provider === 'sandbox' ||
+        json.provider === 'shadow_sink' ||
+        json.provider === 'shadow';
+      setEmailNotice(
+        isSimulated
+          ? json.provider === 'shadow_sink' || json.provider === 'shadow'
+            ? 'Simulated only - no external email was sent.'
+            : 'Sample email. No message sent.'
+          : json.activity
+            ? 'Email submitted and logged.'
+            : 'Email submitted. Logging was not confirmed.',
+      );
       setEmailSubject('');
       setEmailBody('');
       setEmailTemplate('');
       setRetainedEmail(null);
+      emailDraftIdemRef.current = rotateDraftIdempotencyState('rec360');
       setShowComposer(false);
     } catch {
-      setRetainedEmail(submission);
+      setRetainedEmail(submissionWithKey);
       setEmailNotice(unconfirmedEmail);
     } finally {
       setBusy(false);
@@ -827,25 +928,45 @@ export function Record360View({
   };
 
   const handleMintAbmRoom = async () => {
+    const plan = planBuyerRoomShareAction({
+      slug,
+      recordId,
+      title,
+      recordStatus: record.status,
+      quotes,
+    });
+    if (plan.action === 'blocked_closed') {
+      setMenuOpen(false);
+      setCrudNotice(plan.notice);
+      return;
+    }
+    if (plan.action === 'create_draft_quote') {
+      setMenuOpen(false);
+      setTab('quotes');
+      setBuildingQuote(true);
+      setCrudNotice(plan.notice);
+      return;
+    }
     setMintingPortal(true);
     setCrudNotice(null);
     try {
       const res = await fetch('/api/crm/abm/rooms', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          ...(slug === 'deal' ? { deal_id: recordId } : { company_id: recordId }),
-          headline: `Prepared exclusively for ${title}`,
-          package_preset: 'saas_growth',
-        }),
+        body: JSON.stringify(plan.body),
       });
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         portal_url?: string;
         portal?: { expires_at?: string };
-        error?: { message?: string };
+        error?: { code?: string; message?: string };
       } | null;
       if (!res.ok || !json?.ok || !json.portal_url) {
+        if (slug === 'deal' && json?.error?.code === 'QUOTE_REQUIRED_FOR_BUYER_ROOM') {
+          setMenuOpen(false);
+          setTab('quotes');
+          setBuildingQuote(true);
+        }
         setCrudNotice(json?.error?.message ?? 'Could not generate 1:1 ABM Buyer Room.');
         return;
       }
@@ -2303,7 +2424,12 @@ export function Record360View({
         blocked={Boolean(retainedEmail) || unresolvedEmailFields.length > 0}
         onSubmit={handleSendInlineEmail} onClose={() => {
           setShowComposer(false);
-          if (!retainedEmail) {setEmailBody(''); setEmailSubject(''); setEmailTemplate('');}
+          if (!retainedEmail) {
+            setEmailBody('');
+            setEmailSubject('');
+            setEmailTemplate('');
+            emailDraftIdemRef.current = rotateDraftIdempotencyState('rec360');
+          }
         }}>
         {initialContext.source === 'preview' && <p>Sample data. No email will be sent.</p>}
         {emailTemplatesUnavailable && <p role="status">Templates could not load. You can still write your email.</p>}

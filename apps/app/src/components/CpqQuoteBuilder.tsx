@@ -1,6 +1,13 @@
 'use client';
 
-import { Disclosure } from '@archwayai/ui/ui';
+import { Checkbox, Disclosure } from '@archwayai/ui/ui';
+import {
+  calculateQuotePricing,
+  getCurrencyMinorUnitExponent,
+  isValidIsoCurrency,
+  minorUnitsToMajorString,
+  parseCanonicalMoney,
+} from '@archwayai/crm-contracts';
 import { Notice } from './Notice';
 import { useDraftNavigation, mayLeaveDraft } from '@/lib/draft-navigation';
 import Link from 'next/link';
@@ -61,17 +68,58 @@ interface PricedPreview {
   total_cents: number;
 }
 
-const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'] as const;
+const CURRENCIES = [
+  'USD',
+  'EUR',
+  'GBP',
+  'CAD',
+  'AUD',
+  'JPY',
+  'KRW',
+  'KWD',
+  'BHD',
+  'OMR',
+  'JOD',
+  'CHF',
+  'SGD',
+  'INR',
+  'AED',
+  'SAR',
+  'CNY',
+  'HKD',
+  'NZD',
+  'SEK',
+  'NOK',
+  'DKK',
+  'PLN',
+  'BRL',
+  'MXN',
+] as const;
 
-const currencyNames = new Intl.DisplayNames(['en'], {type:'currency'});
-const CURRENCY_SELECT_OPTIONS: readonly CrmSelectOption[] = CURRENCIES.map((c) => ({
-  value: c,
-  label: `${c === 'USD' ? 'US dollar' : currencyNames.of(c)} (${c})`,
-}));
+const currencyNames = new Intl.DisplayNames(['en'], { type: 'currency' });
 
-export function customUnitCents(price: string) {
-  const cents = Math.round(Number(price) * 100);
-  return price.trim() && Number(price) >= 0 && Number.isSafeInteger(cents) ? cents : null;
+function buildCurrencyOptions(activeCurrency: string): CrmSelectOption[] {
+  const normalized = activeCurrency.trim().toUpperCase();
+  const codes: string[] = [...CURRENCIES];
+  if (normalized && isValidIsoCurrency(normalized) && !codes.includes(normalized)) {
+    codes.unshift(normalized);
+  }
+  return codes.map((c) => ({
+    value: c,
+    label: `${c === 'USD' ? 'US dollar' : (currencyNames.of(c) ?? c)} (${c})`,
+  }));
+}
+
+export function customUnitCents(price: string, currency = 'USD'): number | null {
+  const trimmed = price.trim();
+  if (!trimmed) return null;
+  const parsed = parseCanonicalMoney({
+    rawAmount: trimmed,
+    rawCurrency: currency,
+    numberFormat: 'us',
+  });
+  if (!parsed.ok || parsed.amountOmitted || parsed.minorUnits === undefined) return null;
+  return parsed.minorUnits;
 }
 
 export function CpqQuoteBuilder({
@@ -99,6 +147,7 @@ export function CpqQuoteBuilder({
   const [quoteTitle, setQuoteTitle] = useState('');
   const [priceBookSlug, setPriceBookSlug] = useState('');
   const [currency, setCurrency] = useState(defaultCurrency.toUpperCase() || 'USD');
+  const [syncToDeal, setSyncToDeal] = useState(false);
   const [lines, setLines] = useState<QuoteDraftLine[]>([
     {
       key: 'line-1',
@@ -143,6 +192,13 @@ export function CpqQuoteBuilder({
     () => lines.filter((l) => l.mode === 'catalog' && l.sku.trim().length > 0),
     [lines],
   );
+
+  const currencySelectOptions = useMemo<CrmSelectOption[]>(
+    () => buildCurrencyOptions(currency),
+    [currency],
+  );
+  const currencyExponent = getCurrencyMinorUnitExponent(currency);
+  const unitPriceStep = currencyExponent === 0 ? '1' : currencyExponent === 3 ? '0.001' : '0.01';
 
   const priceBookOptions = useMemo<CrmSelectOption[]>(
     () => [
@@ -257,20 +313,31 @@ export function CpqQuoteBuilder({
           volume_discount_bps: p.volume_discount_bps,
         });
       } else {
-        const unitCents = customUnitCents(line.unitDollars);
+        const unitCents = customUnitCents(line.unitDollars, currency);
         if (unitCents === null) return null;
         const discBps = Math.min(10000, Math.max(0, Math.round((Number(line.extraDiscountPct) || 0) * 100)));
-        const sub = unitCents * qty;
-        const tot = Math.round((sub * (10000 - discBps)) / 10000);
-        subtotalCents += sub;
-        totalCents += tot;
+        const pricedLine = calculateQuotePricing({
+          targetCurrency: currency,
+          items: [
+            {
+              name: line.name.trim() || 'Line Item',
+              ...(line.sku.trim() ? { sku: line.sku.trim() } : {}),
+              quantity: qty,
+              unit_price_cents: unitCents,
+              discount_bps: discBps,
+              billing_interval: line.billingInterval,
+            },
+          ],
+        }).line_items[0]!;
+        subtotalCents += pricedLine.line_subtotal_cents;
+        totalCents += pricedLine.line_total_cents;
         resolvedItems.push({
-          name: line.name.trim() || 'Line Item',
-          ...(line.sku.trim() ? { sku: line.sku.trim() } : {}),
-          quantity: qty,
-          unit_price_cents: unitCents,
-          discount_bps: discBps,
-          line_total_cents: tot,
+          name: pricedLine.name,
+          ...(pricedLine.sku ? { sku: pricedLine.sku } : {}),
+          quantity: pricedLine.quantity,
+          unit_price_cents: pricedLine.unit_price_cents,
+          discount_bps: pricedLine.effective_discount_bps,
+          line_total_cents: pricedLine.line_total_cents,
           billing_interval: line.billingInterval,
         });
       }
@@ -282,7 +349,7 @@ export function CpqQuoteBuilder({
       totalCents,
       resolvedItems,
     };
-  }, [lines, preview]);
+  }, [lines, preview, currency]);
 
   const handleSelectSku = (key: string, sku: string) => {
     if (sku === '__custom__') {
@@ -301,7 +368,7 @@ export function CpqQuoteBuilder({
               mode: 'catalog',
               sku: prod.sku,
               name: prod.name,
-              unitDollars: (prod.default_unit_price_cents / 100).toFixed(2),
+              unitDollars: minorUnitsToMajorString(prod.default_unit_price_cents, prod.currency),
               billingInterval: prod.billing_interval ?? 'one_time',
             }
           : l,
@@ -320,7 +387,7 @@ export function CpqQuoteBuilder({
             sku: first.sku,
             name: first.name,
             quantity: 1,
-            unitDollars: (first.default_unit_price_cents / 100).toFixed(2),
+            unitDollars: minorUnitsToMajorString(first.default_unit_price_cents, first.currency),
             extraDiscountPct: '0',
             billingInterval: first.billing_interval ?? 'one_time',
           }
@@ -381,7 +448,8 @@ export function CpqQuoteBuilder({
         body: JSON.stringify({
           title: finalTitle,
           currency,
-          sync_to_deal: true,
+          ...(priceBookSlug ? { price_list_ref: priceBookSlug } : {}),
+          sync_to_deal: syncToDeal,
           line_items: computedSummary.resolvedItems.map((li) => ({
             name: li.name,
             ...(li.sku ? { sku: li.sku } : {}),
@@ -462,7 +530,7 @@ export function CpqQuoteBuilder({
               id={`${fieldId}-currency`}
               ariaLabel="Quote currency"
               value={currency}
-              options={CURRENCY_SELECT_OPTIONS}
+              options={currencySelectOptions}
               onChange={setCurrency}
               align="right"
               style={{ width: '100%' }}
@@ -563,12 +631,12 @@ export function CpqQuoteBuilder({
                       style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', padding: '0.25rem 0.5rem', paddingInlineStart: `calc(.55rem + ${currencySign?.length ?? 0}ch)`, backgroundColor: 'var(--ds-card)' }}
                       type="number"
                       min="0"
-                      step="0.01"
+                      step={unitPriceStep}
                       required readOnly={line.mode === 'catalog'}
                       title={line.mode === 'catalog' ? 'Set by the price list' : undefined}
                       value={
                         line.mode === 'catalog' && resolved
-                          ? (resolved.unit_price_cents / 100).toFixed(2)
+                          ? minorUnitsToMajorString(resolved.unit_price_cents, currency)
                           : line.unitDollars
                       }
                       onChange={(e) =>
@@ -644,7 +712,18 @@ export function CpqQuoteBuilder({
         </strong></div>
           </section>
           <section className="crm-card"><strong>Approval</strong>
-            <p className="crm-help">Saving updates the deal amount and currency. It sends no email. Earlier links still show their original quote until they expire or are revoked.</p>
+            <label className="crm-checkbox-label" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.25rem' }}>
+              <Checkbox
+                checked={syncToDeal}
+                onCheckedChange={(checked) => setSyncToDeal(checked === true)}
+              />
+              <span>Update deal amount and currency when saving draft</span>
+            </label>
+            <p className="crm-help">
+              {syncToDeal
+                ? 'Saving updates the deal amount and currency. It sends no email. Earlier links still show their original quote until they expire or are revoked.'
+                : 'Saving keeps the deal amount unchanged unless checked above. It sends no email. Earlier links still show their original quote until they expire or are revoked.'}
+            </p>
             <p className="crm-help">Save draft does not send the quote for approval. Review this version in Quotes when it’s ready.</p>
           </section>
           <section className="crm-card"><strong><Link href="/catalog" title="Prices and exchange rates">Volume prices</Link></strong>

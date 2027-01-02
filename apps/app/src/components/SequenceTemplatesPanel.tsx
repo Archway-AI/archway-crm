@@ -5,6 +5,7 @@ import { enrollmentStyles } from './sequence-enrollments';
 import { Popover, PopoverTrigger, PopoverContent, DataTable, Disclosure, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, SidePanel } from '@archwayai/ui/ui';
 import { SettingsLoading } from './SettingsRows';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import Link from 'next/link';
 import { Pause } from 'lucide-react';
 import { CrmSelect } from './CrmSelect';
 import { slugify } from '@archwayai/crm-contracts';
@@ -560,10 +561,22 @@ function nextStepTime(iso: string) {
 
 export function sequenceActionNotice(
   action: 'pause' | 'resume' | 'advance' | 'cancel',
-  result: SequenceOutboundStatus & { outcome?: string },
+  result: SequenceOutboundStatus & {
+    outcome?: string;
+    proposal_id?: string;
+    proposalId?: string;
+    governance_url?: string;
+    governanceUrl?: string;
+  },
 ) {
   if (result.previewMode || result.outbound_simulated) return 'Simulated action. No live sequence changed.';
   if (result.outcome === 'paused_outbound_interlock') return 'Automated outreach is paused. No email was sent.';
+  if (result.outcome === 'awaiting_approval') {
+    const pid = result.proposal_id ?? result.proposalId;
+    return pid
+      ? `Step requires approval before sending (proposal ${pid}). Review and approve it in Governance.`
+      : 'Step requires approval before sending. Review and approve it in Governance.';
+  }
   if (action === 'advance') return result.outcome ? formatHumanLabel(result.outcome) : 'Evaluated sequence step.';
   return { pause: 'Paused sequence run.', resume: 'Resumed sequence run.', cancel: 'Cancelled sequence run.' }[action];
 }
@@ -598,7 +611,7 @@ function ActiveCadenceRotationPanel({
   const [mailboxes, setMailboxes] = useState<RotationMailboxView[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(true);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
-  const [runNotice, setRunNotice] = useState<string | null>(null);
+  const [runNotice, setRunNotice] = useState<{ text: string; href?: string; linkLabel?: string } | null>(null);
 
   const loadRunsAndMailboxes = useCallback(async () => {
     setLoadingRuns(true);
@@ -654,13 +667,32 @@ function ActiveCadenceRotationPanel({
         throw new Error(deliveryError(res.status, result.error?.message));
       }
       if (action === 'advance') setUncertain(prev => ({ ...prev, [runId]: false }));
-      setRunNotice(sequenceActionNotice(action, result));
+      const proposalId =
+        typeof result.proposal_id === 'string' && result.proposal_id.trim()
+          ? result.proposal_id.trim()
+          : typeof result.proposalId === 'string' && result.proposalId.trim()
+            ? result.proposalId.trim()
+            : undefined;
+      const governanceUrl =
+        typeof result.governance_url === 'string' && result.governance_url.trim()
+          ? result.governance_url.trim()
+          : typeof result.governanceUrl === 'string' && result.governanceUrl.trim()
+            ? result.governanceUrl.trim()
+            : proposalId
+              ? `/governance?proposal=${encodeURIComponent(proposalId)}`
+              : undefined;
+      setRunNotice({
+        text: sequenceActionNotice(action, result),
+        ...(result.outcome === 'awaiting_approval' && governanceUrl
+          ? { href: governanceUrl, linkLabel: 'Review in Governance' }
+          : {}),
+      });
       await loadRunsAndMailboxes();
       onChanged?.();
     } catch (error) {
       if (action === 'advance' && (!(error instanceof Error) || error.message === unconfirmedEmail || error instanceof SyntaxError || error instanceof TypeError)) {
         setUncertain(prev => ({ ...prev, [runId]: true }));
-      } else setRunNotice('Could not confirm this change. Refresh and check the status.');
+      } else setRunNotice({ text: 'Could not confirm this change. Refresh and check the status.' });
     } finally {
       setBusyRunId(null);
     }
@@ -681,8 +713,13 @@ function ActiveCadenceRotationPanel({
     <div className="crm-setting-stack">
       {failed && <p role="alert">Could not load sequences or mailboxes. Refresh to try again.</p>}
       {runNotice && (
-        <div className="crm-subtle-banner" role="status" >
-          <span>{runNotice}</span>
+        <div className="crm-subtle-banner" role="status" style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', flexWrap: 'wrap' }}>
+          <span>{runNotice.text}</span>
+          {runNotice.href && (
+            <Link className="crm-btn crm-btn-sm" href={runNotice.href}>
+              {runNotice.linkLabel ?? 'Open Governance'}
+            </Link>
+          )}
         </div>
       )}
 

@@ -10,7 +10,13 @@ import {
   type TransactionalMailMessage,
   type TransactionalMailTransport,
 } from './index.js';
-import type { RepMailboxAdapter, RepOutboundEmailInput, RepOutboundResult } from './lane1.js';
+import {
+  assertSafeHeaderValue,
+  sanitizeOutboundHeaders,
+  type RepMailboxAdapter,
+  type RepOutboundEmailInput,
+  type RepOutboundResult,
+} from './lane1.js';
 
 export const CRM_SHADOW_DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -171,6 +177,7 @@ export function readCrmShadowEnv(env: NodeJS.ProcessEnv = process.env): CrmShado
  */
 export class ShadowSinkMailTransport implements TransactionalMailTransport {
   readonly provider = 'shadow_sink' as const;
+  readonly supportsProviderIdempotency = true as const;
   private readonly sinkUrl: string | undefined;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -456,6 +463,17 @@ export function wrapShadowRepMailboxAdapter(
           'Cloudflare BCC mailbox is capture-only; connect Gmail, M365, or IMAP/SMTP for Lane 1 outbound sends',
         );
       }
+      assertSafeHeaderValue(input.fromEmail, 'From');
+      assertSafeHeaderValue(input.toEmail, 'To');
+      assertSafeHeaderValue(input.subject, 'Subject');
+      sanitizeOutboundHeaders(input.headers);
+      const threadId =
+        input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || null : null;
+      const inReplyTo =
+        input.inReplyTo !== undefined ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() || null : null;
+      const references = input.references?.length
+        ? input.references.map((ref) => assertSafeHeaderValue(ref, 'References').trim()).filter(Boolean)
+        : undefined;
       const res = await dispatchCrmShadowWebhook(
         shadow,
         topic,
@@ -467,7 +485,9 @@ export function wrapShadowRepMailboxAdapter(
           text: input.text,
           ...(input.html ? { html: input.html } : {}),
           ...(input.headers ? { headers: input.headers } : {}),
-          inReplyTo: input.inReplyTo ?? null,
+          threadId,
+          inReplyTo,
+          ...(references?.length ? { references } : {}),
           idempotencyKey: input.idempotencyKey,
         },
         {
@@ -482,7 +502,7 @@ export function wrapShadowRepMailboxAdapter(
       return {
         provider: adapter.provider,
         externalMessageId: res.receiptId,
-        threadId: input.inReplyTo ?? null,
+        threadId: threadId ?? inReplyTo ?? null,
       };
     },
   };

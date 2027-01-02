@@ -43,6 +43,7 @@ export async function withInstallation(adminUrl, run, adopted = false, makePool 
   const url = new URL(adminUrl);
   url.pathname = '/' + db;
   const pool = makePool(url.href, { pipeline: false });
+  if (typeof pool.on === 'function') pool.on('error', () => {});
   database.defer(() => pool.end());
   const roleQuery = "SELECT oid::text AS oid FROM pg_roles WHERE rolname = 'crm_app'";
   const client = await pool.connect();
@@ -220,21 +221,27 @@ const creator = '@creator';
 const app = 'crm_app';
 const ledger = 'public.crm_schema_migrations';
 const appendOnly = ['public.crm_audit_events', 'public.crm_config_revisions'];
+const noDelete = [
+  'public.crm_email_suppressions',
+  'public.crm_import_manifest_chunks',
+  'public.crm_mailbox_daily_sends',
+  'public.crm_outbound_mail_intents',
+];
 
 const tenantTables = [
   'crm_account_memories', 'crm_activities', 'crm_agent_ask_sessions', 'crm_agent_ask_threads',
-  'crm_agent_eval_runs', 'crm_agent_leases', 'crm_agent_principals', 'crm_agent_proposals',
-  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_cadence_dispatch_claims', 'crm_cadence_runs',
+  'crm_agent_eval_runs', 'crm_agent_leases', 'crm_agent_mutation_budgets', 'crm_agent_principals', 'crm_agent_proposals',
+  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_buyer_effect_outbox', 'crm_cadence_dispatch_claims', 'crm_cadence_runs',
   'crm_calendar_connections', 'crm_capture_policies', 'crm_capture_suggestions', 'crm_companies',
-  'crm_config_revisions', 'crm_connections_outbox', 'crm_custom_records', 'crm_deal_attribution_touches',
+  'crm_config_revisions', 'crm_connections_outbox', 'crm_contact_email_identities', 'crm_custom_records', 'crm_deal_attribution_touches',
   'crm_deal_documents', 'crm_deal_line_items', 'crm_deal_room_comments',
-  'crm_deal_room_milestones', 'crm_deals', 'crm_document_blobs', 'crm_email_templates',
+  'crm_deal_room_milestones', 'crm_deals', 'crm_document_blobs', 'crm_email_suppressions', 'crm_email_templates',
   'crm_email_tracking_events', 'crm_enrichment_policies', 'crm_excluded_activities',
   'crm_field_backfill_jobs', 'crm_field_definitions', 'crm_field_index', 'crm_field_unique',
-  'crm_formula_fields', 'crm_fx_rates', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
-  'crm_list_entries', 'crm_lists', 'crm_local_users', 'crm_local_warrants', 'crm_mailbox_sync_events', 'crm_mailboxes',
+  'crm_formula_fields', 'crm_fx_rates', 'crm_import_manifest_chunks', 'crm_import_manifest_rows', 'crm_import_manifests', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
+  'crm_list_entries', 'crm_lists', 'crm_local_users', 'crm_local_warrants', 'crm_mailbox_daily_sends', 'crm_mailbox_sync_events', 'crm_mailboxes',
   'crm_mcp_connectors', 'crm_meeting_preps', 'crm_notifications', 'crm_oauth_sealed_bindings',
-  'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_people',
+  'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_outbound_mail_intents', 'crm_people',
   'crm_pipeline_snapshots', 'crm_pipeline_stages', 'crm_pipelines', 'crm_playbook_rules',
   'crm_playbook_runs', 'crm_portal_tokens', 'crm_price_books', 'crm_products',
   'crm_quote_line_items', 'crm_quote_signers', 'crm_quotes', 'crm_record_layouts',
@@ -315,7 +322,14 @@ function enforce(m) {
     const path = 'tables.' + name;
     const tenant = name !== ledger;
     const immutable = appendOnly.includes(name);
-    const allowed = name === claims ? ['SELECT'] : immutable ? ['INSERT', 'SELECT'] : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
+    const keepHistory = noDelete.includes(name);
+    const allowed = name === claims
+      ? ['SELECT']
+      : immutable
+        ? ['INSERT', 'SELECT']
+        : keepHistory
+          ? ['INSERT', 'SELECT', 'UPDATE']
+          : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
     requireAccess(path, table, tenant ? allowed : [], creator, rights.tables);
     assert.equal(table.relkind, 'r', path + '.relkind');
     assert.equal(table.relispartition, false, path + '.relispartition');
@@ -325,26 +339,43 @@ function enforce(m) {
       [['tenant_isolation', '*', true, ['PUBLIC'], expression, expression]] : [], path + '.policies');
     const base = name.slice('public.'.length);
     const trigger = 'EXECUTE FUNCTION public.crm_reject_immutable_change()';
-    assert.deepEqual(table.triggers, immutable ? [
-      ['O', `CREATE TRIGGER ${base}_immutable BEFORE DELETE OR UPDATE ON ${name} FOR EACH ROW ${trigger}`],
-      ['O', `CREATE TRIGGER ${base}_no_truncate BEFORE TRUNCATE ON ${name} FOR EACH STATEMENT ${trigger}`],
-    ] : [], path + '.triggers');
+    const expectedTriggers = immutable
+      ? [
+          ['O', `CREATE TRIGGER ${base}_immutable BEFORE DELETE OR UPDATE ON ${name} FOR EACH ROW ${trigger}`],
+          ['O', `CREATE TRIGGER ${base}_no_truncate BEFORE TRUNCATE ON ${name} FOR EACH STATEMENT ${trigger}`],
+        ]
+      : name === 'public.crm_deals'
+        ? [
+            [
+              'O',
+              'CREATE TRIGGER crm_deals_validate_pipeline_stage BEFORE INSERT OR UPDATE OF pipeline_slug, stage_slug, archived_at ON public.crm_deals FOR EACH ROW EXECUTE FUNCTION public.crm_validate_deal_pipeline_stage()',
+            ],
+          ]
+        : [];
+    assert.deepEqual(table.triggers, expectedTriggers, path + '.triggers');
   }
 
   const functions = {
     'public.archway_org_id()': 'pg_catalog',
+    'public.crm_buyer_effect_due_orgs(integer)': 'pg_catalog, pg_temp',
     'public.crm_connections_due_orgs(text)': 'pg_catalog, pg_temp',
     'public.crm_cosine_similarity(real[], real[])': 'pg_catalog, pg_temp',
     'public.crm_discover_active_orgs(integer)': 'pg_catalog, pg_temp',
     'public.crm_reject_immutable_change()': 'pg_catalog, pg_temp',
+    'public.crm_validate_deal_pipeline_stage()': 'pg_catalog, pg_temp',
   };
   assert.deepEqual(Object.keys(m.routines), Object.keys(functions), 'routines');
   for (const [name, search] of Object.entries(functions)) {
     const fn = m.routines[name];
     const path = 'routines.' + name;
-    requireAccess(path, fn, name === 'public.crm_reject_immutable_change()' ? [] : ['EXECUTE'], creator, rights.routines);
+    const isTriggerOnly =
+      name === 'public.crm_reject_immutable_change()' || name === 'public.crm_validate_deal_pipeline_stage()';
+    requireAccess(path, fn, isTriggerOnly ? [] : ['EXECUTE'], creator, rights.routines);
     assert.equal(fn.prokind, 'f', path);
-    const discovery = name === 'public.crm_discover_active_orgs(integer)' || name === 'public.crm_connections_due_orgs(text)';
+    const discovery =
+      name === 'public.crm_buyer_effect_due_orgs(integer)' ||
+      name === 'public.crm_discover_active_orgs(integer)' ||
+      name === 'public.crm_connections_due_orgs(text)';
     assert.equal(fn.prosecdef, discovery, path);
     assert.deepEqual(fn.proconfig, ['search_path=' + search], path + '.proconfig');
   }

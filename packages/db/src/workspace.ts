@@ -2,7 +2,7 @@ import { workingHoursOnly, type CalendarEvidence } from './booking-hours.js';
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
-import type { ActorContext } from './repository.js';
+import { CrmDomainError, type ActorContext } from './repository.js';
 import {
   sequenceTemplatesWithMetrics,
   type StoredSequence,
@@ -25,13 +25,129 @@ export interface FreeBusySlot {
   time_label: string;
 }
 
-const DEFAULT_WORKING_HOURS: WorkingHoursRule = {
+export const DEFAULT_WORKING_HOURS: WorkingHoursRule = {
   days: [1, 2, 3, 4, 5],
   startHour: 9,
   endHour: 17,
   slotMinutes: 30,
   bufferMinutes: 15,
 };
+
+const WEEKDAY_NAME_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+export function normalizeWorkingHours(raw?: Partial<WorkingHoursRule> | null): WorkingHoursRule {
+  return {
+    days: Array.isArray(raw?.days) && raw.days.length > 0 ? raw.days : DEFAULT_WORKING_HOURS.days,
+    startHour:
+      typeof raw?.startHour === 'number' && Number.isFinite(raw.startHour)
+        ? raw.startHour
+        : DEFAULT_WORKING_HOURS.startHour,
+    endHour:
+      typeof raw?.endHour === 'number' && Number.isFinite(raw.endHour)
+        ? raw.endHour
+        : DEFAULT_WORKING_HOURS.endHour,
+    slotMinutes: Math.max(
+      15,
+      typeof raw?.slotMinutes === 'number' && Number.isFinite(raw.slotMinutes)
+        ? raw.slotMinutes
+        : DEFAULT_WORKING_HOURS.slotMinutes,
+    ),
+    bufferMinutes: Math.max(
+      0,
+      typeof raw?.bufferMinutes === 'number' && Number.isFinite(raw.bufferMinutes)
+        ? raw.bufferMinutes
+        : DEFAULT_WORKING_HOURS.bufferMinutes,
+    ),
+  };
+}
+
+function getLocalDateParts(
+  date: Date,
+  timeZone: string,
+): { dateKey: string; dow: number; minutesSinceMidnight: number } | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      weekday: 'short',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+    const dow = WEEKDAY_NAME_TO_INDEX[get('weekday')];
+    const hour = Number(get('hour'));
+    const minute = Number(get('minute'));
+    const second = Number(get('second'));
+    if (dow === undefined || !Number.isFinite(hour) || !Number.isFinite(minute) || !Number.isFinite(second)) {
+      return null;
+    }
+    return {
+      dateKey: `${get('year')}-${get('month')}-${get('day')}`,
+      dow,
+      minutesSinceMidnight: hour * 60 + minute + second / 60,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isSlotWithinWorkingHours(
+  startDate: Date,
+  endDate: Date,
+  rawWorkingHours: Partial<WorkingHoursRule> | null | undefined,
+  timeZone: string,
+): boolean {
+  const wh = normalizeWorkingHours(rawWorkingHours);
+  const startLocal = getLocalDateParts(startDate, timeZone) ?? getLocalDateParts(startDate, 'UTC');
+  const endLocal = getLocalDateParts(endDate, timeZone) ?? getLocalDateParts(endDate, 'UTC');
+  if (!startLocal || !endLocal) return false;
+  if (!wh.days.includes(startLocal.dow)) return false;
+
+  const endMinutes =
+    endLocal.dateKey === startLocal.dateKey
+      ? endLocal.minutesSinceMidnight
+      : endLocal.minutesSinceMidnight === 0 && endDate.getTime() - startDate.getTime() <= 24 * 3_600_000
+        ? 24 * 60
+        : -1;
+  if (endMinutes <= startLocal.minutesSinceMidnight) return false;
+  return startLocal.minutesSinceMidnight >= wh.startHour * 60 && endMinutes <= wh.endHour * 60;
+}
+
+export function hasBusyIntervalConflict(
+  startMs: number,
+  endMs: number,
+  busyIntervals: ReadonlyArray<{ startMs: number; endMs: number }>,
+  bufferMinutes = 0,
+): boolean {
+  const bufferMs = Math.max(0, bufferMinutes) * 60_000;
+  return busyIntervals.some((b) => startMs < b.endMs + bufferMs && endMs > b.startMs - bufferMs);
+}
+
+export function parseExternalBusyIntervals(
+  externalBusy?: ReadonlyArray<{ start: string; end: string }>,
+): Array<{ startMs: number; endMs: number }> {
+  const out: Array<{ startMs: number; endMs: number }> = [];
+  for (const ext of externalBusy ?? []) {
+    const s = new Date(ext.start).getTime();
+    const e = new Date(ext.end).getTime();
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+      out.push({ startMs: s, endMs: e });
+    }
+  }
+  return out;
+}
 
 function getTzOffsetMinutesAt(dateUtc: Date, timeZone: string): number {
   try {
@@ -55,22 +171,28 @@ function getTzOffsetMinutesAt(dateUtc: Date, timeZone: string): number {
 export function generateFreeBusySlots(opts: {
   workingHours?: Partial<WorkingHoursRule>;
   busyIntervals?: Array<{ startMs: number; endMs: number }>;
+  durationMinutes?: number;
   fromDate?: Date;
   daysAhead?: number;
   maxSlots?: number;
   timezone?: string;
 }): FreeBusySlot[] {
-  const wh: WorkingHoursRule = {
-    days: opts.workingHours?.days?.length ? opts.workingHours.days : DEFAULT_WORKING_HOURS.days,
-    startHour: opts.workingHours?.startHour ?? DEFAULT_WORKING_HOURS.startHour,
-    endHour: opts.workingHours?.endHour ?? DEFAULT_WORKING_HOURS.endHour,
-    slotMinutes: Math.max(15, opts.workingHours?.slotMinutes ?? DEFAULT_WORKING_HOURS.slotMinutes),
-    bufferMinutes: Math.max(0, opts.workingHours?.bufferMinutes ?? DEFAULT_WORKING_HOURS.bufferMinutes),
-  };
+  const wh = normalizeWorkingHours(opts.workingHours);
+  const durationMinutes = Math.max(
+    15,
+    Math.min(
+      120,
+      Math.round(
+        typeof opts.durationMinutes === 'number' && Number.isFinite(opts.durationMinutes)
+          ? opts.durationMinutes
+          : wh.slotMinutes,
+      ),
+    ),
+  );
   const tz = opts.timezone ?? 'America/New_York';
   const busy = opts.busyIntervals ?? [];
-  const bufferMs = wh.bufferMinutes * 60_000;
-  const slotMs = wh.slotMinutes * 60_000;
+  const stepMs = wh.slotMinutes * 60_000;
+  const durationMs = durationMinutes * 60_000;
   const now = opts.fromDate ?? new Date();
   const minStartMs = now.getTime() + 60 * 60_000;
   const daysAhead = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
@@ -103,17 +225,18 @@ export function generateFreeBusySlots(opts: {
     const windowStartMs = localMidnightUtcMs + wh.startHour * 3_600_000;
     const windowEndMs = localMidnightUtcMs + wh.endHour * 3_600_000;
 
-    for (let cursor = windowStartMs; cursor + slotMs <= windowEndMs && out.length < maxSlots; cursor += slotMs) {
+    for (let cursor = windowStartMs; cursor + durationMs <= windowEndMs && out.length < maxSlots; cursor += stepMs) {
       if (cursor < minStartMs) continue;
-      const slotEnd = cursor + slotMs;
-      const conflicts = busy.some((b) => cursor < b.endMs + bufferMs && slotEnd > b.startMs - bufferMs);
-      if (conflicts) continue;
-
+      const slotEnd = cursor + durationMs;
       const sDate = new Date(cursor);
+      const eDate = new Date(slotEnd);
+      if (!isSlotWithinWorkingHours(sDate, eDate, wh, tz)) continue;
+      if (hasBusyIntervalConflict(cursor, slotEnd, busy, wh.bufferMinutes)) continue;
+
       out.push({
         start_at: sDate.toISOString(),
-        end_at: new Date(slotEnd).toISOString(),
-        duration_minutes: wh.slotMinutes,
+        end_at: eDate.toISOString(),
+        duration_minutes: durationMinutes,
         day_label: dayFmt.format(sDate),
         time_label: timeFmt.format(sDate),
       });
@@ -121,6 +244,74 @@ export function generateFreeBusySlots(opts: {
   }
 
   return out;
+}
+
+const INBOX_CURSOR_TIMESTAMPTZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/;
+
+function isValidIsoOrPgTimestamptz(value: string): boolean {
+  const match = INBOX_CURSOR_TIMESTAMPTZ_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const tz = match[8];
+  if (
+    !tz ||
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return false;
+  }
+  if (tz !== 'Z') {
+    const tzHour = Number(tz.slice(1, 3));
+    const tzMin = tz.length > 3 ? Number(tz.slice(-2)) : 0;
+    if (tzHour > 15 || tzMin > 59) return false;
+  }
+  const cal = new Date(0);
+  cal.setUTCFullYear(year, month - 1, day);
+  if (
+    cal.getUTCFullYear() !== year ||
+    cal.getUTCMonth() !== month - 1 ||
+    cal.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(value));
+}
+
+export function decodeInboxThreadCursor(raw: string): { occurredAt: string; threadKey: string } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(trimmed, 'base64url').toString('utf8'));
+  } catch {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  const { occurred_at, thread_key } = parsed as { occurred_at?: unknown; thread_key?: unknown };
+  if (typeof occurred_at !== 'string' || typeof thread_key !== 'string') {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  const threadKey = thread_key.trim();
+  if (!isValidIsoOrPgTimestamptz(occurred_at) || !threadKey || threadKey.length > 512) {
+    throw new CrmDomainError(422, 'INVALID_CURSOR', 'Invalid inbox thread pagination cursor');
+  }
+  return { occurredAt: occurred_at, threadKey };
 }
 
 export class CrmWorkspaceRepository {
@@ -214,12 +405,26 @@ export class CrmWorkspaceRepository {
     return res.rows[0] ?? null;
   }
 
+  async listHostCalendarHistory(orgId: string, hostOwnerId: string): Promise<CalendarEvidence[]> {
+    const res = await withOrgReadQuery<CalendarEvidence>(
+      this.pool,
+      orgId,
+      `SELECT owner_id, provider, status, (connect_binding_ref IS NULL) AS unbound
+       FROM public.crm_calendar_connections
+       WHERE owner_id = $1
+       ORDER BY updated_at DESC, id DESC`,
+      [hostOwnerId],
+    );
+    return res.rows;
+  }
+
   async computeFreeBusySlots(
     orgId: string,
     hostOwnerId: string | null,
     opts: {
       daysAhead?: number;
       maxSlots?: number;
+      durationMinutes?: number;
       fromDate?: Date;
       observedProvider?: string | null;
       externalBusy?: Array<{ start: string; end: string }>;
@@ -290,22 +495,19 @@ export class CrmWorkspaceRepository {
       bookings: [],
     };
 
-    const busyIntervals: Array<{ startMs: number; endMs: number }> = data.bookings.map((b) => ({
-      startMs: new Date(b.slot_start_at).getTime(),
-      endMs: new Date(b.slot_end_at).getTime(),
-    }));
-    for (const ext of opts.externalBusy ?? []) {
-      const s = new Date(ext.start).getTime();
-      const e = new Date(ext.end).getTime();
-      if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
-        busyIntervals.push({ startMs: s, endMs: e });
-      }
-    }
+    const busyIntervals: Array<{ startMs: number; endMs: number }> = [
+      ...data.bookings.map((b) => ({
+        startMs: new Date(b.slot_start_at).getTime(),
+        endMs: new Date(b.slot_end_at).getTime(),
+      })),
+      ...parseExternalBusyIntervals(opts.externalBusy),
+    ];
 
     const timezone = data.cal?.timezone ?? 'America/New_York';
     const slots = generateFreeBusySlots({
       workingHours: data.cal?.working_hours_json ?? DEFAULT_WORKING_HOURS,
       busyIntervals,
+      durationMinutes: opts.durationMinutes,
       fromDate: opts.fromDate,
       daysAhead: opts.daysAhead ?? 7,
       maxSlots: opts.maxSlots ?? 9,
@@ -542,11 +744,11 @@ export class CrmWorkspaceRepository {
     });
   }
 
-  async listInboxThreads(
+  async listInboxThreadsPage(
     ctx: ActorContext,
-    opts: { limit?: number } = {},
-  ): Promise<
-    Array<{
+    opts: { limit?: number; cursor?: string | null; status?: string; assignee?: string } = {},
+  ): Promise<{
+    threads: Array<{
       thread_key: string;
       object_slug: string;
       record_id: string;
@@ -554,6 +756,12 @@ export class CrmWorkspaceRepository {
       owner_id: string | null;
       record_title: string;
       contact_email: string | null;
+      mailbox_id: string | null;
+      mailbox_email: string | null;
+      mailbox_provider: string | null;
+      provider_thread_id: string | null;
+      thread_id: string | null;
+      in_reply_to_message_id: string | null;
       latest_direction: 'inbound' | 'outbound';
       latest_subject: string;
       latest_occurred_at: string;
@@ -566,6 +774,13 @@ export class CrmWorkspaceRepository {
         actor_id: string;
         actor_kind: string;
         occurred_at: string;
+        mailbox_id?: string | null;
+        external_message_id?: string | null;
+        provider_thread_id?: string | null;
+        rfc_message_id?: string | null;
+        in_reply_to?: string | null;
+        subject_metadata?: string | null;
+        simulated?: boolean;
       }>;
       triage_state: {
         status: string;
@@ -584,11 +799,32 @@ export class CrmWorkspaceRepository {
         created_at: string;
       }>;
       internal_note_count: number;
-    }>
-  > {
-    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 100);
+    }>;
+    next_cursor: string | null;
+  }> {
+    const rawLimit =
+      typeof opts.limit === 'number' && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
+    const limit = Math.min(Math.max(rawLimit, 1), 100);
+    let cursorOccurredAt: string | null = null;
+    let cursorThreadKey: string | null = null;
+    if (opts.cursor && opts.cursor.trim()) {
+      const decoded = decodeInboxThreadCursor(opts.cursor);
+      cursorOccurredAt = decoded.occurredAt;
+      cursorThreadKey = decoded.threadKey;
+    }
+    const statusFilter =
+      opts.status && opts.status !== 'all' && ['open', 'snoozed', 'closed'].includes(opts.status)
+        ? opts.status
+        : null;
+    const assigneeFilter = opts.assignee?.trim() ? opts.assignee.trim() : null;
+
     const res = await withOrgReadQuery<{
       payload: {
+        page_threads: Array<{
+          thread_key: string;
+          latest_occurred_at: string;
+          total_message_count: number;
+        }>;
         activities: Array<{
           id: string;
           object_slug: string;
@@ -598,6 +834,17 @@ export class CrmWorkspaceRepository {
           actor_id: string;
           actor_kind: string;
           occurred_at: string;
+          thread_key: string;
+          mailbox_id: string | null;
+          external_message_id: string | null;
+          sync_direction: 'inbound' | 'outbound' | null;
+          provider_thread_id: string | null;
+          rfc_message_id: string | null;
+          in_reply_to: string | null;
+          subject_metadata: string | null;
+          privacy_tier: string | null;
+          mailbox_email: string | null;
+          mailbox_provider: string | null;
         }>;
         deals: Array<{ id: string; title: string; owner_id: string | null; primary_email_norm: string | null }>;
         people: Array<{
@@ -631,18 +878,110 @@ export class CrmWorkspaceRepository {
     }>(
       this.pool,
       ctx.orgId,
-      `WITH acts AS (
-         SELECT id, object_slug, record_id, summary, body_text, actor_id, actor_kind, occurred_at::text AS occurred_at
-         FROM public.crm_activities
-         WHERE kind = 'email'
-         ORDER BY occurred_at DESC, id DESC
-         LIMIT 250
+      `WITH email_rows AS (
+         SELECT
+           a.id,
+           a.object_slug,
+           a.record_id,
+           a.summary,
+           a.body_text,
+           a.actor_id,
+           a.actor_kind,
+           a.occurred_at,
+           mse.mailbox_id,
+           mse.external_message_id,
+           mse.direction AS sync_direction,
+           mse.provider_thread_id,
+           mse.rfc_message_id,
+           mse.in_reply_to,
+           mse.subject_metadata,
+           mse.privacy_tier,
+           CASE
+             WHEN mse.mailbox_id IS NOT NULL AND mse.provider_thread_id IS NOT NULL
+               THEN 'mailbox:' || mse.mailbox_id::text || ':thread:' || mse.provider_thread_id
+             ELSE a.object_slug || ':' || a.record_id::text
+           END AS thread_key
+         FROM public.crm_activities a
+         LEFT JOIN LATERAL (
+           SELECT
+             e.mailbox_id,
+             e.external_message_id,
+             e.direction,
+             e.provider_thread_id,
+             e.rfc_message_id,
+             e.in_reply_to,
+             e.subject_metadata,
+             e.privacy_tier
+           FROM public.crm_mailbox_sync_events e
+           WHERE e.activity_id = a.id
+           ORDER BY e.occurred_at DESC, e.id DESC
+           LIMIT 1
+         ) mse ON true
+         WHERE a.kind = 'email'
        ),
-       keys AS (
-         SELECT DISTINCT (object_slug || ':' || record_id::text) AS thread_key, object_slug, record_id
+       thread_heads AS (
+         SELECT
+           thread_key,
+           MAX(occurred_at) AS latest_occurred_at,
+           COUNT(*)::int AS total_message_count
+         FROM email_rows
+         GROUP BY thread_key
+       ),
+       page_threads AS (
+         SELECT
+           th.thread_key,
+           th.latest_occurred_at::text AS latest_occurred_at,
+           th.total_message_count
+         FROM thread_heads th
+         LEFT JOIN public.crm_inbox_thread_states s ON s.thread_key = th.thread_key
+         WHERE ($1::timestamptz IS NULL OR (th.latest_occurred_at, th.thread_key) < ($1::timestamptz, $2::text))
+           AND ($4::text IS NULL OR COALESCE(s.status, 'open') = $4::text)
+           AND (
+             $5::text IS NULL
+             OR ($5::text = '__unassigned__' AND s.assignee_actor_id IS NULL)
+             OR ($5::text <> '__unassigned__' AND s.assignee_actor_id = $5::text)
+           )
+         ORDER BY th.latest_occurred_at DESC, th.thread_key DESC
+         LIMIT $3
+       ),
+       acts AS (
+         SELECT
+           ranked.id,
+           ranked.object_slug,
+           ranked.record_id,
+           ranked.summary,
+           ranked.body_text,
+           ranked.actor_id,
+           ranked.actor_kind,
+           ranked.occurred_at::text AS occurred_at,
+           ranked.thread_key,
+           ranked.mailbox_id,
+           ranked.external_message_id,
+           ranked.sync_direction,
+           ranked.provider_thread_id,
+           ranked.rfc_message_id,
+           ranked.in_reply_to,
+           ranked.subject_metadata,
+           ranked.privacy_tier,
+           m.email_address AS mailbox_email,
+           m.provider AS mailbox_provider
+         FROM (
+           SELECT
+             er.*,
+             row_number() OVER (PARTITION BY er.thread_key ORDER BY er.occurred_at DESC, er.id DESC) AS msg_rn
+           FROM email_rows er
+           JOIN page_threads pt ON pt.thread_key = er.thread_key
+         ) ranked
+         LEFT JOIN public.crm_mailboxes m ON m.id = ranked.mailbox_id
+         WHERE ranked.msg_rn <= 100
+         ORDER BY ranked.occurred_at DESC, ranked.id DESC
+       ),
+       record_keys AS (
+         SELECT DISTINCT object_slug, record_id
          FROM acts
        )
        SELECT jsonb_build_object(
+         'page_threads', COALESCE((SELECT jsonb_agg(row_to_json(pt)) FROM page_threads pt), '[]'::jsonb),
          'activities', COALESCE((SELECT jsonb_agg(row_to_json(a)) FROM acts a), '[]'::jsonb),
          'deals', COALESCE((
            SELECT jsonb_agg(row_to_json(d))
@@ -650,7 +989,7 @@ export class CrmWorkspaceRepository {
              SELECT d.id, d.title, d.owner_id, p.primary_email_norm
              FROM public.crm_deals d
              LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
-             WHERE d.id IN (SELECT record_id FROM keys WHERE object_slug = 'deal')
+             WHERE d.id IN (SELECT record_id FROM record_keys WHERE object_slug = 'deal')
            ) d
          ), '[]'::jsonb),
          'people', COALESCE((
@@ -658,7 +997,7 @@ export class CrmWorkspaceRepository {
            FROM (
              SELECT id, first_name, last_name, owner_id, primary_email_norm
              FROM public.crm_people
-             WHERE id IN (SELECT record_id FROM keys WHERE object_slug = 'person')
+             WHERE id IN (SELECT record_id FROM record_keys WHERE object_slug = 'person')
            ) p
          ), '[]'::jsonb),
          'companies', COALESCE((
@@ -666,7 +1005,7 @@ export class CrmWorkspaceRepository {
            FROM (
              SELECT id, name, owner_id
              FROM public.crm_companies
-             WHERE id IN (SELECT record_id FROM keys WHERE object_slug = 'company')
+             WHERE id IN (SELECT record_id FROM record_keys WHERE object_slug = 'company')
            ) c
          ), '[]'::jsonb),
          'custom_records', COALESCE((
@@ -675,7 +1014,7 @@ export class CrmWorkspaceRepository {
              SELECT r.id, o.slug AS object_slug, r.owner_id
              FROM public.crm_custom_records r
              JOIN public.crm_object_definitions o ON o.org_id = r.org_id AND o.id = r.object_id
-             WHERE r.id IN (SELECT record_id FROM keys WHERE object_slug NOT IN ('deal', 'person', 'company'))
+             WHERE r.id IN (SELECT record_id FROM record_keys WHERE object_slug NOT IN ('deal', 'person', 'company'))
            ) cr
          ), '[]'::jsonb),
          'states', COALESCE((
@@ -683,7 +1022,7 @@ export class CrmWorkspaceRepository {
            FROM (
              SELECT thread_key, status, assignee_actor_id, priority, snoozed_until, tags_json, updated_at
              FROM public.crm_inbox_thread_states
-             WHERE thread_key IN (SELECT thread_key FROM keys)
+             WHERE thread_key IN (SELECT thread_key FROM page_threads)
            ) s
          ), '[]'::jsonb),
          'notes', COALESCE((
@@ -691,21 +1030,35 @@ export class CrmWorkspaceRepository {
            FROM (
              SELECT id, thread_key, author_actor_id, author_name, body_text, mentions_json, created_at
              FROM public.crm_inbox_thread_notes
-             WHERE thread_key IN (SELECT thread_key FROM keys)
+             WHERE thread_key IN (SELECT thread_key FROM page_threads)
              ORDER BY created_at DESC, id DESC
              LIMIT 200
            ) n
          ), '[]'::jsonb)
        ) AS payload`,
+      [cursorOccurredAt, cursorThreadKey, limit + 1, statusFilter, assigneeFilter],
     );
 
     const payload = res.rows[0]?.payload;
+    const rawPageThreads = payload?.page_threads ?? [];
+    const hasMore = rawPageThreads.length > limit;
+    const pageThreads = hasMore ? rawPageThreads.slice(0, limit) : rawPageThreads;
+    const pageThreadMeta = new Map(pageThreads.map((pt) => [pt.thread_key, pt]));
     const activities = payload?.activities ?? [];
+
     const grouped = new Map<
       string,
       {
         object_slug: string;
         record_id: string;
+        mailbox_id: string | null;
+        mailbox_email: string | null;
+        mailbox_provider: string | null;
+        provider_thread_id: string | null;
+        latest_rfc_message_id: string | null;
+        latest_external_message_id: string | null;
+        latest_subject_metadata: string | null;
+        latest_privacy_tier: string | null;
         messages: Array<{
           id: string;
           direction: 'inbound' | 'outbound';
@@ -714,31 +1067,86 @@ export class CrmWorkspaceRepository {
           actor_id: string;
           actor_kind: string;
           occurred_at: string;
+          mailbox_id?: string | null;
+          external_message_id?: string | null;
+          provider_thread_id?: string | null;
+          rfc_message_id?: string | null;
+          in_reply_to?: string | null;
+          subject_metadata?: string | null;
+          simulated?: boolean;
         }>;
       }
     >();
 
     for (const row of activities) {
-      const key = `${row.object_slug}:${row.record_id}`;
+      if (!pageThreadMeta.has(row.thread_key)) continue;
       const lowerSummary = row.summary.toLowerCase();
-      const isInbound =
-        lowerSummary.startsWith('inbound') ||
-        lowerSummary.startsWith('received') ||
-        row.actor_kind === 'buyer' ||
-        row.actor_id === 'cloudflare-reply-worker';
-      let entry = grouped.get(key);
+      const direction: 'inbound' | 'outbound' =
+        row.sync_direction === 'inbound' || row.sync_direction === 'outbound'
+          ? row.sync_direction
+          : lowerSummary.startsWith('inbound') ||
+              lowerSummary.startsWith('received') ||
+              lowerSummary.startsWith('email from ') ||
+              row.actor_kind === 'buyer' ||
+              row.actor_id === 'cloudflare-reply-worker'
+            ? 'inbound'
+            : 'outbound';
+      const isSimulated =
+        lowerSummary.startsWith('[simulated') ||
+        lowerSummary.startsWith('simulated email');
+      let entry = grouped.get(row.thread_key);
       if (!entry) {
-        entry = { object_slug: row.object_slug, record_id: row.record_id, messages: [] };
-        grouped.set(key, entry);
+        entry = {
+          object_slug: row.object_slug,
+          record_id: row.record_id,
+          mailbox_id: null,
+          mailbox_email: null,
+          mailbox_provider: null,
+          provider_thread_id: null,
+          latest_rfc_message_id: null,
+          latest_external_message_id: null,
+          latest_subject_metadata: null,
+          latest_privacy_tier: row.privacy_tier ?? null,
+          messages: [],
+        };
+        grouped.set(row.thread_key, entry);
+      }
+      if (row.mailbox_id && !entry.mailbox_id) {
+        entry.mailbox_id = row.mailbox_id;
+        entry.mailbox_email = row.mailbox_email;
+        entry.mailbox_provider = row.mailbox_provider;
+      }
+      if (row.provider_thread_id && !entry.provider_thread_id) {
+        entry.provider_thread_id = row.provider_thread_id;
+      }
+      if (row.rfc_message_id && !entry.latest_rfc_message_id) {
+        entry.latest_rfc_message_id = row.rfc_message_id;
+      }
+      if (row.external_message_id && !entry.latest_external_message_id) {
+        entry.latest_external_message_id = row.external_message_id;
+      }
+      if (row.subject_metadata && !entry.latest_subject_metadata && entry.latest_privacy_tier !== 'metadata_only') {
+        entry.latest_subject_metadata = row.subject_metadata;
       }
       entry.messages.push({
         id: row.id,
-        direction: isInbound ? 'inbound' : 'outbound',
+        direction,
         summary: row.summary,
         body_text: row.body_text,
         actor_id: row.actor_id,
         actor_kind: row.actor_kind,
         occurred_at: row.occurred_at,
+        ...(row.mailbox_id
+          ? {
+              mailbox_id: row.mailbox_id,
+              external_message_id: row.external_message_id,
+              ...(row.provider_thread_id ? { provider_thread_id: row.provider_thread_id } : {}),
+              ...(row.rfc_message_id ? { rfc_message_id: row.rfc_message_id } : {}),
+              ...(row.in_reply_to ? { in_reply_to: row.in_reply_to } : {}),
+              ...(row.subject_metadata ? { subject_metadata: row.subject_metadata } : {}),
+            }
+          : {}),
+        ...(isSimulated ? { simulated: true } : {}),
       });
     }
 
@@ -787,38 +1195,72 @@ export class CrmWorkspaceRepository {
     }
 
     const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-    const out = Array.from(grouped.entries()).map(([key, g]) => {
+    const threads = pageThreads.flatMap((pt) => {
+      const g = grouped.get(pt.thread_key);
+      if (!g || g.messages.length === 0) return [];
       const latest = g.messages[0]!;
-      const meta = titles.get(key);
+      const recordKey = `${g.object_slug}:${g.record_id}`;
+      const meta = titles.get(recordKey);
       const extractedEmail = meta?.email ?? emailRegex.exec(latest.summary)?.[0] ?? null;
-      const st = stateByKey.get(key);
-      const threadNotes = notesByKey.get(key) ?? [];
-      return {
-        thread_key: key,
-        object_slug: g.object_slug,
-        record_id: g.record_id,
-        owner_id: owners.get(key) ?? null,
-        record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
-        contact_email: extractedEmail,
-        latest_direction: latest.direction,
-        latest_subject: latest.summary,
-        latest_occurred_at: latest.occurred_at,
-        message_count: g.messages.length,
-        messages: [...g.messages].reverse(),
-        triage_state: {
-          status: st?.status ?? 'open',
-          assignee_actor_id: st?.assignee_actor_id ?? null,
-          priority: st?.priority ?? 'normal',
-          snoozed_until: st?.snoozed_until ? new Date(st.snoozed_until).toISOString() : null,
-          tags: Array.isArray(st?.tags_json) ? st.tags_json : [],
-          updated_at: st?.updated_at ? new Date(st.updated_at).toISOString() : null,
+      const st = stateByKey.get(pt.thread_key);
+      const threadNotes = notesByKey.get(pt.thread_key) ?? [];
+      const latestSubject =
+        latest.subject_metadata ??
+        (g.latest_privacy_tier === 'metadata_only' ? latest.summary : g.latest_subject_metadata ?? latest.summary);
+      return [
+        {
+          thread_key: pt.thread_key,
+          object_slug: g.object_slug,
+          record_id: g.record_id,
+          owner_id: owners.get(recordKey) ?? null,
+          record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
+          contact_email: extractedEmail,
+          mailbox_id: g.mailbox_id,
+          mailbox_email: g.mailbox_email,
+          mailbox_provider: g.mailbox_provider,
+          provider_thread_id: g.provider_thread_id,
+          thread_id: g.provider_thread_id,
+          in_reply_to_message_id: g.latest_rfc_message_id ?? g.latest_external_message_id,
+          latest_direction: latest.direction,
+          latest_subject: latestSubject,
+          latest_occurred_at: latest.occurred_at,
+          message_count: Math.max(Number(pt.total_message_count ?? 0), g.messages.length),
+          messages: [...g.messages].reverse(),
+          triage_state: {
+            status: st?.status ?? 'open',
+            assignee_actor_id: st?.assignee_actor_id ?? null,
+            priority: st?.priority ?? 'normal',
+            snoozed_until: st?.snoozed_until ? new Date(st.snoozed_until).toISOString() : null,
+            tags: Array.isArray(st?.tags_json) ? st.tags_json : [],
+            updated_at: st?.updated_at ? new Date(st.updated_at).toISOString() : null,
+          },
+          internal_notes: threadNotes,
+          internal_note_count: threadNotes.length,
         },
-        internal_notes: threadNotes,
-        internal_note_count: threadNotes.length,
-      };
+      ];
     });
 
-    return out.slice(0, limit);
+    const lastPageThread = pageThreads[pageThreads.length - 1];
+    const next_cursor =
+      hasMore && lastPageThread
+        ? Buffer.from(
+            JSON.stringify({
+              occurred_at: lastPageThread.latest_occurred_at,
+              thread_key: lastPageThread.thread_key,
+            }),
+            'utf8',
+          ).toString('base64url')
+        : null;
+
+    return { threads, next_cursor };
+  }
+
+  async listInboxThreads(
+    ctx: ActorContext,
+    opts: { limit?: number; cursor?: string | null; status?: string; assignee?: string } = {},
+  ) {
+    const page = await this.listInboxThreadsPage(ctx, opts);
+    return page.threads;
   }
 
   /**

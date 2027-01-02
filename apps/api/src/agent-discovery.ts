@@ -133,7 +133,7 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (94 tables), 94-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (103 tables), 94-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,
@@ -319,6 +319,17 @@ export function buildErrorRemediation(code: string, details?: unknown): AgentErr
       return {
         action: 'generate_fresh_idempotency_key',
         hint: 'Idempotency-Key was already used with a different request payload. Generate a new UUID key for distinct writes.',
+      };
+    case 'IDEMPOTENCY_RECEIPT_UNCERTAIN':
+      return {
+        action: 'reconcile_before_retrying',
+        hint: 'A prior request with this Idempotency-Key may have committed, but its durable receipt could not be saved. Read the target resource to confirm whether the change landed before issuing a fresh Idempotency-Key.',
+      };
+    case 'MAILBOX_SEND_DELIVERY_UNCERTAIN':
+    case 'MAILBOX_DELIVERY_PERSISTENCE_UNCERTAIN':
+      return {
+        action: 'reconcile_mailbox_sent_folder',
+        hint: 'An outbound mailbox send attempt is pending or accepted without finalized CRM persistence. Sync or inspect the rep mailbox sent folder before retrying with a new idempotency_key.',
       };
     case 'WORKSPACE_POLICY_DENIED':
       return {

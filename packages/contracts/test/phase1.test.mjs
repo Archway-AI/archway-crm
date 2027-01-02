@@ -51,11 +51,11 @@ test('parseNaturalLanguageFilter parses warm intros for people', () => {
   assert.deepEqual(res.sort, { field: 'relationship_score', dir: 'desc' });
 });
 
-test('parseCsvRecords handles quoted commas, dollar parsing, and header aliases', () => {
+test('parseCsvRecords handles quoted commas, dollar parsing, revenue separation, consent, and header aliases', () => {
   const csv = [
-    'Company Name,Website,Industry,Annual Revenue',
-    '"Acme, Inc.",https://www.acme.com,Beverage,"$1,250,000"',
-    'Northwind Coffee,northwind.co,Roasting,450000',
+    'Company Name,Website,Industry,Annual Revenue,Customer ARR',
+    '"Acme, Inc.",https://www.acme.com,Beverage,"$1,250,000","$120,000"',
+    'Northwind Coffee,northwind.co,Roasting,450000,',
   ].join('\n');
 
   const parsed = parseCsvRecords(csv, 'company');
@@ -64,14 +64,38 @@ test('parseCsvRecords handles quoted commas, dollar parsing, and header aliases'
     name: 'Acme, Inc.',
     domain_norm: 'https://www.acme.com',
     industry: 'Beverage',
-    arr_cents: 125_000_000,
+    arr_cents: 12_000_000,
+    custom_fields: {
+      annual_revenue_cents: 125_000_000,
+    },
   });
   assert.deepEqual(parsed.rows[1], {
     name: 'Northwind Coffee',
     domain_norm: 'northwind.co',
     industry: 'Roasting',
-    arr_cents: 45_000_000,
+    custom_fields: {
+      annual_revenue_cents: 45_000_000,
+    },
   });
+
+  const moneyDeals = parseCsvRecords(
+    'Deal Name,Amount,amount_cents\nFive Thousand,5000,\nFive Thousand One,5001,\nExact Cents,,12345',
+    'deal',
+  );
+  assert.equal(moneyDeals.rows[0]?.amount_cents, 500_000);
+  assert.equal(moneyDeals.rows[1]?.amount_cents, 500_100);
+  assert.equal(moneyDeals.rows[2]?.amount_cents, 12_345);
+
+  const consentPeople = parseCsvRecords(
+    'Work Email,Unsubscribed,Do Not Contact,Opted out of email: Marketing Information\nalice@example.com,Yes,true,\nbob@example.com,No,false,TRUE',
+    'person',
+  );
+  assert.equal(consentPeople.rows[0]?.primary_email_norm, 'alice@example.com');
+  assert.equal(consentPeople.rows[0]?.consent_state, 'withdrawn');
+  assert.equal(consentPeople.rows[0]?.custom_fields, undefined);
+  assert.equal(consentPeople.rows[1]?.primary_email_norm, 'bob@example.com');
+  assert.equal(consentPeople.rows[1]?.consent_state, 'withdrawn');
+  assert.equal(consentPeople.rows[1]?.custom_fields, undefined);
 });
 
 test('parseCsvRecords places non-standard columns into custom_fields for standard objects while keeping custom/raw objects flat', () => {
@@ -127,4 +151,27 @@ test('parseCsvRecords places non-standard columns into custom_fields for standar
   assert.deepEqual(raw.rows[0], { name: 'Nordic Grid', hq_city: 'Stockholm' });
   const customObj = parseCsvRecords('Contract Code,Tier\nC-100,Enterprise', 'wholesale_contract');
   assert.deepEqual(customObj.rows[0], { contract_code: 'C-100', tier: 'Enterprise' });
+});
+
+test('parseCsvRecords merges two custom headers mapped to consent_state fail-closed', () => {
+  const csv = [
+    'Email,Flag A,Flag B',
+    'alice@example.com,withdrawn,granted',
+    'bob@example.com,granted,withdrawn',
+    'carol@example.com,unknown,granted',
+    'dan@example.com,unknown,unknown',
+  ].join('\n');
+  const parsed = parseCsvRecords(csv, 'person', {
+    'Flag A': 'consent_state',
+    'Flag B': 'consent_state',
+  });
+  assert.deepEqual(
+    parsed.rows.map((r) => [r.primary_email_norm, r.consent_state]),
+    [
+      ['alice@example.com', 'withdrawn'],
+      ['bob@example.com', 'withdrawn'],
+      ['carol@example.com', 'granted'],
+      ['dan@example.com', 'unknown'],
+    ],
+  );
 });

@@ -45,7 +45,7 @@ describe('buildFilteredDirectoryCsv', () => {
     assert.equal(csv, 'Owner,Deal\r\nbo,B\r\nal,A');
   });
 
-  it('writes money columns as dollars and never invents a value', () => {
+  it('writes money columns as dollars for display headers and exact integer cents for *_cents headers', () => {
     const csv = buildFilteredDirectoryCsv(
       'deal',
       [
@@ -59,6 +59,34 @@ describe('buildFilteredDirectoryCsv', () => {
       [{ key: 'amount_cents', label: 'Amount' }],
     );
     assert.deepEqual(csv.split('\r\n'), ['Amount', '48000.50', '12.00', '0.00', '-5.00', '', 'n/a']);
+
+    const centsCsv = buildFilteredDirectoryCsv(
+      'deal',
+      [{ amount_cents: 1234567 }, { amount_cents: 10000 }, { amount_cents: 0 }],
+      [{ key: 'amount_cents', label: 'amount_cents', money: true }],
+    );
+    assert.deepEqual(centsCsv.split('\r\n'), ['amount_cents', '1234567', '10000', '0']);
+  });
+
+  it('R4 S5.5: preserves arbitrary-precision integer money strings beyond Number.MAX_SAFE_INTEGER without IEEE-754 precision loss', () => {
+    const bigCentsCsv = buildFilteredDirectoryCsv(
+      'deal',
+      [
+        { amount_cents: '9007199254740993' },
+        { amount_cents: '-9007199254740993' },
+        { amount_cents: 9007199254740993n },
+      ],
+      [
+        { key: 'amount_cents', label: 'amount_cents', money: true },
+        { key: 'amount_cents', label: 'Amount', money: true },
+      ],
+    );
+    assert.deepEqual(bigCentsCsv.split('\r\n'), [
+      'amount_cents,Amount',
+      '9007199254740993,90071992547409.93',
+      '-9007199254740993,-90071992547409.93',
+      '9007199254740993,90071992547409.93',
+    ]);
   });
 
   it('extracts custom values_json fields, including custom money', () => {

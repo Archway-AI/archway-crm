@@ -14,6 +14,7 @@ export interface DealThreadingSourceRow {
   title: string;
   stage_slug: string;
   amount_cents: number;
+  currency?: string | null;
   close_date: string | null;
   company_id: string | null;
   company_name: string | null;
@@ -34,6 +35,7 @@ export interface ThreadingGapItem {
   owner_id: string | null;
   primary_person_id: string | null;
   amount_cents: number;
+  currency?: string | null;
   close_date: string | null;
   stakeholder_count: number;
   roles_present: string[];
@@ -127,6 +129,7 @@ export function computeBuyingCommitteeThreadingGaps(
       owner_id: row.owner_id,
       primary_person_id: row.primary_person_id,
       amount_cents: amountCents,
+      currency: row.currency ?? null,
       close_date: row.close_date,
       stakeholder_count: stakeholderCount,
       roles_present: roles,

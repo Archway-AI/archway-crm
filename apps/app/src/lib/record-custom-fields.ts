@@ -1,3 +1,4 @@
+import { minorUnitsToMajorString } from '@archwayai/crm-contracts';
 import { parseMoneyToCents } from './directory-inline-csv';
 import { formatHumanLabel } from './format';
 
@@ -116,11 +117,11 @@ export function getEditableCustomFields(
   });
 }
 
-function centsToString(raw: unknown): string {
+function centsToString(raw: unknown, currency?: string): string {
   if (raw === null || raw === undefined || raw === '') return '';
   const num = Number(raw);
   if (!Number.isFinite(num)) return '';
-  return String(Math.round(num) / 100);
+  return minorUnitsToMajorString(num, currency).replace(/\.0+$/, '');
 }
 
 function dateToString(raw: unknown): string {
@@ -132,6 +133,7 @@ function dateToString(raw: unknown): string {
 export function initCustomFieldStrings(
   fields: readonly ObjectFieldMeta[],
   source: Record<string, unknown> | null | undefined,
+  currency?: string,
 ): Record<string, string> {
   const raw = source && typeof source === 'object' ? source : {};
   const result: Record<string, string> = {};
@@ -140,7 +142,7 @@ export function initCustomFieldStrings(
     if (val === null || val === undefined) {
       result[field.slug] = '';
     } else if (field.field_type === 'money') {
-      result[field.slug] = centsToString(val);
+      result[field.slug] = centsToString(val, currency);
     } else if (field.field_type === 'date') {
       result[field.slug] = dateToString(val);
     } else {
@@ -153,7 +155,7 @@ export function initCustomFieldStrings(
 export function parseCustomFieldValues(
   fields: readonly ObjectFieldMeta[],
   rawMap: Record<string, string>,
-  opts: { includeEmptyAsNull?: boolean } = {},
+  opts: { includeEmptyAsNull?: boolean; currency?: string } = {},
 ): { ok: true; values: Record<string, unknown> } | { ok: false; error: string } {
   const values: Record<string, unknown> = {};
   for (const field of fields) {
@@ -168,7 +170,7 @@ export function parseCustomFieldValues(
       continue;
     }
     if (field.field_type === 'money') {
-      const money = parseMoneyToCents(rawVal);
+      const money = parseMoneyToCents(rawVal, opts.currency);
       if (!money.ok) return { ok: false, error: `${field.label}: ${money.error}` };
       values[field.slug] = money.cents;
     } else if (field.field_type === 'number') {
@@ -218,6 +220,7 @@ export function buildStandardCustomFieldsPatch(input: {
   initialValues: Record<string, string>;
   currentValues: Record<string, string>;
   extraFields?: readonly ExtraCustomFieldEdit[];
+  currency?: string;
 }): { ok: true; customFields?: Record<string, unknown> } | { ok: false; error: string } {
   const candidateFields = input.editableFields.filter(
     (field) => (input.currentValues[field.slug] ?? '').trim() !== (input.initialValues[field.slug] ?? '').trim(),
@@ -225,9 +228,15 @@ export function buildStandardCustomFieldsPatch(input: {
 
   const changedValues: Record<string, unknown> = {};
   if (candidateFields.length > 0) {
-    const parsedNext = parseCustomFieldValues(candidateFields, input.currentValues, { includeEmptyAsNull: true });
+    const parsedNext = parseCustomFieldValues(candidateFields, input.currentValues, {
+      includeEmptyAsNull: true,
+      currency: input.currency,
+    });
     if (!parsedNext.ok) return parsedNext;
-    const parsedInitial = parseCustomFieldValues(candidateFields, input.initialValues, { includeEmptyAsNull: true });
+    const parsedInitial = parseCustomFieldValues(candidateFields, input.initialValues, {
+      includeEmptyAsNull: true,
+      currency: input.currency,
+    });
     for (const field of candidateFields) {
       const nextVal = parsedNext.values[field.slug];
       const initVal = parsedInitial.ok ? parsedInitial.values[field.slug] : Symbol('unparsed');
@@ -261,6 +270,7 @@ export function buildCustomObjectValuesPatch(input: {
   editableFields: readonly ObjectFieldMeta[];
   initialValues: Record<string, string>;
   currentValues: Record<string, string>;
+  currency?: string;
 }): { ok: true; values?: Record<string, unknown> } | { ok: false; error: string } {
   for (const field of input.editableFields) {
     if (field.is_required && !(input.currentValues[field.slug] ?? '').trim()) {
@@ -273,9 +283,15 @@ export function buildCustomObjectValuesPatch(input: {
   if (candidateFields.length === 0) {
     return { ok: true };
   }
-  const parsedNext = parseCustomFieldValues(candidateFields, input.currentValues, { includeEmptyAsNull: true });
+  const parsedNext = parseCustomFieldValues(candidateFields, input.currentValues, {
+    includeEmptyAsNull: true,
+    currency: input.currency,
+  });
   if (!parsedNext.ok) return parsedNext;
-  const parsedInitial = parseCustomFieldValues(candidateFields, input.initialValues, { includeEmptyAsNull: true });
+  const parsedInitial = parseCustomFieldValues(candidateFields, input.initialValues, {
+    includeEmptyAsNull: true,
+    currency: input.currency,
+  });
   const changed: Record<string, unknown> = {};
   for (const field of candidateFields) {
     const nextVal = parsedNext.values[field.slug];

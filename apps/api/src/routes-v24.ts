@@ -12,6 +12,7 @@ import {
   createFieldBackfillJobSchema,
   enrichBatchRequestSchema,
   enrichmentPolicyUpsertSchema,
+  formatCanonicalMoney,
   getObjectRule,
   mailboxLimitsUpdateSchema,
   matchesRowScope,
@@ -55,6 +56,7 @@ import {
   formatScimUserResource,
   indexOrgSemanticCorpus,
   parseSlackInteractionPayload,
+  postSlackResponseUrlUpdate,
   recomputeOrgRelationshipScores,
   resolveSlackSecretRef,
   runAskV24,
@@ -69,6 +71,7 @@ import {
   type AskRevenueContextSnapshot,
   type CrmAiClient,
   type CrmWorkerDeps,
+  type SlackResponseUrlUpdateResult,
 } from '@archwayai/crm-workers';
 import { storeClip } from './clipper.js';
 
@@ -85,6 +88,8 @@ export interface V24RouteDeps {
   appBaseUrl: string;
   trackingSecret: string;
   slackMasterSigningSecret: string;
+  slackFetch?: typeof fetch;
+  slackResponseTimeoutMs?: number;
   buildAskSnapshot: (
     ctx: ActorContext,
     input: { question: string; route_context?: string; record_object_slug?: string; record_id?: string },
@@ -708,12 +713,26 @@ export function registerV24Routes(
       return c.json({ ok: false, error: { code: 'SLACK_NOT_ENABLED', message: 'Slack integration is not enabled for this org' } }, 403);
     }
     let signingSecret: string;
+    const envSlackSigningSecret = process.env.CRM_SLACK_SIGNING_SECRET?.trim() ?? '';
     if (conn.signing_secret_ref) {
       const resolved = resolveSlackSecretRef(conn.signing_secret_ref);
       if (!resolved) {
         return c.json({ ok: false, error: { code: 'SLACK_SECRET_UNRESOLVED', message: 'Configured Slack signing secret ref could not be resolved' } }, 401);
       }
       signingSecret = resolved;
+    } else if (envSlackSigningSecret) {
+      signingSecret = envSlackSigningSecret;
+    } else if (process.env.NODE_ENV === 'production') {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'SLACK_SIGNING_SECRET_NOT_CONFIGURED',
+            message: 'Configure CRM_SLACK_SIGNING_SECRET or an org signing_secret_ref (env:CRM_SLACK_*) to verify Slack callbacks in production',
+          },
+        },
+        503,
+      );
     } else {
       signingSecret = deriveOrgSlackSigningSecret(deps.slackMasterSigningSecret, orgId);
     }
@@ -749,6 +768,27 @@ export function registerV24Routes(
 
     let decisionResult: Record<string, unknown> | null = null;
     let card: ReturnType<typeof slackDecision> | undefined;
+    let decisionError: string | null = null;
+    let responseUrlUpdate: SlackResponseUrlUpdateResult = {
+      attempted: false,
+      ok: false,
+      status: 'skipped_no_url',
+    };
+
+    const deliverResponseUrlCard = async (
+      decisionCard: ReturnType<typeof slackDecision>,
+    ): Promise<SlackResponseUrlUpdateResult> =>
+      postSlackResponseUrlUpdate({
+        responseUrl: parsed.response_url,
+        payload: {
+          replace_original: decisionCard.replace_original,
+          text: decisionCard.text,
+          blocks: decisionCard.blocks,
+        },
+        fetchImpl: deps.slackFetch,
+        timeoutMs: deps.slackResponseTimeoutMs,
+      });
+
     if (parsed.proposal_decision) {
       const decActor: ActorContext = {
         orgId,
@@ -762,27 +802,58 @@ export function registerV24Routes(
       const decPolicy = await resolvePolicy(decActor);
       assertObjectAccess(decPolicy, String(existingProposal.object_slug ?? 'deal'), 'update');
       if (String(existingProposal.status) !== 'pending') {
+        const existingCard = slackDecision(existingProposal, deps.appBaseUrl);
+        responseUrlUpdate = await deliverResponseUrlCard(existingCard);
         await v24.recordSlackDelivery(systemActor, {
           event_kind: 'interaction_callback',
           channel_id: parsed.channel_id ?? 'interactive',
           message_ts: parsed.message_ts,
           dedupe_key: replayKey,
-          payload: { interaction: parsed, decision: existingProposal },
+          payload: {
+            interaction: parsed,
+            decision: existingProposal,
+            outcome_state: existingCard.outcome_state,
+            response_url_update: responseUrlUpdate,
+          },
           status: 'acked',
         });
         return c.json({
           ok: true,
-          ...slackDecision(existingProposal, deps.appBaseUrl),
+          ...existingCard,
           decision: existingProposal,
+          response_url_update: responseUrlUpdate,
         });
       }
-      const decided = await wave6.updateAgentProposalDecision(decActor, parsed.proposal_decision.proposal_id, {
-        status: parsed.proposal_decision.decision === 'approved' ? 'approved' : 'declined',
-        declineReason: parsed.proposal_decision.decision === 'rejected' ? 'Rejected via Slack' : null,
-        activitySummary: `Decided via Slack by ${parsed.slack_user_name ?? parsed.slack_user_id ?? 'operator'}`,
-      });
-      decisionResult = decided as unknown as Record<string, unknown>;
-      card = slackDecision({ ...existingProposal, ...decisionResult, status: decisionResult.status, decisionName: parsed.slack_user_name }, deps.appBaseUrl);
+      try {
+        const decided = await wave6.updateAgentProposalDecision(decActor, parsed.proposal_decision.proposal_id, {
+          status: parsed.proposal_decision.decision === 'approved' ? 'approved' : 'declined',
+          declineReason: parsed.proposal_decision.decision === 'rejected' ? 'Rejected via Slack' : null,
+          activitySummary: `Decided via Slack by ${parsed.slack_user_name ?? parsed.slack_user_id ?? 'operator'}`,
+        });
+        decisionResult = decided as unknown as Record<string, unknown>;
+        card = slackDecision(
+          {
+            ...existingProposal,
+            ...decisionResult,
+            status: decisionResult.status,
+            decisionName: parsed.slack_user_name,
+          },
+          deps.appBaseUrl,
+        );
+      } catch (err) {
+        if (err instanceof RbacDeniedError) throw err;
+        decisionError = err instanceof Error ? err.message : String(err);
+        card = slackDecision(
+          {
+            ...existingProposal,
+            status: 'failed',
+            failureReason: decisionError,
+            decisionName: parsed.slack_user_name,
+          },
+          deps.appBaseUrl,
+        );
+      }
+      responseUrlUpdate = await deliverResponseUrlCard(card);
     }
 
     await v24.recordSlackDelivery(systemActor, {
@@ -790,14 +861,22 @@ export function registerV24Routes(
       channel_id: parsed.channel_id ?? 'interactive',
       message_ts: parsed.message_ts,
       dedupe_key: replayKey,
-      payload: { interaction: parsed, decision: decisionResult },
-      status: 'acked',
+      payload: {
+        interaction: parsed,
+        decision: decisionResult,
+        outcome_state: card?.outcome_state ?? null,
+        response_url_update: responseUrlUpdate,
+      },
+      status: decisionError ? 'failed' : 'acked',
+      ...(decisionError ? { error_message: decisionError.slice(0, 300) } : {}),
     });
 
     return c.json({
       ok: true,
       ...(card ?? { replace_original: false, text: 'Interaction acknowledged by Archway CRM.' }),
       decision: decisionResult,
+      ...(decisionError ? { error: { code: 'PROPOSAL_DECISION_FAILED', message: decisionError } } : {}),
+      response_url_update: responseUrlUpdate,
     });
   });
 
@@ -1027,7 +1106,7 @@ export function registerV24Routes(
         const label = [row.group_key, row.series_key].filter(Boolean).join(' · ').replace(/_/g, ' ');
         const currency = row.currencies?.length === 1 && /^[A-Z]{3}$/.test(row.currencies[0]!) ? row.currencies[0] : null;
         const value = w.metric.endsWith('_cents')
-          ? currency ? new Intl.NumberFormat('en', {style:'currency',currency}).format(row.value / 100) : 'Currency unavailable'
+          ? currency ? formatCanonicalMoney(row.value, currency) : 'Currency unavailable'
           : w.metric === 'win_rate' ? `${row.value.toLocaleString('en', {maximumFractionDigits:1})}%`
             : row.value.toLocaleString('en');
         return label ? `${label} ${value}` : value;

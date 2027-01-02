@@ -305,6 +305,111 @@ describe('Apollo prospects DB repository (Live PG18 + FORCE RLS)', { skip: !ADMI
     assert.equal(mayaRow.custom_fields.apollo_enrichment_required, false);
     assert.equal(mayaRow.custom_fields.external_refs.apollo_id, 'ap_maya');
 
+    // R5 4.3: Conflicting apollo_id on an established contact MUST be rejected as unresolved
+    // and NEVER overwrite external_refs.apollo_id or mutate contact fields
+    const hijackMerged = await mergeApolloEnrichmentResults(appPool, ctxA, [
+      {
+        person_id: byApollo.get('ap_maya').person_id,
+        apollo_id: 'ap_hijack_999',
+        matched: true,
+        first_name: 'Stranger',
+        last_name: 'Hijack',
+        email: 'hijack@other.example',
+        email_status: 'verified',
+      },
+      {
+        person_id: seeded.activeDupId,
+        apollo_id: 'ap_maya',
+        matched: true,
+        first_name: 'Existing',
+        last_name: 'Dup',
+        email: 'existing@fjordcold.example',
+        email_status: 'verified',
+      },
+    ]);
+    assert.equal(hijackMerged.enriched, 0);
+    assert.equal(hijackMerged.updated, 0);
+    assert.equal(hijackMerged.unresolved, 2);
+    assert.equal(hijackMerged.people[0].status, 'unresolved');
+    assert.equal(hijackMerged.people[0].apollo_id, 'ap_maya');
+    assert.equal(hijackMerged.people[0].reason, 'apollo_id_mismatch');
+    assert.equal(hijackMerged.people[0].conflicting_apollo_id, 'ap_hijack_999');
+    assert.equal(hijackMerged.people[1].status, 'unresolved');
+    assert.equal(hijackMerged.people[1].reason, 'apollo_id_conflict_existing_person');
+    assert.equal(hijackMerged.people[1].conflicting_apollo_id, 'ap_maya');
+
+    const mayaAfterHijack = (
+      await withOrgReadQuery(
+        appPool,
+        orgA,
+        `SELECT primary_email_norm, custom_fields FROM public.crm_people WHERE id = $1`,
+        [byApollo.get('ap_maya').person_id],
+      )
+    ).rows[0];
+    assert.equal(mayaAfterHijack.primary_email_norm, 'maya.chen@fjordcold.example');
+    assert.equal(mayaAfterHijack.custom_fields.external_refs.apollo_id, 'ap_maya');
+
+    // Polish 3: Within-batch Apollo ID collision guard — two phone-only targets with null apollo_id
+    // resolving to the same Apollo person in one batch must NOT both claim the same apollo_id
+    const phoneOnlyIds = await withOrgTx(appPool, orgA, async (client) => {
+      const p1 = (
+        await client.query(
+          `INSERT INTO public.crm_people (org_id, first_name, last_name, primary_email_norm, emails_json, phones_json, custom_fields)
+           VALUES ($1, 'Phone', 'One', NULL, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb)
+           RETURNING id`,
+          [orgA],
+        )
+      ).rows[0].id;
+      const p2 = (
+        await client.query(
+          `INSERT INTO public.crm_people (org_id, first_name, last_name, primary_email_norm, emails_json, phones_json, custom_fields)
+           VALUES ($1, 'Phone', 'Two', NULL, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb)
+           RETURNING id`,
+          [orgA],
+        )
+      ).rows[0].id;
+      return { p1, p2 };
+    });
+
+    const batchCollision = await mergeApolloEnrichmentResults(appPool, ctxA, [
+      {
+        person_id: phoneOnlyIds.p1,
+        apollo_id: 'ap_phone_only_collision_1',
+        matched: true,
+        email: null,
+        phones: ['+14155550191'],
+      },
+      {
+        person_id: phoneOnlyIds.p2,
+        apollo_id: 'ap_phone_only_collision_1',
+        matched: true,
+        email: null,
+        phones: ['+14155550191'],
+      },
+    ]);
+    assert.equal(batchCollision.enriched, 1);
+    assert.equal(batchCollision.updated, 1);
+    assert.equal(batchCollision.unresolved, 1);
+    assert.equal(batchCollision.people[0].status, 'enriched');
+    assert.equal(batchCollision.people[0].apollo_id, 'ap_phone_only_collision_1');
+    assert.equal(batchCollision.people[1].status, 'unresolved');
+    assert.equal(batchCollision.people[1].reason, 'apollo_id_conflict_existing_person');
+    assert.equal(batchCollision.people[1].existing_person_id, phoneOnlyIds.p1);
+    assert.equal(batchCollision.people[1].conflicting_apollo_id, 'ap_phone_only_collision_1');
+
+    const [p1Row, p2Row] = (
+      await withOrgReadQuery(
+        appPool,
+        orgA,
+        `SELECT id, phones_json, custom_fields FROM public.crm_people WHERE id = ANY($1::uuid[])`,
+        [[phoneOnlyIds.p1, phoneOnlyIds.p2]],
+      )
+    ).rows.sort((a, b) => (a.id === phoneOnlyIds.p1 ? -1 : 1));
+    assert.equal(p1Row.custom_fields.external_refs.apollo_id, 'ap_phone_only_collision_1');
+    assert.deepEqual(p1Row.phones_json, ['+14155550191']);
+    assert.equal(p2Row.custom_fields?.external_refs?.apollo_id ?? null, null);
+    assert.deepEqual(p2Row.phones_json, []);
+
     // Verify withdrawn direct target and withdrawn email-owner remained untouched
     const withdrawnRow = (
       await withOrgReadQuery(

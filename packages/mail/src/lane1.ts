@@ -1,28 +1,54 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { MailPolicyError } from './index.js';
+import { assertGrantedMailboxScopes, validateGrantedMailboxScopes } from './oauth.js';
 
 export type RepMailboxProvider = 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
 export type MailboxPrivacyTier = 'metadata_only' | 'subject_and_metadata' | 'full_content';
+export type MailboxDeliveryStatus = 'provider_accepted' | 'simulated' | 'failed' | 'unknown';
+
+export function isFullBodyPrivacyTier(tier: string | null | undefined): boolean {
+  return tier === 'full_content' || tier === 'full_body';
+}
+
+export function normalizeInboundText(raw: string): string {
+  return raw
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/\u00A0/g, ' ');
+}
 
 export interface SyncedEmailMessage {
   externalMessageId: string;
   threadId?: string | null;
+  rfcMessageId?: string | null;
+  inReplyTo?: string | null;
+  references?: string[];
+  listUnsubscribe?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
   subject: string;
   bodyText?: string | null;
+  bodyAvailable?: boolean;
+  bodyOmittedByPrivacyTier?: boolean;
   occurredAt: string;
 }
 
 export interface RedactedEmailMessage {
   externalMessageId: string;
   threadId: string | null;
+  rfcMessageId: string | null;
+  inReplyTo: string | null;
+  subjectMetadata: string | null;
+  listUnsubscribe?: string | null;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
   toEmails: string[];
   summary: string;
   bodyText: string | null;
+  bodyAvailable?: boolean;
+  bodyOmittedByPrivacyTier?: boolean;
+  hasSubjectOrBody?: boolean;
   visibilityLevel: MailboxPrivacyTier;
   occurredAt: string;
 }
@@ -34,7 +60,9 @@ export interface RepOutboundEmailInput {
   text: string;
   html?: string;
   headers?: Record<string, string>;
+  threadId?: string;
   inReplyTo?: string;
+  references?: string[];
   idempotencyKey: string;
 }
 
@@ -42,11 +70,14 @@ export interface RepOutboundResult {
   provider: RepMailboxProvider;
   externalMessageId: string;
   threadId: string | null;
+  rfcMessageId?: string | null;
 }
 
 export interface MailboxSyncResult {
   messages: SyncedEmailMessage[];
   nextCursor: Record<string, unknown>;
+  removedCount?: number;
+  optOutBodyDetectionAvailable?: boolean;
 }
 
 export interface RepMailboxAdapter {
@@ -55,7 +86,10 @@ export interface RepMailboxAdapter {
     cursor: Record<string, unknown>,
     opts?: { accessToken?: string; maxMessages?: number; privacyTier?: MailboxPrivacyTier },
   ): Promise<MailboxSyncResult>;
-  send(input: RepOutboundEmailInput, opts?: { accessToken?: string }): Promise<RepOutboundResult>;
+  send(
+    input: RepOutboundEmailInput,
+    opts?: { accessToken?: string; grantedScopes?: readonly string[] | string },
+  ): Promise<RepOutboundResult>;
 }
 
 const RAW_SECRET_REDACT = /\b(sk_live_[A-Za-z0-9]{16,}|re_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b/g;
@@ -75,7 +109,7 @@ const RESERVED_OUTBOUND_HEADERS = new Set([
   'content-transfer-encoding',
 ]);
 
-function assertSafeHeaderValue(value: string, field: string): string {
+export function assertSafeHeaderValue(value: string, field: string): string {
   if (/[\r\n\0]/.test(value)) {
     throw new MailPolicyError('CRLF_INJECTION', `${field} must not contain CR, LF or NUL characters`);
   }
@@ -124,21 +158,39 @@ function encodeRfc2047Subject(subject: string): string {
   return words.map((w) => `=?UTF-8?B?${Buffer.from(w, 'utf8').toString('base64')}?=`).join('\r\n ');
 }
 
+function generateOutboundRfcMessageId(fromEmail: string, idempotencyKey: string, prefix: string): string {
+  const domain = normalizeAddr(fromEmail).split('@')[1] || 'archway-crm.local';
+  const digest = createHash('sha256').update(`${prefix}:${idempotencyKey}`).digest('hex').slice(0, 32);
+  return `<acrm.${prefix}.${digest}@${domain}>`;
+}
+
 function buildRepOutboundMimeMessage(
   input: RepOutboundEmailInput,
   extraHeaders: Array<[string, string]>,
   boundaryPrefix: string,
-): string {
+  explicitMessageId?: string,
+): { mime: string; messageId: string } {
   const fromEmail = assertSafeHeaderValue(input.fromEmail, 'From').trim();
   const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
   const subject = encodeRfc2047Subject(assertSafeHeaderValue(input.subject, 'Subject'));
+  const messageId = explicitMessageId
+    ? assertSafeHeaderValue(explicitMessageId, 'Message-ID').trim()
+    : generateOutboundRfcMessageId(fromEmail, input.idempotencyKey, boundaryPrefix);
   const inReplyTo = input.inReplyTo ? assertSafeHeaderValue(input.inReplyTo, 'In-Reply-To').trim() : undefined;
+  const rawReferences = (input.references ?? [])
+    .map((ref) => assertSafeHeaderValue(ref, 'References').trim())
+    .filter(Boolean);
+  if (inReplyTo && !rawReferences.includes(inReplyTo)) {
+    rawReferences.push(inReplyTo);
+  }
 
   const headerLines = [
     `From: ${fromEmail}`,
     `To: ${toEmail}`,
     `Subject: ${subject}`,
+    `Message-ID: ${messageId}`,
     ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
+    ...(rawReferences.length > 0 ? [`References: ${rawReferences.join(' ')}`] : []),
     'MIME-Version: 1.0',
     ...extraHeaders.map(([name, value]) => `${name}: ${value}`),
   ];
@@ -148,31 +200,37 @@ function buildRepOutboundMimeMessage(
       .update(`${input.idempotencyKey}:${randomBytes(8).toString('hex')}`)
       .digest('hex')
       .slice(0, 24)}`;
-    return [
-      ...headerLines,
-      `Content-Type: multipart/alternative; boundary="${boundary}"`,
-      '',
-      `--${boundary}`,
-      'Content-Type: text/plain; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      wrapBase64Lines(input.text),
-      `--${boundary}`,
-      'Content-Type: text/html; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      wrapBase64Lines(input.html),
-      `--${boundary}--`,
-      '',
-    ].join('\r\n');
+    return {
+      messageId,
+      mime: [
+        ...headerLines,
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(input.text),
+        `--${boundary}`,
+        'Content-Type: text/html; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        wrapBase64Lines(input.html),
+        `--${boundary}--`,
+        '',
+      ].join('\r\n'),
+    };
   }
 
-  return [
-    ...headerLines,
-    'Content-Type: text/plain; charset="UTF-8"',
-    '',
-    input.text.replace(/\r?\n/g, '\r\n'),
-  ].join('\r\n');
+  return {
+    messageId,
+    mime: [
+      ...headerLines,
+      'Content-Type: text/plain; charset="UTF-8"',
+      '',
+      input.text.replace(/\r?\n/g, '\r\n'),
+    ].join('\r\n'),
+  };
 }
 
 function stripHtmlToPlainText(html: string): string {
@@ -250,6 +308,27 @@ export function mailboxReplyContent(
   };
 }
 
+function normalizeRfcHeaderToken(raw: string | null | undefined, maxLen = 512): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\r\n\0]+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, maxLen);
+}
+
+function parseRfcReferencesHeader(raw: string | null | undefined): string[] | undefined {
+  const normalized = normalizeRfcHeaderToken(raw, 2048);
+  if (!normalized) return undefined;
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  for (const part of normalized.split(/\s+/)) {
+    const token = part.trim();
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    refs.push(token);
+  }
+  return refs.length > 0 ? refs : undefined;
+}
+
 /**
  * Enforces mailbox privacy tier before anything is persisted to crm_activities.
  * Default is `metadata_only`: preserves participant relationship graph without storing content.
@@ -261,32 +340,72 @@ export function applyPrivacyTier(
   const fromEmail = normalizeAddr(msg.fromEmail);
   const toEmails = msg.toEmails.map(normalizeAddr).filter(Boolean);
   const directionLabel = msg.direction === 'inbound' ? `Email from ${fromEmail}` : `Email to ${toEmails[0] ?? 'recipient'}`;
+  const threadId = normalizeRfcHeaderToken(msg.threadId, 320);
+  const rfcMessageId = normalizeRfcHeaderToken(msg.rfcMessageId, 512);
+  const inReplyTo = normalizeRfcHeaderToken(msg.inReplyTo, 512);
+  const listUnsubscribe = normalizeRfcHeaderToken(msg.listUnsubscribe, 1024);
+  const normalizedSubject = normalizeInboundText(msg.subject);
+  const normalizedBody = typeof msg.bodyText === 'string' ? normalizeInboundText(msg.bodyText) : null;
+  const isFullTier = isFullBodyPrivacyTier(tier);
+  const hasSubjectOrBody = Boolean(
+    normalizedSubject.trim().length > 0 || (normalizedBody && normalizedBody.trim().length > 0),
+  );
+  // Honor explicit adapter signals first: Gmail format=metadata, M365 subject_and_metadata,
+  // and IMAP snippet/metadata modes explicitly set bodyAvailable=false and bodyOmittedByPrivacyTier=true
+  // because they only fetched a truncated preview or headers. When an explicit adapter flag is absent
+  // (e.g. BCC/direct sync payload), full body was available for in-memory opt-out scanning iff bodyText was provided.
+  const hasReadableBody =
+    msg.bodyAvailable !== undefined
+      ? msg.bodyAvailable
+      : Boolean(normalizedBody && normalizedBody.trim().length > 0);
+  const bodyOmittedByPrivacyTier =
+    msg.bodyOmittedByPrivacyTier !== undefined
+      ? msg.bodyOmittedByPrivacyTier
+      : isFullTier
+        ? false
+        : !hasReadableBody;
 
   if (tier === 'metadata_only') {
     return {
       externalMessageId: msg.externalMessageId,
-      threadId: msg.threadId ?? null,
+      threadId,
+      rfcMessageId,
+      inReplyTo,
+      subjectMetadata: null,
+      ...(listUnsubscribe ? { listUnsubscribe } : {}),
       direction: msg.direction,
       fromEmail,
       toEmails,
       summary: `${directionLabel} [subject redacted · metadata_only]`,
       bodyText: null,
+      bodyAvailable: hasReadableBody,
+      bodyOmittedByPrivacyTier,
+      hasSubjectOrBody,
       visibilityLevel: 'metadata_only',
       occurredAt: msg.occurredAt,
     };
   }
 
-  const content = mailboxReplyContent(msg, tier);
+  const content = mailboxReplyContent({ subject: normalizedSubject, bodyText: normalizedBody }, tier);
   const cleanSubject = content.subject || '(no subject)';
+  const subjectMetadata =
+    normalizedSubject.replace(RAW_SECRET_REDACT, '[REDACTED]').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 500) || null;
   if (tier === 'subject_and_metadata') {
     return {
       externalMessageId: msg.externalMessageId,
-      threadId: msg.threadId ?? null,
+      threadId,
+      rfcMessageId,
+      inReplyTo,
+      subjectMetadata,
+      ...(listUnsubscribe ? { listUnsubscribe } : {}),
       direction: msg.direction,
       fromEmail,
       toEmails,
       summary: `${directionLabel}: ${cleanSubject}`,
       bodyText: null,
+      bodyAvailable: hasReadableBody,
+      bodyOmittedByPrivacyTier,
+      hasSubjectOrBody,
       visibilityLevel: 'subject_and_metadata',
       occurredAt: msg.occurredAt,
     };
@@ -294,12 +413,19 @@ export function applyPrivacyTier(
 
   return {
     externalMessageId: msg.externalMessageId,
-    threadId: msg.threadId ?? null,
+    threadId,
+    rfcMessageId,
+    inReplyTo,
+    subjectMetadata,
+    ...(listUnsubscribe ? { listUnsubscribe } : {}),
     direction: msg.direction,
     fromEmail,
     toEmails,
     summary: `${directionLabel}: ${cleanSubject}`,
     bodyText: content.bodyText || null,
+    bodyAvailable: hasReadableBody,
+    bodyOmittedByPrivacyTier: false,
+    hasSubjectOrBody,
     visibilityLevel: 'full_content',
     occurredAt: msg.occurredAt,
   };
@@ -333,15 +459,72 @@ export function enforceRepSendPolicy(opts: {
 
 export type MailboxSyncHealth = 'healthy' | 'degraded';
 
+/** Default maximum acceptable age (ms) since last healthy mailbox sync (15 minutes). */
+export const DEFAULT_MAILBOX_MAX_SYNC_AGE_MS = 15 * 60_000;
+
+export type MailboxSyncHealthCode =
+  | 'healthy'
+  | 'gmail_reconcile_incomplete'
+  | 'm365_continuation_pending'
+  | 'sync_cursor_stale'
+  | 'sync_pages_pending'
+  | 'sync_messages_pending'
+  | 'reconsent_required'
+  | 'mailbox_sync_unhealthy';
+
+export interface AssessMailboxSyncHealthOptions {
+  /** Maximum acceptable age (ms) since lastHealthySyncAt (or lastSyncedAt) before sync is considered stale. */
+  maxStaleMs?: number;
+  /** When true and maxStaleMs is active, require a valid lastHealthySyncAt/lastSyncedAt timestamp. */
+  requireFreshSync?: boolean;
+  /** Injectable clock for deterministic staleness checks (defaults to Date.now()). */
+  now?: Date | number;
+  /** Optional provider + granted OAuth scopes to surface re-consent requirements in mailbox health. */
+  provider?: RepMailboxProvider;
+  grantedScopes?: readonly string[] | string | null;
+}
+
 export interface MailboxSyncHealthAssessment {
   healthy: boolean;
-  reason?: 'mailbox_sync_unhealthy';
+  code?: MailboxSyncHealthCode;
+  reason?: 'mailbox_sync_unhealthy' | 'reconsent_required';
   detail?: string;
   syncHealth: MailboxSyncHealth;
   pendingCount: number;
   reconciliationRequired: boolean;
+  reconciliationPagesProcessed: number;
   hasPendingPages: boolean;
+  stale: boolean;
   lastSyncError: string | null;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
+}
+
+export function resolveMailboxMaxSyncAgeMs(opts: {
+  explicitMs?: number;
+  depsMs?: number;
+  env?: Record<string, string | undefined>;
+} = {}): number | undefined {
+  const env = opts.env ?? process.env;
+  const isProduction = env.NODE_ENV === 'production';
+
+  const parseCandidate = (val: unknown): number | null | 'disabled' => {
+    if (val === undefined || val === null) return null;
+    const raw = typeof val === 'number' ? val : String(val).trim();
+    if (raw === '') return null;
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    const num = Math.trunc(parsed);
+    if (num <= 0) return isProduction ? null : 'disabled';
+    return num;
+  };
+
+  for (const candidate of [opts.explicitMs, opts.depsMs, env.CRM_MAILBOX_MAX_SYNC_AGE_MS]) {
+    const parsed = parseCandidate(candidate);
+    if (parsed === 'disabled') return undefined;
+    if (parsed !== null) return parsed;
+  }
+  return DEFAULT_MAILBOX_MAX_SYNC_AGE_MS;
 }
 
 export interface GmailSyncCursor {
@@ -358,6 +541,41 @@ export interface GmailSyncCursor {
   reconciliationPageToken?: string;
   reconciliationQuery?: string;
   reconciliationPagesFetched?: number;
+  gmailReconcilePending?: boolean;
+  gmailReconcileNextPageToken?: string;
+  gmailReconcileTargetHistoryId?: string;
+  gmailReconcilePagesProcessed?: number;
+  pendingPages?: boolean;
+  hasPendingPages?: boolean;
+  liveCatchUpPending?: boolean;
+  maxHealthyAgeMs?: number;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
+}
+
+export interface Microsoft365SyncCursor {
+  /** Completed Inbox @odata.deltaLink checkpoint (never stores an unfinished @odata.nextLink). */
+  deltaLink?: string;
+  /** Completed Inbox @odata.deltaLink checkpoint alias. */
+  inboxDeltaLink?: string;
+  /** Completed Sent Items @odata.deltaLink checkpoint (never stores an unfinished @odata.nextLink). */
+  sentDeltaLink?: string;
+  /** Active unfinished @odata.nextLink continuation page (Inbox or Sent). */
+  m365NextLink?: string;
+  /** Unfinished Inbox @odata.nextLink continuation page. */
+  inboxNextLink?: string;
+  /** Unfinished Sent Items @odata.nextLink continuation page. */
+  sentNextLink?: string;
+  hasPendingPages?: boolean;
+  missingDeltaCheckpoint?: boolean;
+  lastSyncedAt?: string;
+  lastSyncAttemptAt?: string;
+  lastHealthySyncAt?: string;
+  syncHealth?: MailboxSyncHealth;
+  lastSyncError?: string;
+  maxHealthyAgeMs?: number;
+  reconsentRequired?: boolean;
+  missingScopes?: string[];
 }
 
 export interface GmailWorkspaceAdapterOptions {
@@ -373,7 +591,7 @@ export interface GmailWorkspaceAdapterOptions {
   now?: () => Date;
   /** Maximum history/message list pages to consume in one sync call (default: 20). */
   maxPagesPerSync?: number;
-  /** Maximum total pages to scan across ticks during 404 expired-history reconciliation (default: 10). */
+  /** Maximum reconciliation pages to process per sync tick during 404 expired-history recovery (default: 10). */
   maxReconciliationPages?: number;
   /** Overlap buffer in seconds subtracted from lastHealthySyncAt/lastSyncedAt during 404 reconciliation (default: 86400). */
   reconcileOverlapSec?: number;
@@ -435,12 +653,35 @@ function readUniqueStringArray(value: unknown): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of value) {
-    const clean = readNonEmptyString(item);
+    const clean =
+      typeof item === 'number' && Number.isFinite(item)
+        ? String(Math.trunc(item))
+        : readNonEmptyString(item);
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
   }
   return out;
+}
+
+function readPositiveNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export function isM365ContinuationLink(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/(?:[?&]|^)\$?skiptoken=/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    for (const key of parsed.searchParams.keys()) {
+      const lower = key.toLowerCase();
+      if (lower === '$skiptoken' || lower === 'skiptoken') return true;
+    }
+  } catch {
+    // Non-URL string already checked via regex above.
+  }
+  return false;
 }
 
 function pickHigherHistoryId(current: string | null, candidate: string | null): string | null {
@@ -452,59 +693,190 @@ function pickHigherHistoryId(current: string | null, candidate: string | null): 
   return candidate;
 }
 
-export function assessMailboxSyncHealth(cursor: unknown): MailboxSyncHealthAssessment {
+export function assessMailboxSyncHealth(
+  cursor: unknown,
+  opts: AssessMailboxSyncHealthOptions = {},
+): MailboxSyncHealthAssessment {
   const obj =
     cursor && typeof cursor === 'object' && !Array.isArray(cursor)
       ? (cursor as Record<string, unknown>)
       : {};
   const syncHealth: MailboxSyncHealth = obj.syncHealth === 'degraded' ? 'degraded' : 'healthy';
   const pendingIds = readUniqueStringArray(obj.pendingMessageIds);
-  const reconciliationRequired = obj.reconciliationRequired === true;
-  const hasPendingPages = Boolean(
-    readNonEmptyString(obj.historyPageToken) || readNonEmptyString(obj.reconciliationPageToken),
+  const imapPendingUids = readUniqueStringArray(obj.imapPendingUids);
+  const pendingCount = pendingIds.length + imapPendingUids.length;
+  const gmailReconcileNextPageToken = readNonEmptyString(obj.gmailReconcileNextPageToken);
+  const gmailReconcilePending =
+    obj.gmailReconcilePending === true || Boolean(gmailReconcileNextPageToken);
+  const reconciliationRequired = obj.reconciliationRequired === true || gmailReconcilePending;
+  const reconciliationPagesProcessed = Math.max(
+    readNonNegativeInt(obj.gmailReconcilePagesProcessed),
+    readNonNegativeInt(obj.reconciliationPagesFetched),
   );
+  const liveCatchUpPending = obj.liveCatchUpPending === true;
+
+  const gmailPendingPages = Boolean(
+    readNonEmptyString(obj.historyPageToken) ||
+      readNonEmptyString(obj.reconciliationPageToken) ||
+      gmailReconcileNextPageToken,
+  );
+  const m365NextLink = readNonEmptyString(obj.m365NextLink);
+  const inboxNextLink = readNonEmptyString(obj.inboxNextLink);
+  const sentNextLink = readNonEmptyString(obj.sentNextLink);
+  const legacyDeltaLinks = [
+    readNonEmptyString(obj.deltaLink),
+    readNonEmptyString(obj.inboxDeltaLink),
+    readNonEmptyString(obj.sentDeltaLink),
+  ].filter((link): link is string => Boolean(link && isM365ContinuationLink(link)));
+  const m365PendingPages = Boolean(
+    m365NextLink || inboxNextLink || sentNextLink || legacyDeltaLinks.length > 0,
+  );
+  const imapHasMore = obj.hasMore === true;
+  const explicitPendingPages = obj.hasPendingPages === true || obj.pendingPages === true;
+  const hasPendingPages =
+    gmailPendingPages || m365PendingPages || imapHasMore || explicitPendingPages;
   const lastSyncError = readNonEmptyString(obj.lastSyncError);
+  const missingDeltaCheckpoint =
+    obj.missingDeltaCheckpoint === true || lastSyncError === 'm365_missing_delta_checkpoint';
+
+  const maxStaleMs = readPositiveNumber(opts.maxStaleMs) ?? readPositiveNumber(obj.maxHealthyAgeMs);
+  const lastHealthyIso =
+    readNonEmptyString(obj.lastHealthySyncAt) ?? readNonEmptyString(obj.lastSyncedAt);
+  let stale = false;
+  let staleDetail: string | null = null;
+  if (maxStaleMs !== null) {
+    if (lastHealthyIso) {
+      const lastHealthyMs = Date.parse(lastHealthyIso);
+      const nowMs =
+        opts.now instanceof Date
+          ? opts.now.getTime()
+          : typeof opts.now === 'number' && Number.isFinite(opts.now)
+            ? opts.now
+            : Date.now();
+      if (!Number.isFinite(lastHealthyMs) || nowMs - lastHealthyMs > maxStaleMs) {
+        stale = true;
+        staleDetail = Number.isFinite(lastHealthyMs)
+          ? `last healthy sync is stale (${Math.round((nowMs - lastHealthyMs) / 1000)}s > ${Math.round(maxStaleMs / 1000)}s)`
+          : 'last healthy sync timestamp is invalid';
+      }
+    } else if (opts.requireFreshSync === true) {
+      stale = true;
+      staleDetail = 'mailbox has no recorded healthy sync timestamp';
+    }
+  }
+
+  const scopeValidation =
+    (opts.provider === 'm365' || opts.provider === 'gmail') && opts.grantedScopes !== undefined
+      ? validateGrantedMailboxScopes(opts.provider, opts.grantedScopes, 'send')
+      : null;
+  const cursorReconsentRequired = obj.reconsentRequired === true;
+  const reconsentRequired = cursorReconsentRequired || Boolean(scopeValidation && !scopeValidation.ok);
+  const missingScopes =
+    scopeValidation && !scopeValidation.ok
+      ? scopeValidation.missingScopes
+      : readUniqueStringArray(obj.missingScopes);
 
   const reasons: string[] = [];
+  if (reconsentRequired) {
+    reasons.push(
+      scopeValidation?.message ??
+        (missingScopes.length > 0
+          ? `MAILBOX_INSUFFICIENT_SCOPE: re-consent required for missing scope(s): ${missingScopes.join(', ')}`
+          : 'MAILBOX_INSUFFICIENT_SCOPE: mailbox re-consent required'),
+    );
+  }
   if (syncHealth === 'degraded') {
     reasons.push(lastSyncError ? `syncHealth is degraded (${lastSyncError})` : 'syncHealth is degraded');
+  } else if (missingDeltaCheckpoint) {
+    reasons.push('m365_missing_delta_checkpoint');
   }
   if (pendingIds.length > 0) {
     reasons.push(`${pendingIds.length} unresolved pending message(s)`);
   }
-  if (reconciliationRequired) {
-    reasons.push('history reconciliation incomplete');
+  if (imapPendingUids.length > 0) {
+    reasons.push(`${imapPendingUids.length} pending IMAP UID(s)`);
   }
-  if (hasPendingPages) {
+  if (reconciliationRequired) {
+    reasons.push(
+      reconciliationPagesProcessed > 0
+        ? `gmail_reconcile_incomplete (${reconciliationPagesProcessed} page(s) processed; continuation pending)`
+        : 'gmail_reconcile_incomplete: history reconciliation incomplete',
+    );
+  }
+  if (liveCatchUpPending) {
+    reasons.push('live history catch-up pending');
+  }
+  if (m365PendingPages) {
+    reasons.push('Microsoft 365 delta continuation page pending');
+  } else if (gmailPendingPages || imapHasMore || explicitPendingPages) {
     reasons.push('paginated sync continuation pending');
+  }
+  if (stale && staleDetail) {
+    reasons.push(staleDetail);
   }
 
   if (reasons.length > 0) {
+    let code: MailboxSyncHealthCode = 'mailbox_sync_unhealthy';
+    if (reconsentRequired) {
+      code = 'reconsent_required';
+    } else if (m365PendingPages) {
+      code = 'm365_continuation_pending';
+    } else if (gmailReconcilePending || reconciliationRequired) {
+      code = 'gmail_reconcile_incomplete';
+    } else if (stale) {
+      code = 'sync_cursor_stale';
+    } else if (hasPendingPages) {
+      code = 'sync_pages_pending';
+    } else if (pendingCount > 0) {
+      code = 'sync_messages_pending';
+    }
     return {
       healthy: false,
-      reason: 'mailbox_sync_unhealthy',
+      code,
+      reason: reconsentRequired ? 'reconsent_required' : 'mailbox_sync_unhealthy',
       detail: reasons.join('; '),
-      syncHealth,
-      pendingCount: pendingIds.length,
+      syncHealth:
+        reconsentRequired || syncHealth === 'degraded' || stale || reconciliationRequired || missingDeltaCheckpoint
+          ? 'degraded'
+          : syncHealth,
+      pendingCount,
       reconciliationRequired,
+      reconciliationPagesProcessed,
       hasPendingPages,
+      stale,
       lastSyncError,
+      ...(reconsentRequired ? { reconsentRequired: true, missingScopes } : {}),
     };
   }
 
   return {
     healthy: true,
+    code: 'healthy',
     syncHealth: 'healthy',
     pendingCount: 0,
     reconciliationRequired: false,
+    reconciliationPagesProcessed: 0,
     hasPendingPages: false,
+    stale: false,
     lastSyncError: null,
   };
+}
+
+function hasGmailLabel(labelIds: readonly string[] | undefined, target: string): boolean {
+  if (!Array.isArray(labelIds)) return false;
+  const upper = target.toUpperCase();
+  return labelIds.some((label) => typeof label === 'string' && label.trim().toUpperCase() === upper);
+}
+
+function isGmailDraftLabelSet(labelIds: readonly string[] | undefined): boolean {
+  return hasGmailLabel(labelIds, 'DRAFT');
 }
 
 interface GmailRawCandidate {
   id?: string;
   threadId?: string;
+  rfcMessageId?: string;
+  inReplyTo?: string;
   labelIds?: string[];
   direction?: 'inbound' | 'outbound';
   from?: string;
@@ -655,11 +1027,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
   ): Promise<
     | { kind: 'ok'; message: SyncedEmailMessage }
     | { kind: 'deleted' }
+    | { kind: 'skipped_draft' }
     | { kind: 'failed'; error: string }
   > {
     const detailUrl = opts.fetchFull
       ? `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=full`
-      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
+      : `${this.baseUrl}/users/me/messages/${encodeURIComponent(messageId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=List-Unsubscribe`;
 
     const fetched = await this.fetchWithTransientRetry(detailUrl, { headers: opts.authHeaders });
     if (!fetched.ok) {
@@ -694,19 +1067,33 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       };
     }
 
+    if (isGmailDraftLabelSet(detail.labelIds)) {
+      return { kind: 'skipped_draft' };
+    }
+
     const hdr = (name: string) =>
       detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
     const fromVal = hdr('From');
     const toVal = hdr('To');
-    const subjectVal = hdr('Subject');
+    const subjectVal = normalizeInboundText(hdr('Subject'));
+    const rfcMessageId = normalizeRfcHeaderToken(hdr('Message-ID'), 512);
+    const inReplyTo = normalizeRfcHeaderToken(hdr('In-Reply-To'), 512);
+    const references = parseRfcReferencesHeader(hdr('References'));
+    const listUnsubscribe = normalizeRfcHeaderToken(hdr('List-Unsubscribe'), 1024);
     const toEmails = toVal
       .split(',')
       .map((s) => normalizeAddr(s))
       .filter((s) => s.includes('@'));
-    const isSent = Array.isArray(detail.labelIds) && detail.labelIds.includes('SENT');
-    const bodyText = opts.fetchFull
+    const isSent = hasGmailLabel(detail.labelIds, 'SENT');
+    const rawBodyText = opts.fetchFull
       ? extractGmailBodyText(detail.payload) ?? detail.snippet ?? null
       : detail.snippet ?? null;
+    const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+    // In format=metadata (`!opts.fetchFull`), Gmail only returns a truncated ~100-200 char snippet,
+    // never the full message body. Keep snippet in `bodyText` for immediate in-memory opt-out checks,
+    // while always flagging full body as omitted by privacy tier so truncated opt-outs trigger review.
+    const bodyAvailable = opts.fetchFull && Boolean(bodyText && bodyText.trim().length > 0);
+    const bodyOmittedByPrivacyTier = !opts.fetchFull;
     const parsedTs = detail.internalDate ? Number(detail.internalDate) : Number.NaN;
 
     return {
@@ -714,11 +1101,17 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       message: {
         externalMessageId: detail.id || messageId,
         threadId: detail.threadId ?? opts.fallbackThreadId ?? null,
+        rfcMessageId,
+        inReplyTo,
+        ...(references ? { references } : {}),
+        ...(listUnsubscribe ? { listUnsubscribe } : {}),
         direction: isSent ? 'outbound' : 'inbound',
         fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
         toEmails,
         subject: subjectVal || '(no subject)',
         bodyText,
+        bodyAvailable,
+        bodyOmittedByPrivacyTier,
         occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : this.now().toISOString(),
       },
     };
@@ -739,13 +1132,24 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
     let safeHistoryId = readHistoryIdValue(cursor.historyId);
     const initialPendingIds = readUniqueStringArray(cursor.pendingMessageIds);
-    let targetHistoryId = readHistoryIdValue(cursor.pendingTargetHistoryId);
+    let targetHistoryId =
+      readHistoryIdValue(cursor.gmailReconcileTargetHistoryId) ??
+      readHistoryIdValue(cursor.pendingTargetHistoryId);
     let hasStaleTargetHistoryId = Boolean(targetHistoryId);
     let activeHistoryPageToken = readNonEmptyString(cursor.historyPageToken);
-    let reconciliationRequired = cursor.reconciliationRequired === true;
-    let activeReconciliationPageToken = readNonEmptyString(cursor.reconciliationPageToken);
+    let activeReconciliationPageToken =
+      readNonEmptyString(cursor.gmailReconcileNextPageToken) ??
+      readNonEmptyString(cursor.reconciliationPageToken);
+    let reconciliationRequired =
+      cursor.reconciliationRequired === true ||
+      cursor.gmailReconcilePending === true ||
+      Boolean(activeReconciliationPageToken);
     let activeReconciliationQuery = readNonEmptyString(cursor.reconciliationQuery);
-    let reconciliationPagesFetched = readNonNegativeInt(cursor.reconciliationPagesFetched);
+    let reconciliationPagesFetched = Math.max(
+      readNonNegativeInt(cursor.gmailReconcilePagesProcessed),
+      readNonNegativeInt(cursor.reconciliationPagesFetched),
+    );
+    let reconciliationPagesThisTick = 0;
 
     let mode: GmailSyncMode;
     if (reconciliationRequired || activeReconciliationPageToken) {
@@ -807,7 +1211,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       const detail = await this.fetchMessageDetail(pendingId, { authHeaders, fetchFull });
       if (detail.kind === 'ok') {
         messages.push(detail.message);
-      } else if (detail.kind === 'deleted') {
+      } else if (detail.kind === 'deleted' || detail.kind === 'skipped_draft') {
         continue;
       } else {
         failedDetailCount += 1;
@@ -819,6 +1223,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     let pagesFetched = 0;
     let hasMadeProgress = messages.length > 0;
     let switchedToReconcile = false;
+    let hasResetExpiredPageToken = false;
 
     // After draining pending IDs cleanly, advance the working watermark and catch up on
     // any replies received during the outage before allowing syncHealth to flip healthy.
@@ -906,6 +1311,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
           (mode.kind === 'messages_reconcile' && !mode.pageToken && !hasStaleTargetHistoryId)
         ) {
           targetHistoryId = null;
+          activeReconciliationQuery = null;
         }
         if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
           lastError = `Gmail API sync failed (${fetched.error})`;
@@ -930,6 +1336,35 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         continue;
       }
 
+      const isExpiredPageToken =
+        (mode.kind === 'messages_reconcile' &&
+          Boolean(mode.pageToken) &&
+          (res.status === 400 || res.status === 410)) ||
+        (mode.kind === 'history' &&
+          Boolean(mode.pageToken) &&
+          (res.status === 400 || res.status === 410));
+
+      if (isExpiredPageToken) {
+        const errText = await res.text().catch(() => '');
+        reconciliationRequired = true;
+        activeHistoryPageToken = null;
+        activeReconciliationPageToken = null;
+        activeReconciliationQuery = null;
+        reconciliationPagesFetched = 0;
+        targetHistoryId = null;
+        hasStaleTargetHistoryId = false;
+        liveCatchUpRequired = false;
+        switchedToReconcile = true;
+        if (!hasResetExpiredPageToken) {
+          hasResetExpiredPageToken = true;
+          mode = { kind: 'messages_reconcile', pageToken: null };
+          continue;
+        }
+        lastError = `Gmail API sync failed (${res.status}): ${errText}`;
+        failedDetailCount += 1;
+        break;
+      }
+
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         if (
@@ -937,6 +1372,7 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
           (mode.kind === 'messages_reconcile' && !mode.pageToken && !hasStaleTargetHistoryId)
         ) {
           targetHistoryId = null;
+          activeReconciliationQuery = null;
         }
         if (hasMadeProgress || pagesFetched > 0 || switchedToReconcile) {
           lastError = `Gmail API sync failed (${res.status}): ${errText}`;
@@ -961,8 +1397,9 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         activeReconciliationPageToken = null;
       } else {
         reconciliationPagesFetched += 1;
-        activeReconciliationPageToken =
-          nextPageToken && reconciliationPagesFetched < this.maxReconciliationPages ? nextPageToken : null;
+        reconciliationPagesThisTick += 1;
+        // maxReconciliationPages is strictly a per-tick processing budget; never discard nextPageToken.
+        activeReconciliationPageToken = nextPageToken;
       }
 
       const rawCandidates: GmailRawCandidate[] =
@@ -979,6 +1416,12 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         if (!id || seenIds.has(id)) continue;
         seenIds.add(id);
 
+        // Exclude Gmail DRAFT messages before cap/ingestion across all sync paths while still advancing cursors.
+        if (isGmailDraftLabelSet(m.labelIds)) {
+          hasMadeProgress = true;
+          continue;
+        }
+
         if (messages.length + failedDetailCount >= maxMessages) {
           addUnresolved(id);
           continue;
@@ -986,14 +1429,22 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
 
         if (m.from) {
           const parsedTs = m.internalDate ? Number(m.internalDate) : Number.NaN;
+          const inlineRawBody = m.bodyText ?? m.snippet ?? null;
+          const inlineBodyText = inlineRawBody !== null ? normalizeInboundText(inlineRawBody) : null;
+          const inlineBodyAvailable = fetchFull && Boolean(inlineBodyText && inlineBodyText.trim().length > 0);
+          const inlineBodyOmittedByPrivacyTier = !fetchFull;
           messages.push({
             externalMessageId: id,
             threadId: m.threadId ?? null,
-            direction: m.direction ?? 'inbound',
+            rfcMessageId: normalizeRfcHeaderToken(m.rfcMessageId, 512),
+            inReplyTo: normalizeRfcHeaderToken(m.inReplyTo, 512),
+            direction: m.direction ?? (hasGmailLabel(m.labelIds, 'SENT') ? 'outbound' : 'inbound'),
             fromEmail: m.from,
             toEmails: m.to ?? [],
             subject: m.subject ?? '(no subject)',
-            bodyText: m.bodyText ?? m.snippet ?? null,
+            bodyText: inlineBodyText,
+            bodyAvailable: inlineBodyAvailable,
+            bodyOmittedByPrivacyTier: inlineBodyOmittedByPrivacyTier,
             occurredAt: Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : nowIso,
           });
           hasMadeProgress = true;
@@ -1008,7 +1459,8 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         if (detail.kind === 'ok') {
           messages.push(detail.message);
           hasMadeProgress = true;
-        } else if (detail.kind === 'deleted') {
+        } else if (detail.kind === 'deleted' || detail.kind === 'skipped_draft') {
+          hasMadeProgress = true;
           continue;
         } else {
           failedDetailCount += 1;
@@ -1037,13 +1489,13 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       }
 
       if (!activeReconciliationPageToken) {
+        reconciliationRequired = false;
+        activeReconciliationQuery = null;
+        reconciliationPagesFetched = 0;
         if (hasStaleTargetHistoryId && targetHistoryId) {
           safeHistoryId = pickHigherHistoryId(safeHistoryId, targetHistoryId);
           targetHistoryId = null;
           hasStaleTargetHistoryId = false;
-          reconciliationRequired = false;
-          activeReconciliationQuery = null;
-          reconciliationPagesFetched = 0;
           hasMadeProgress = true;
           liveCatchUpRequired = true;
           mode = { kind: 'history', startHistoryId: safeHistoryId!, pageToken: null };
@@ -1052,16 +1504,23 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
         break;
       }
 
+      if (reconciliationPagesThisTick >= this.maxReconciliationPages) {
+        break;
+      }
+
       mode = { kind: 'messages_reconcile', pageToken: activeReconciliationPageToken };
     }
 
     const wasDegraded = cursor.syncHealth === 'degraded';
     const liveCatchUpPending = liveCatchUpRequired && !liveCatchUpCompleted;
-    const isDegraded = failedDetailCount > 0 || profileFailed || liveCatchUpPending;
+    const reconciliationIncomplete = reconciliationRequired || Boolean(activeReconciliationPageToken);
+    const hasPendingContinuation = Boolean(activeHistoryPageToken) || Boolean(activeReconciliationPageToken);
+    const isDegraded =
+      failedDetailCount > 0 || profileFailed || liveCatchUpPending || reconciliationIncomplete;
     const hasPendingWork =
       unresolvedIds.length > 0 ||
-      Boolean(activeHistoryPageToken) ||
-      Boolean(activeReconciliationPageToken) ||
+      hasPendingContinuation ||
+      reconciliationIncomplete ||
       profileFailed ||
       liveCatchUpPending ||
       (pagesFetched === 0 && mode.kind !== 'drain_only');
@@ -1088,8 +1547,17 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.reconciliationPageToken;
       delete nextCursor.reconciliationQuery;
       delete nextCursor.reconciliationPagesFetched;
+      delete nextCursor.gmailReconcilePending;
+      delete nextCursor.gmailReconcileNextPageToken;
+      delete nextCursor.gmailReconcileTargetHistoryId;
+      delete nextCursor.gmailReconcilePagesProcessed;
+      delete nextCursor.pendingPages;
+      delete nextCursor.hasPendingPages;
+      delete nextCursor.liveCatchUpPending;
       delete nextCursor.lastSyncError;
-      return { messages, nextCursor };
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
+      return { messages, nextCursor, optOutBodyDetectionAvailable: fetchFull };
     }
 
     // Never advance historyId past unresolved messages, unconsumed pages, or failed reconciliation.
@@ -1117,44 +1585,74 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       delete nextCursor.pendingTargetHistoryId;
     }
 
-    if (reconciliationRequired) {
+    if (reconciliationIncomplete) {
       nextCursor.reconciliationRequired = true;
+      nextCursor.gmailReconcilePending = true;
+      if (targetHistoryId) {
+        nextCursor.gmailReconcileTargetHistoryId = targetHistoryId;
+      } else {
+        delete nextCursor.gmailReconcileTargetHistoryId;
+      }
     } else {
       delete nextCursor.reconciliationRequired;
+      delete nextCursor.gmailReconcilePending;
+      delete nextCursor.gmailReconcileTargetHistoryId;
     }
 
     if (activeReconciliationPageToken) {
       nextCursor.reconciliationPageToken = activeReconciliationPageToken;
+      nextCursor.gmailReconcileNextPageToken = activeReconciliationPageToken;
     } else {
       delete nextCursor.reconciliationPageToken;
+      delete nextCursor.gmailReconcileNextPageToken;
     }
 
-    if (reconciliationRequired && activeReconciliationQuery) {
+    if (reconciliationIncomplete && activeReconciliationQuery) {
       nextCursor.reconciliationQuery = activeReconciliationQuery;
     } else {
       delete nextCursor.reconciliationQuery;
     }
 
-    if (reconciliationRequired && reconciliationPagesFetched > 0) {
+    if (reconciliationIncomplete && reconciliationPagesFetched > 0) {
       nextCursor.reconciliationPagesFetched = reconciliationPagesFetched;
+      nextCursor.gmailReconcilePagesProcessed = reconciliationPagesFetched;
     } else {
       delete nextCursor.reconciliationPagesFetched;
+      delete nextCursor.gmailReconcilePagesProcessed;
+    }
+
+    if (hasPendingContinuation) {
+      nextCursor.pendingPages = true;
+      nextCursor.hasPendingPages = true;
+    } else {
+      delete nextCursor.pendingPages;
+      delete nextCursor.hasPendingPages;
+    }
+
+    if (liveCatchUpPending) {
+      nextCursor.liveCatchUpPending = true;
+    } else {
+      delete nextCursor.liveCatchUpPending;
     }
 
     if (isDegraded || wasDegraded) {
       nextCursor.syncHealth = 'degraded';
       nextCursor.lastSyncError =
         lastError ??
-        (liveCatchUpPending
-          ? 'Gmail live history catch-up pending after recovery'
-          : readNonEmptyString(cursor.lastSyncError) ?? 'Gmail mailbox sync degraded');
+        (reconciliationIncomplete
+          ? 'gmail_reconcile_incomplete'
+          : liveCatchUpPending
+            ? 'Gmail live history catch-up pending after recovery'
+            : readNonEmptyString(cursor.lastSyncError) ?? 'Gmail mailbox sync degraded');
     } else {
       nextCursor.lastSyncedAt = nowIso;
       nextCursor.syncHealth = 'healthy';
       delete nextCursor.lastSyncError;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
     }
 
-    return { messages, nextCursor };
+    return { messages, nextCursor, optOutBodyDetectionAvailable: fetchFull };
   }
 
   async send(
@@ -1165,29 +1663,106 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'Gmail send requires a runtime token resolved from connect_binding_ref');
     }
     const extraHeaders = sanitizeOutboundHeaders(input.headers);
-    const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
+    const { mime: mimeMessage, messageId } = buildRepOutboundMimeMessage(input, extraHeaders, 'gm');
     const raw = Buffer.from(mimeMessage, 'utf8').toString('base64url');
 
+    const threadId =
+      input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || undefined : undefined;
     const res = await this.fetchImpl(`${this.baseUrl}/users/me/messages/send`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ raw }),
+      body: JSON.stringify({ raw, ...(threadId ? { threadId } : {}) }),
     });
     if (!res.ok) throw new Error(`Gmail API send failed (${res.status}): ${await res.text()}`);
     const out = (await res.json()) as { id: string; threadId?: string };
-    return { provider: 'gmail', externalMessageId: out.id, threadId: out.threadId ?? null };
+    return {
+      provider: 'gmail',
+      externalMessageId: out.id,
+      threadId: out.threadId ?? threadId ?? null,
+      rfcMessageId: messageId,
+    };
   }
 }
 
 const MAX_M365_DELTA_PAGES = 5;
 const MAX_M365_PAGE_SIZE = 50;
+const ARCHWAY_M365_RFC_MSG_ID_RE = /^<acrm\.m365\.[0-9a-f]{32}@[^>]+>$/i;
+
+/**
+ * Explicit Microsoft Graph message fields requested via `$select` on delta sync.
+ * Graph omits `internetMessageHeaders` unless `$select` explicitly requests it.
+ */
+export const M365_DELTA_BASE_SELECT_FIELDS = [
+  'id',
+  'subject',
+  'from',
+  'toRecipients',
+  'ccRecipients',
+  'bccRecipients',
+  'receivedDateTime',
+  'sentDateTime',
+  'conversationId',
+  'internetMessageId',
+  'internetMessageHeaders',
+  'bodyPreview',
+  'isDraft',
+  'isRead',
+  'parentFolderId',
+] as const;
+
+export function buildM365DeltaSelect(fullContent = false): string {
+  return fullContent
+    ? [...M365_DELTA_BASE_SELECT_FIELDS, 'body'].join(',')
+    : M365_DELTA_BASE_SELECT_FIELDS.join(',');
+}
+
+function buildDeterministicM365RfcMessageId(
+  input: Pick<RepOutboundEmailInput, 'fromEmail' | 'idempotencyKey'>,
+): string {
+  const fromNorm = normalizeAddr(input.fromEmail);
+  const rawDomain = fromNorm.split('@')[1] ?? 'archway.local';
+  const safeDomain =
+    rawDomain
+      .toLowerCase()
+      .replace(/[^a-z0-9.-]/g, '')
+      .replace(/^\.+|\.+$/g, '') || 'archway.local';
+  const digest = createHash('sha256')
+    .update(`${fromNorm}\n${input.idempotencyKey.trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `<acrm.m365.${digest}@${safeDomain}>`;
+}
+
+function normalizeRfcMessageId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return null;
+  const wrapped = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed : `<${trimmed.replace(/^<+|>+$/g, '')}>`;
+  if (wrapped.length < 4 || !wrapped.includes('@')) return null;
+  return ARCHWAY_M365_RFC_MSG_ID_RE.test(wrapped) ? wrapped.toLowerCase() : wrapped;
+}
 
 function withRemainingTop(url: string, remaining: number): string {
   const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
   return url.replace(/([?&]\$top=)\d+/i, (_match, prefix: string) => `${prefix}${pageSize}`);
+}
+
+export interface Microsoft365GraphAdapterOptions {
+  baseUrl?: string;
+  fetch?: typeof fetch;
+  /** Injectable clock for deterministic cursor timestamps in tests. */
+  now?: () => Date;
+}
+
+interface M365FolderDeltaResult {
+  messages: SyncedEmailMessage[];
+  completedDeltaLink: string | null;
+  pendingNextLink: string | null;
+  missingCheckpoint: boolean;
+  removedCount: number;
+  skippedCount: number;
 }
 
 /**
@@ -1197,27 +1772,34 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
   readonly provider = 'm365' as const;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly now: () => Date;
 
-  constructor(opts: { baseUrl?: string; fetch?: typeof fetch } = {}) {
+  constructor(opts: Microsoft365GraphAdapterOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? 'https://graph.microsoft.com/v1.0').replace(/\/+$/, '');
     this.fetchImpl = opts.fetch ?? fetch;
+    this.now = opts.now ?? (() => new Date());
   }
 
   private async syncFolderDelta(
     startUrl: string,
     direction: 'inbound' | 'outbound',
     opts: { accessToken: string; maxMessages: number; fullContent: boolean; allowNotFound?: boolean },
-  ): Promise<{ messages: SyncedEmailMessage[]; deltaLink: string | null }> {
+  ): Promise<M365FolderDeltaResult> {
     const messages: SyncedEmailMessage[] = [];
     let nextUrl: string | null = startUrl;
-    let resumableCursor: string | null = null;
+    let completedDeltaLink: string | null = null;
+    let pendingNextLink: string | null = null;
+    let missingCheckpoint = false;
+    let removedCount = 0;
+    let skippedCount = 0;
     let pages = 0;
 
     while (nextUrl && pages < MAX_M365_DELTA_PAGES && messages.length < opts.maxMessages) {
       pages += 1;
+      const currentPageUrl = nextUrl;
       const remaining = opts.maxMessages - messages.length;
       const pageSize = Math.max(1, Math.min(MAX_M365_PAGE_SIZE, remaining));
-      const requestUrl = withRemainingTop(nextUrl, pageSize);
+      const requestUrl = withRemainingTop(currentPageUrl, pageSize);
       const res = await this.fetchImpl(requestUrl, {
         headers: {
           authorization: `Bearer ${opts.accessToken}`,
@@ -1227,7 +1809,14 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       });
       if (!res.ok) {
         if (opts.allowNotFound && res.status === 404) {
-          return { messages, deltaLink: resumableCursor };
+          return {
+            messages,
+            completedDeltaLink,
+            pendingNextLink,
+            missingCheckpoint: false,
+            removedCount,
+            skippedCount,
+          };
         }
         throw new Error(`Microsoft Graph sync failed (${res.status}): ${await res.text()}`);
       }
@@ -1235,8 +1824,11 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         '@odata.deltaLink'?: string;
         '@odata.nextLink'?: string;
         value?: Array<{
-          id: string;
+          id?: string;
+          '@removed'?: unknown;
           conversationId?: string;
+          internetMessageId?: string;
+          internetMessageHeaders?: Array<{ name?: string; value?: string }>;
           subject?: string;
           bodyPreview?: string;
           body?: { contentType?: string; content?: string };
@@ -1247,50 +1839,115 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         }>;
       };
 
-      const rawItems = body.value ?? [];
-      const truncated = rawItems.length > remaining;
-      const consumedItems = truncated ? rawItems.slice(0, remaining) : rawItems;
+      const rawItems = Array.isArray(body.value) ? body.value : [];
+      let truncated = false;
 
-      for (const m of consumedItems) {
-        let bodyText: string | null = m.bodyPreview ?? null;
+      for (const m of rawItems) {
+        if (!m || typeof m !== 'object') {
+          skippedCount += 1;
+          continue;
+        }
+        if (m['@removed'] !== undefined && m['@removed'] !== null) {
+          removedCount += 1;
+          continue;
+        }
+        const id = readNonEmptyString(m.id);
+        const fromAddress = readNonEmptyString(m.from?.emailAddress?.address);
+        if (!id || !fromAddress) {
+          skippedCount += 1;
+          continue;
+        }
+        if (messages.length >= opts.maxMessages) {
+          truncated = true;
+          break;
+        }
+
+        let rawBodyText: string | null = m.bodyPreview ?? null;
         if (opts.fullContent && m.body?.content) {
-          bodyText =
+          rawBodyText =
             m.body.contentType?.toLowerCase() === 'html'
               ? stripHtmlToPlainText(m.body.content) || m.bodyPreview || null
               : m.body.content;
         }
+        const bodyText = rawBodyText !== null ? normalizeInboundText(rawBodyText) : null;
+        // When fullContent is false, Graph only returns a truncated 255-char bodyPreview (not `body`).
+        // Keep bodyPreview in `bodyText` for immediate opt-out matching, while always marking full body
+        // omitted by privacy tier so opt-outs past char 255 trigger metadata-only human review.
+        const bodyAvailable = opts.fullContent && Boolean(bodyText && bodyText.trim().length > 0);
+        const bodyOmittedByPrivacyTier = !opts.fullContent;
+        const rawInternetMessageId = readNonEmptyString(m.internetMessageId);
+        const rfcMessageId =
+          (rawInternetMessageId ? normalizeRfcMessageId(rawInternetMessageId) : null) ??
+          normalizeRfcHeaderToken(m.internetMessageId, 512);
+        const m365InReplyTo = normalizeRfcHeaderToken(
+          m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'in-reply-to')?.value,
+          512,
+        );
+        const m365References = parseRfcReferencesHeader(
+          m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'references')?.value,
+        );
+        const m365ListUnsubscribe = normalizeRfcHeaderToken(
+          m.internetMessageHeaders?.find((h) => h.name?.toLowerCase() === 'list-unsubscribe')?.value,
+          1024,
+        );
+        const threadId = readNonEmptyString(m.conversationId);
+        const externalMessageId = direction === 'outbound' && rfcMessageId ? rfcMessageId : id;
         messages.push({
-          externalMessageId: m.id,
-          threadId: m.conversationId ?? null,
+          externalMessageId,
+          rfcMessageId,
+          threadId,
+          inReplyTo: m365InReplyTo,
+          ...(m365References ? { references: m365References } : {}),
+          ...(m365ListUnsubscribe ? { listUnsubscribe: m365ListUnsubscribe } : {}),
           direction,
-          fromEmail: m.from?.emailAddress?.address ?? 'unknown@example.com',
+          fromEmail: fromAddress,
           toEmails: (m.toRecipients ?? []).map((r) => r.emailAddress?.address ?? '').filter(Boolean),
-          subject: m.subject ?? '(no subject)',
+          subject: normalizeInboundText(m.subject ?? '(no subject)'),
           bodyText,
+          bodyAvailable,
+          bodyOmittedByPrivacyTier,
           occurredAt:
             (direction === 'outbound' ? m.sentDateTime ?? m.receivedDateTime : m.receivedDateTime ?? m.sentDateTime) ??
-            new Date().toISOString(),
+            this.now().toISOString(),
         });
       }
 
       if (truncated) {
-        // Never advance the cursor past a page whose tail was discarded by maxMessages.
+        // Never advance the completed checkpoint past a page whose tail was discarded by maxMessages.
+        completedDeltaLink = null;
+        pendingNextLink = currentPageUrl;
         nextUrl = null;
         break;
       }
 
-      if (body['@odata.deltaLink']) {
-        resumableCursor = body['@odata.deltaLink'];
+      const returnedDeltaLink = readNonEmptyString(body['@odata.deltaLink']);
+      const returnedNextLink = readNonEmptyString(body['@odata.nextLink']);
+
+      if (returnedDeltaLink && !isM365ContinuationLink(returnedDeltaLink)) {
+        completedDeltaLink = returnedDeltaLink;
+        pendingNextLink = null;
         nextUrl = null;
-      } else if (body['@odata.nextLink']) {
-        resumableCursor = body['@odata.nextLink'];
-        nextUrl = body['@odata.nextLink'];
+      } else if (returnedNextLink || (returnedDeltaLink && isM365ContinuationLink(returnedDeltaLink))) {
+        const continuation = returnedNextLink ?? returnedDeltaLink!;
+        completedDeltaLink = null;
+        pendingNextLink = continuation;
+        nextUrl = continuation;
       } else {
+        completedDeltaLink = null;
+        pendingNextLink = null;
+        missingCheckpoint = true;
         nextUrl = null;
       }
     }
 
-    return { messages, deltaLink: resumableCursor };
+    return {
+      messages,
+      completedDeltaLink,
+      pendingNextLink,
+      missingCheckpoint,
+      removedCount,
+      skippedCount,
+    };
   }
 
   async sync(
@@ -1303,12 +1960,33 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
     const maxMessages = Math.max(1, Math.trunc(opts.maxMessages ?? MAX_M365_PAGE_SIZE));
     const initialPageSize = Math.min(MAX_M365_PAGE_SIZE, maxMessages);
     const fullContent = opts.privacyTier === 'full_content';
-    const inboxDelta = typeof cursor.deltaLink === 'string' && cursor.deltaLink.trim() ? cursor.deltaLink.trim() : null;
-    const sentDelta =
-      typeof cursor.sentDeltaLink === 'string' && cursor.sentDeltaLink.trim() ? cursor.sentDeltaLink.trim() : null;
 
-    const inboxUrl = inboxDelta ?? `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}`;
-    const sentUrl = sentDelta ?? `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}`;
+    const rawInboxDelta =
+      readNonEmptyString(cursor.inboxDeltaLink) ?? readNonEmptyString(cursor.deltaLink);
+    const rawSentDelta = readNonEmptyString(cursor.sentDeltaLink);
+    const legacyInboxNext = rawInboxDelta && isM365ContinuationLink(rawInboxDelta) ? rawInboxDelta : null;
+    const legacySentNext = rawSentDelta && isM365ContinuationLink(rawSentDelta) ? rawSentDelta : null;
+
+    const priorInboxDelta = legacyInboxNext ? null : rawInboxDelta;
+    const priorSentDelta = legacySentNext ? null : rawSentDelta;
+
+    const rawM365Next = readNonEmptyString(cursor.m365NextLink);
+    const rawSentNext = readNonEmptyString(cursor.sentNextLink);
+    const priorInboxNext =
+      readNonEmptyString(cursor.inboxNextLink) ??
+      (rawM365Next && rawM365Next !== rawSentNext ? rawM365Next : null) ??
+      legacyInboxNext;
+    const priorSentNext = rawSentNext ?? legacySentNext;
+
+    const selectParam = buildM365DeltaSelect(fullContent);
+    const inboxUrl =
+      priorInboxNext ??
+      priorInboxDelta ??
+      `${this.baseUrl}/me/mailFolders/inbox/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
+    const sentUrl =
+      priorSentNext ??
+      priorSentDelta ??
+      `${this.baseUrl}/me/mailFolders/sentitems/messages/delta?$top=${initialPageSize}&$select=${selectParam}`;
 
     const inboxOut = await this.syncFolderDelta(inboxUrl, 'inbound', {
       accessToken: opts.accessToken,
@@ -1330,38 +2008,121 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
       messages.push(msg);
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = this.now().toISOString();
+    const inboxCompleted = inboxOut.completedDeltaLink ?? priorInboxDelta;
+    const sentCompleted = sentOut.completedDeltaLink ?? priorSentDelta;
+    const inboxPending = inboxOut.pendingNextLink;
+    const sentPending = sentOut.pendingNextLink;
+    const hasPendingPages = Boolean(inboxPending || sentPending);
+    const missingCheckpoint = inboxOut.missingCheckpoint || sentOut.missingCheckpoint;
+
     const nextCursor: Record<string, unknown> = {
       ...cursor,
-      deltaLink: inboxOut.deltaLink ?? inboxDelta,
-      sentDeltaLink: sentOut.deltaLink ?? sentDelta,
-      lastSyncedAt: nowIso,
+      lastSyncAttemptAt: nowIso,
     };
-    if (nextCursor.syncHealth === 'degraded') {
-      nextCursor.syncHealth = 'healthy';
-      nextCursor.lastSyncAttemptAt = nowIso;
-      nextCursor.lastHealthySyncAt = nowIso;
+
+    if (inboxCompleted) {
+      nextCursor.deltaLink = inboxCompleted;
+      nextCursor.inboxDeltaLink = inboxCompleted;
+    } else {
+      delete nextCursor.deltaLink;
+      delete nextCursor.inboxDeltaLink;
+    }
+
+    if (sentCompleted) {
+      nextCursor.sentDeltaLink = sentCompleted;
+    } else {
+      delete nextCursor.sentDeltaLink;
+    }
+
+    if (hasPendingPages) {
+      if (inboxPending) {
+        nextCursor.inboxNextLink = inboxPending;
+      } else {
+        delete nextCursor.inboxNextLink;
+      }
+      if (sentPending) {
+        nextCursor.sentNextLink = sentPending;
+      } else {
+        delete nextCursor.sentNextLink;
+      }
+      nextCursor.m365NextLink = inboxPending ?? sentPending;
+      nextCursor.hasPendingPages = true;
+    } else {
+      delete nextCursor.inboxNextLink;
+      delete nextCursor.sentNextLink;
+      delete nextCursor.m365NextLink;
+      delete nextCursor.hasPendingPages;
+    }
+
+    if (missingCheckpoint) {
+      nextCursor.missingDeltaCheckpoint = true;
+      nextCursor.syncHealth = 'degraded';
+      nextCursor.lastSyncError = 'm365_missing_delta_checkpoint';
+    } else if (hasPendingPages) {
+      const pendingFolders = [
+        ...(inboxPending ? ['inbox'] : []),
+        ...(sentPending ? ['sent'] : []),
+      ];
+      delete nextCursor.missingDeltaCheckpoint;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
+      nextCursor.syncHealth = 'degraded';
+      nextCursor.lastSyncError = `Microsoft 365 delta sync has unfinished continuation pages (${pendingFolders.join(', ')})`;
+    } else {
+      delete nextCursor.missingDeltaCheckpoint;
       delete nextCursor.lastSyncError;
+      delete nextCursor.reconsentRequired;
+      delete nextCursor.missingScopes;
+      nextCursor.syncHealth = 'healthy';
+      nextCursor.lastSyncedAt = nowIso;
+      nextCursor.lastHealthySyncAt = nowIso;
     }
 
     return {
       messages,
       nextCursor,
+      removedCount: inboxOut.removedCount + sentOut.removedCount,
+      optOutBodyDetectionAvailable: fullContent,
     };
   }
 
   async send(
     input: RepOutboundEmailInput,
-    opts: { accessToken?: string } = {},
+    opts: { accessToken?: string; grantedScopes?: readonly string[] | string } = {},
   ): Promise<RepOutboundResult> {
     if (!opts.accessToken) {
       throw new MailPolicyError('MISSING_CONNECT_TOKEN', 'M365 Graph send requires a runtime token resolved from connect_binding_ref');
     }
-    const extraHeaders = sanitizeOutboundHeaders(input.headers);
+    if (opts.grantedScopes !== undefined) {
+      assertGrantedMailboxScopes('microsoft', opts.grantedScopes, 'send');
+    }
+    if (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim()) {
+      throw new MailPolicyError('MISSING_IDEMPOTENCY_KEY', 'M365 Graph send requires an idempotencyKey');
+    }
+    const idempotencyKey = assertSafeHeaderValue(input.idempotencyKey, 'Idempotency-Key').trim();
+    const extraHeaders = sanitizeOutboundHeaders(input.headers).filter(
+      ([name]) => name.toLowerCase() !== 'x-archway-idempotency-key',
+    );
+    const headersWithIdempotency: Array<[string, string]> = [
+      ['X-Archway-Idempotency-Key', idempotencyKey],
+      ...extraHeaders,
+    ];
+    const safeThreadId =
+      input.threadId !== undefined ? assertSafeHeaderValue(input.threadId, 'Thread-Id').trim() || null : null;
     const hasNonXHeaders = extraHeaders.some(([name]) => !name.toLowerCase().startsWith('x-'));
 
-    if (hasNonXHeaders || input.inReplyTo) {
-      const mimeMessage = buildRepOutboundMimeMessage(input, extraHeaders, 'm365');
+    if (hasNonXHeaders || input.inReplyTo || (input.references && input.references.length > 0)) {
+      const rfcMessageId = buildDeterministicM365RfcMessageId({
+        fromEmail: input.fromEmail,
+        idempotencyKey,
+      });
+      const { mime: mimeMessage } = buildRepOutboundMimeMessage(
+        input,
+        headersWithIdempotency,
+        'm365',
+        rfcMessageId,
+      );
       const mimeBase64 = Buffer.from(mimeMessage, 'utf8').toString('base64');
       const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
         method: 'POST',
@@ -1371,40 +2132,93 @@ export class Microsoft365GraphAdapter implements RepMailboxAdapter {
         },
         body: mimeBase64,
       });
-      if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
+      if (!res.ok) {
+        const errBody = await res.text();
+        if (res.status === 403) {
+          throw new MailPolicyError(
+            'MAILBOX_INSUFFICIENT_SCOPE',
+            `Microsoft Graph sendMail rejected with HTTP 403. Reconnect and re-consent Microsoft 365 with Mail.ReadWrite and Mail.Send in Governance -> Mailboxes. (${errBody.slice(0, 200)})`,
+          );
+        }
+        throw new Error(`Microsoft Graph send failed (${res.status}): ${errBody}`);
+      }
       return {
         provider: 'm365',
-        externalMessageId: `m365_${input.idempotencyKey}`,
-        threadId: null,
+        externalMessageId: rfcMessageId,
+        threadId: safeThreadId,
+        rfcMessageId,
       };
     }
 
     const subject = assertSafeHeaderValue(input.subject, 'Subject');
-    const internetMessageHeaders = extraHeaders.map(([name, value]) => ({ name, value }));
+    const toEmail = assertSafeHeaderValue(input.toEmail, 'To').trim();
+    const internetMessageHeaders = headersWithIdempotency.map(([name, value]) => ({ name, value }));
 
-    const res = await this.fetchImpl(`${this.baseUrl}/me/sendMail`, {
+    // Use Graph's official Draft-then-Send flow so Exchange Online assigns the authoritative
+    // internetMessageId and conversationId without writing the read-only internetMessageId field.
+    const createRes = await this.fetchImpl(`${this.baseUrl}/me/messages`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${opts.accessToken}`,
         'content-type': 'application/json',
+        accept: 'application/json',
       },
       body: JSON.stringify({
-        message: {
-          subject,
-          body: input.html
-            ? { contentType: 'HTML', content: input.html }
-            : { contentType: 'Text', content: input.text },
-          toRecipients: [{ emailAddress: { address: input.toEmail } }],
-          ...(internetMessageHeaders.length > 0 ? { internetMessageHeaders } : {}),
-        },
-        saveToSentItems: true,
+        subject,
+        body: input.html
+          ? { contentType: 'HTML', content: input.html }
+          : { contentType: 'Text', content: input.text },
+        toRecipients: [{ emailAddress: { address: toEmail } }],
+        internetMessageHeaders,
       }),
     });
-    if (!res.ok) throw new Error(`Microsoft Graph send failed (${res.status}): ${await res.text()}`);
+    if (!createRes.ok) {
+      const errBody = await createRes.text();
+      if (createRes.status === 403) {
+        throw new MailPolicyError(
+          'MAILBOX_INSUFFICIENT_SCOPE',
+          `Microsoft Graph draft create rejected with HTTP 403 (delegated Mail.ReadWrite is required for Draft-then-Send). Reconnect and re-consent Microsoft 365 in Governance -> Mailboxes. (${errBody.slice(0, 200)})`,
+        );
+      }
+      throw new Error(`Microsoft Graph draft create failed (${createRes.status}): ${errBody}`);
+    }
+    const draft = (await createRes.json()) as {
+      id?: string;
+      internetMessageId?: string;
+      conversationId?: string;
+    };
+    const draftId = readNonEmptyString(draft?.id);
+    if (!draftId) {
+      throw new Error('Microsoft Graph draft create returned response without message id');
+    }
+
+    const sendRes = await this.fetchImpl(`${this.baseUrl}/me/messages/${encodeURIComponent(draftId)}/send`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${opts.accessToken}`,
+      },
+    });
+    if (!sendRes.ok) {
+      const errBody = await sendRes.text();
+      if (sendRes.status === 403) {
+        throw new MailPolicyError(
+          'MAILBOX_INSUFFICIENT_SCOPE',
+          `Microsoft Graph draft send rejected with HTTP 403 (delegated Mail.Send is required). Reconnect and re-consent Microsoft 365 in Governance -> Mailboxes. (${errBody.slice(0, 200)})`,
+        );
+      }
+      throw new Error(`Microsoft Graph send failed (${sendRes.status}): ${errBody}`);
+    }
+
+    const rawDraftInternetMessageId = readNonEmptyString(draft.internetMessageId);
+    const draftRfcMessageId = rawDraftInternetMessageId
+      ? normalizeRfcMessageId(rawDraftInternetMessageId) ?? rawDraftInternetMessageId
+      : undefined;
+    const draftThreadId = readNonEmptyString(draft.conversationId) ?? safeThreadId;
     return {
       provider: 'm365',
-      externalMessageId: `m365_${input.idempotencyKey}`,
-      threadId: null,
+      externalMessageId: draftRfcMessageId ?? draftId,
+      threadId: draftThreadId,
+      ...(draftRfcMessageId ? { rfcMessageId: draftRfcMessageId } : {}),
     };
   }
 }
@@ -1426,13 +2240,20 @@ export class ImapSmtpAdapter implements RepMailboxAdapter {
     const lastUid = typeof cursor.lastUid === 'number' ? cursor.lastUid : 0;
     const res = await this.driver.fetchSinceUid(lastUid);
     const nowIso = new Date().toISOString();
-    const nextCursor: Record<string, unknown> = { ...cursor, lastUid: res.lastUid, lastSyncedAt: nowIso };
-    if (nextCursor.syncHealth === 'degraded') {
-      nextCursor.syncHealth = 'healthy';
-      nextCursor.lastSyncAttemptAt = nowIso;
-      nextCursor.lastHealthySyncAt = nowIso;
-      delete nextCursor.lastSyncError;
-    }
+    const nextCursor: Record<string, unknown> = {
+      ...cursor,
+      lastUid: res.lastUid,
+      lastSyncedAt: nowIso,
+      lastSyncAttemptAt: nowIso,
+      lastHealthySyncAt: nowIso,
+      syncHealth: 'healthy',
+    };
+    delete nextCursor.lastSyncError;
+    delete nextCursor.reconsentRequired;
+    delete nextCursor.missingScopes;
+    delete nextCursor.imapPendingUids;
+    delete nextCursor.hasMore;
+    delete nextCursor.hasPendingPages;
     return {
       messages: res.messages,
       nextCursor,

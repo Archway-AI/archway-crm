@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +9,12 @@ import {
   resolveCrmMailTransportFromEnv,
   resolveOAuthProvidersFromEnv,
 } from '../packages/mail/dist/index.js';
+import { resolveSlackSecretRef } from '../packages/workers/dist/index.js';
+import {
+  isLoopbackUrl,
+  resolvePublicServiceUrls,
+  validateHostedPublicUrls,
+} from '../apps/api/dist/index.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const COMPOSE_FILE = path.join(ROOT, 'deploy', 'docker-compose.prod.yml');
@@ -139,6 +147,9 @@ test('deploy/docker-compose.prod.yml forwards all advertised OAuth, enrichment, 
     CRM_ENRICH_APOLLO_KEY: 'apollo-key-sentinel',
     CRM_ENRICH_PDL_KEY: 'pdl-key-sentinel',
     CRM_ENRICH_CLEARBIT_KEY: 'clearbit-key-sentinel',
+    CRM_SLACK_BOT_TOKEN: 'xoxb-compose-slack-bot-sentinel',
+    CRM_SLACK_SIGNING_SECRET: 'compose_slack_signing_secret_sentinel',
+    CRM_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T00/B00/COMPOSE',
     STRIPE_WEBHOOK_SECRET: 'whsec_stripe_sentinel',
     RESEND_WEBHOOK_SECRET: 'whsec_resend_sentinel',
     CRM_COMMERCE_WEBHOOK_SECRET: 'commerce_webhook_sentinel_32_bytes_min',
@@ -172,6 +183,26 @@ test('deploy/docker-compose.prod.yml forwards all advertised OAuth, enrichment, 
     assert.equal(svcEnv.CRM_ENRICH_PDL_KEY, overrides.CRM_ENRICH_PDL_KEY, serviceName);
     assert.equal(svcEnv.CRM_ENRICH_CLEARBIT_KEY, overrides.CRM_ENRICH_CLEARBIT_KEY, serviceName);
 
+    // Slack standalone credentials resolve cleanly via CRM_SLACK_* refs
+    assert.equal(svcEnv.CRM_SLACK_BOT_TOKEN, overrides.CRM_SLACK_BOT_TOKEN, serviceName);
+    assert.equal(svcEnv.CRM_SLACK_SIGNING_SECRET, overrides.CRM_SLACK_SIGNING_SECRET, serviceName);
+    assert.equal(svcEnv.CRM_SLACK_WEBHOOK_URL, overrides.CRM_SLACK_WEBHOOK_URL, serviceName);
+    assert.equal(
+      resolveSlackSecretRef('env:CRM_SLACK_BOT_TOKEN', svcEnv),
+      overrides.CRM_SLACK_BOT_TOKEN,
+      serviceName,
+    );
+    assert.equal(
+      resolveSlackSecretRef('env:CRM_SLACK_SIGNING_SECRET', svcEnv),
+      overrides.CRM_SLACK_SIGNING_SECRET,
+      serviceName,
+    );
+    assert.equal(
+      resolveSlackSecretRef('env:CRM_SLACK_WEBHOOK_URL', svcEnv),
+      overrides.CRM_SLACK_WEBHOOK_URL,
+      serviceName,
+    );
+
     // Shared webhook, Turnstile site key, AI, and Connect broker vars
     assert.equal(svcEnv.STRIPE_WEBHOOK_SECRET, overrides.STRIPE_WEBHOOK_SECRET, serviceName);
     assert.equal(svcEnv.RESEND_WEBHOOK_SECRET, overrides.RESEND_WEBHOOK_SECRET, serviceName);
@@ -187,4 +218,102 @@ test('deploy/docker-compose.prod.yml forwards all advertised OAuth, enrichment, 
   assert.equal(apiEnv.CRM_COMMERCE_WEBHOOK_SECRET, overrides.CRM_COMMERCE_WEBHOOK_SECRET);
   assert.equal(apiEnv.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET, overrides.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET);
   assert.equal(apiEnv.CLOUDFLARE_TURNSTILE_SECRET_KEY, overrides.CLOUDFLARE_TURNSTILE_SECRET_KEY);
+});
+
+test('R3 P0-6: deploy/docker-compose.prod.yml resolves canonical hosted URLs with zero localhost buyer/approval/OAuth links', () => {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'crm-compose-urls-'));
+  try {
+    // 1. Reproduce legacy up.sh .env defaults (including PORTALS_URL=127.0.0.1:4321) + hosted canonical overrides
+    const legacyEnvPath = path.join(tmpDir, 'legacy.env');
+    writeFileSync(
+      legacyEnvPath,
+      [
+        'POSTGRES_ADMIN_PASSWORD=fixture_admin_password_32_bytes_min',
+        'CRM_APP_PASSWORD=fixture_app_password_32_bytes_min_ok',
+        'ARCHWAY_CRM_TOKEN=fixture_crm_token_32_bytes_min_value',
+        'CRM_REPLY_SIGNING_SECRET=fixture_reply_secret_32_bytes_minimum',
+        'CRM_PORTAL_SIGNING_SECRET=fixture_portal_secret_32_bytes_min_ok',
+        'CRM_PUBLIC_BASE_URL=http://127.0.0.1:4201',
+        'CRM_PUBLIC_API_URL=http://127.0.0.1:4201',
+        'PORTALS_URL=http://127.0.0.1:4321',
+        'CRM_APP_URL=http://127.0.0.1:3020',
+        'CRM_APP_PUBLIC_URL=http://127.0.0.1:3020',
+      ].join('\n'),
+    );
+
+    const hostedOverrides = {
+      CRM_PUBLIC_BASE_URL: 'https://api.example.org',
+      CRM_PORTALS_URL: 'https://portals.example.org',
+      CRM_APP_URL: 'https://crm.example.org',
+    };
+    const stdout = execFileSync(
+      'docker',
+      ['compose', '--env-file', legacyEnvPath, '-f', COMPOSE_FILE, 'config', '--format', 'json'],
+      {
+        cwd: ROOT,
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          ...hostedOverrides,
+        },
+      },
+    );
+    const rendered = JSON.parse(stdout);
+
+    for (const serviceName of ['crm-api', 'crm-worker', 'crm-app', 'crm-portals']) {
+      const env = rendered.services[serviceName].environment;
+      assert.equal(env.CRM_PUBLIC_BASE_URL, 'https://api.example.org', `${serviceName}.CRM_PUBLIC_BASE_URL`);
+      assert.equal(env.CRM_PORTALS_URL, 'https://portals.example.org', `${serviceName}.CRM_PORTALS_URL`);
+      assert.equal(env.PORTALS_URL, 'https://portals.example.org', `${serviceName}.PORTALS_URL`);
+      assert.equal(env.CRM_APP_URL, 'https://crm.example.org', `${serviceName}.CRM_APP_URL`);
+      if (env.CRM_PUBLIC_API_URL !== undefined) {
+        assert.equal(env.CRM_PUBLIC_API_URL, 'https://api.example.org', `${serviceName}.CRM_PUBLIC_API_URL`);
+      }
+      if (env.CRM_APP_PUBLIC_URL !== undefined) {
+        assert.equal(env.CRM_APP_PUBLIC_URL, 'https://crm.example.org', `${serviceName}.CRM_APP_PUBLIC_URL`);
+      }
+    }
+
+    // Feed rendered crm-api environment into the real startup URL resolver & preflight
+    const apiEnv = rendered.services['crm-api'].environment;
+    const resolved = resolvePublicServiceUrls(apiEnv);
+    assert.equal(resolved.publicBaseUrl, 'https://api.example.org');
+    assert.equal(resolved.portalsBaseUrl, 'https://portals.example.org');
+    assert.equal(resolved.appBaseUrl, 'https://crm.example.org');
+    assert.equal(resolved.hostedMode, true);
+
+    const preflight = validateHostedPublicUrls(resolved, apiEnv);
+    for (const [name, url] of Object.entries(preflight)) {
+      assert.equal(isLoopbackUrl(url), false, `${name} must not point to loopback: ${url}`);
+      assert.ok(url.startsWith('https://'), `${name} should use public HTTPS origin: ${url}`);
+    }
+    assert.equal(preflight.quoteBuyerRoom, 'https://portals.example.org/q/preflight_quote_token');
+    assert.equal(preflight.approvalUrl, 'https://crm.example.org/governance?warrant=act_preflight');
+    assert.equal(preflight.oauthRedirectGoogle, 'https://api.example.org/v1/oauth/google/callback');
+
+    // 2. Partial hosted override (forgot CRM_APP_URL -> stays 127.0.0.1:3020) must fail fast at startup preflight
+    const partialStdout = execFileSync(
+      'docker',
+      ['compose', '--env-file', legacyEnvPath, '-f', COMPOSE_FILE, 'config', '--format', 'json'],
+      {
+        cwd: ROOT,
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          CRM_PUBLIC_BASE_URL: 'https://api.example.org',
+          CRM_PORTALS_URL: 'https://portals.example.org',
+        },
+      },
+    );
+    const partialApiEnv = JSON.parse(partialStdout).services['crm-api'].environment;
+    const partialResolved = resolvePublicServiceUrls(partialApiEnv);
+    assert.throws(
+      () => validateHostedPublicUrls(partialResolved, partialApiEnv),
+      /approval_url .*127\.0\.0\.1.*CRM_APP_URL/,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

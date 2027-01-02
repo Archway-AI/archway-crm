@@ -1,5 +1,5 @@
 ---
-import { bookingAvailability } from '../../lib/buyer-states';
+import { bookingAvailability, bookingSubmitOutcome } from '../../lib/buyer-states';
 import { buyerError } from '../../lib/buyer-errors';
 import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
@@ -64,7 +64,12 @@ let bookingMeta: BookingMeta = {
 };
 let branding: PublicPortalBranding | null = token === 'demo' ? sampleBrand : null;
 let availability: Availability = { kind: 'unavailable' };
-let booked: { slot: Slot; calendarLink?: string | null; meetingLink?: string | null } | null = null;
+let booked: {
+  slot: Slot;
+  calendarLink?: string | null;
+  meetingLink?: string | null;
+  pendingConfirmation?: boolean;
+} | null = null;
 let calendarConfirmed = false;
 let unconfirmed = false;
 let slotChanged = false;
@@ -93,6 +98,7 @@ if (sample) {
     const data = (await res.json()) as {
       ok?: boolean;
       branding?: PublicPortalBranding | null;
+      availability_status?: 'verified' | 'local_only' | 'unavailable';
       working_hours_only?: boolean;
       external_calendar_synced?: boolean;
       external_calendar_provider?: string | null;
@@ -145,18 +151,21 @@ if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready
       });
       const data = (await res.json()) as {
         ok?: boolean;
+        delivery_pending?: boolean;
         calendar_event?: { meetingLink?: string | null; htmlLink?: string | null } | null;
         error?: { code?: string; message?: string };
       };
-      if (res.ok && data.ok) {
+      const outcome = bookingSubmitOutcome(res.status, data);
+      if (outcome === 'booked' || outcome === 'booking_reserved_pending') {
         booked = {
           slot: selectedSlot,
           calendarLink: httpsLink(data.calendar_event?.htmlLink),
           meetingLink: httpsLink(data.calendar_event?.meetingLink),
+          pendingConfirmation: outcome === 'booking_reserved_pending',
         };
-      } else if (isExpired(data.error?.code)) {
+      } else if (outcome === 'expired') {
         availability = { kind: 'expired' };
-      } else if (res.status === 409) {
+      } else if (outcome === 'slot_taken') {
         slotChanged = true;
         selectedSlot = undefined;
         let remaining = slots.filter(slot => slot.start_at !== selectedTime);
@@ -173,7 +182,11 @@ if (form && form.get('intent') !== 'check-times' && availability.kind === 'ready
         }
         slots = remaining;
         availability = { kind: 'ready', slots };
-      } else if (res.status >= 500 || res.ok) {
+      } else if (outcome === 'calendar_unavailable') {
+        selectedSlot = undefined;
+        slots = [];
+        availability = { kind: 'unavailable' };
+      } else if (outcome === 'unconfirmed') {
         unconfirmed = true;
       } else {
         errorMsg = data.error?.code === 'INVALID_REQUEST'
@@ -243,14 +256,25 @@ if (slotChanged && calendarTimezone) {
   </div>}
 
   {booked ? (
-    <section class="booking-confirmation">
+    <section class="booking-confirmation" data-pending={booked.pendingConfirmation ? 'true' : undefined}>
       <span class="booking-confirmation-mark" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
+        {booked.pendingConfirmation ? (
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" />
+            <path d="M8 4.75V8l2.25 1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        ) : (
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        )}
       </span>
-      <h1>Your call is booked</h1>
-      <p>{bookedTime}{hostName && ', with ' + hostName}. Booked for {draft.guest_email.trim()}. {sample && 'This is a sample confirmation.'}</p>
+      <h1>{booked.pendingConfirmation ? 'Your time is reserved' : 'Your call is booked'}</h1>
+      {booked.pendingConfirmation ? (
+        <p>{bookedTime}{hostName && ', with ' + hostName}. Reserved for {draft.guest_email.trim()}. Your calendar invite and confirmation email are being finalized.</p>
+      ) : (
+        <p>{bookedTime}{hostName && ', with ' + hostName}. Booked for {draft.guest_email.trim()}. {sample && 'This is a sample confirmation.'}</p>
+      )}
       <div class="booking-confirmation-actions">
         {booked.calendarLink && <a class="btn btn-sm" href={booked.calendarLink} target="_blank" rel="noreferrer">Open calendar link</a>}
         {booked.meetingLink && booked.meetingLink !== booked.calendarLink && <a class:list={['btn', 'btn-sm', { 'btn-secondary': Boolean(booked.calendarLink) }]} href={booked.meetingLink} target="_blank" rel="noreferrer">Open meeting link</a>}
@@ -260,6 +284,7 @@ if (slotChanged && calendarTimezone) {
         <dt>Host</dt><dd>{hostName || 'Not known'}</dd>
         <dt>Length</dt><dd>{booked.slot.duration_minutes > 0 ? booked.slot.duration_minutes + ' minutes' : 'Not known'}</dd>
         <dt>Where</dt><dd>Video call</dd>
+        {booked.pendingConfirmation && <><dt>Status</dt><dd>Confirmation pending</dd></>}
       </dl>
     </section>
   ) : availability.kind === 'expired' ? (
@@ -362,7 +387,10 @@ if (slotChanged && calendarTimezone) {
     const form = document.querySelector<HTMLFormElement>('.booking-form');
     const step = document.createElement('span');
     step.className = 'booking-step-label';
-    step.textContent = document.querySelector('.booking-confirmation') ? 'Booked' : 'Book a call';
+    const confirmation = document.querySelector('.booking-confirmation');
+    step.textContent = confirmation
+      ? (confirmation.hasAttribute('data-pending') ? 'Reserved' : 'Booked')
+      : 'Book a call';
     document.querySelector('.portal-topbar-inner')?.append(step);
     const times = form?.querySelector('.booking-times');
     const chosen = document.getElementById('chosen-time');

@@ -1,0 +1,103 @@
+# Known limitations, upgrade policy, and standalone operation
+
+This document lists concrete limitations in Archway CRM `v2.7.0`, defines the database upgrade and schema compatibility policy, and explains how to run Archway CRM independently of other Archway services.
+
+## Known limitations (v2.7.0)
+
+### Quote PDF character repertoire (Latin/WinAnsi boundary)
+
+`packages/contracts/src/quote-pdf.ts` renders zero-dependency multi-page Latin/WinAnsi `%PDF-1.4` quote downloads without embedded CJK, Arabic, or Cyrillic TrueType fonts. Characters outside the WinAnsi Latin repertoire are replaced with `?` during PDF rendering, and `GET /v1/public/quotes/:token/pdf` emits `X-Quote-PDF-Charset: winansi` and `X-Quote-PDF-Unsupported-Glyphs: <count>` on every response (`0` for WinAnsi Latin text, or `> 0` when unsupported glyphs occur) so clients and operators can detect substitutions. The Astro 5 HTML Buyer Deal Room (`/q/[token]`) renders full UTF-8 text without substitution and remains the complete international view until embedded non-Latin TrueType PDF fonts ship.
+
+### Non-idempotent transport delivery confirmation (AWS SES)
+
+Transactional mail transports declare `supportsProviderIdempotency` (`packages/mail/src/index.ts`). Resend supports provider-side idempotency keys (`true`), while AWS SES (and any non-idempotent transport where `supportsProviderIdempotency` is `false`) does not (`false`). `CRM_MAIL_PROVIDER` accepts `resend`, `ses`, `sandbox`, or `shadow_sink` (SMTP is Lane 1 rep mailbox transport rather than a `CRM_MAIL_PROVIDER` option).
+
+For non-idempotent transports across both `crm_buyer_effect_outbox` and initial quote proposals (`deliverQuoteProposalEmail`), the dispatcher records a pre-send `mail_attempt_started` marker and fails closed on ambiguous or dropped responses rather than auto-retrying and risking duplicate customer emails. Buyer outbox entries move to `dead_letter` with `DELIVERY_UNCERTAIN`, and initial quote proposals transition to `delivery_status = 'delivery_uncertain'` while blocking blind retries with `409 QUOTE_DELIVERY_UNCERTAIN`. Operators inspect provider logs and reconcile on `/governance` via admin-only `POST /v1/ops/delivery-health/buyer-outbox/:effectKey/confirm-sent`, `POST /v1/ops/delivery-health/quotes/:quoteId/confirm-sent`, or `POST /v1/ops/delivery-health/quotes/:quoteId/release-for-retry` (only after proving the provider never accepted the message).
+
+### Bounded CSV exports and migration payload sizes
+
+- **Filtered CSV export (`POST /v1/objects/:slug/export.csv`).** Capped at `50,000` rows (`MAX_EXPORT_ROWS_CAP`) or `25 MiB` (`MAX_EXPORT_BYTES`) per request (`apps/api/src/routes-export.ts`). The API buffers page chunks in memory before sending the response so `X-Export-Row-Count`, `X-Export-Truncated`, `X-Export-Limit-Rows`, and `X-Export-Limit-Bytes` headers are exact. Asynchronous background CSV export jobs are not implemented yet.
+- **Incumbent CSV migration (`POST /v1/import/migrate`).** Capped at `4 MiB` of combined UTF-8 CSV text (`MAX_MIGRATION_CSV_BYTES`) inside a `5 MiB` HTTP request body limit (`LARGE_CSV_BODY_LIMIT_BYTES` in `packages/contracts/src/index.ts`). Split larger migrations into batches of companies, contacts, and deals.
+- **Analytics snapshot export (`GET /v1/analytics/snapshots/export.ndjson`).** Uses keyset cursor pagination up to `50,000` rows per page (`MAX_SNAPSHOT_EXPORT_LIMIT`) with explicit `X-Export-Next-Cursor` headers.
+
+### REST idempotency receipt buffer cap and retry key requirement
+
+Authenticated REST mutations with an `Idempotency-Key` header persist receipts in `crm_rest_idempotency_keys` (`packages/db/src/idempotency.ts`, `apps/api/src/idempotency-reconcile.ts`, `apps/api/src/app.ts`) with a 15-minute TTL (`DEFAULT_REST_IDEMPOTENCY_TTL_MS`), 20-second active lease heartbeats (`DEFAULT_REST_IDEMPOTENCY_HEARTBEAT_MS`), and 60-second stale in-progress reclaim (`DEFAULT_REST_IDEMPOTENCY_STALE_IN_PROGRESS_MS`). Response capture buffers up to `512 KiB` (`MAX_IDEMPOTENCY_RESPONSE_BYTES = 512 * 1024`) from a cloned stream. Responses above `512 KiB` prevent duplicate execution on replay, and store a compact receipt that omits the original body with `x-idempotency-body-omitted: true`.
+
+First-party composers (`Record360View` and `InboxWorkspace`) generate and retain a stable client `Idempotency-Key` across retries (`apps/app/src/lib/composer-idempotency.ts`). On quote issue, `compose-email`, public booking, and chunked CSV import, stale-claim reconciliation inspects committed records (`rest_idempotency_key` columns from migration `0036` and `crm_outbound_mail_intents`) before reclaiming an interrupted claim, and quote issue and public booking complete receipts inside the business transaction where practical. External API callers must also preserve the original `Idempotency-Key` across retries. If an ambiguous or unconfirmed write cannot be reconciled, the row enters non-reclaimable `receipt_uncertain` (excluded from stale reclaim and TTL sweeps) and retries fail closed with `409 IDEMPOTENCY_RECEIPT_UNCERTAIN` until the caller inspects the target resource.
+
+### Ask SSE delivery behavior
+
+`POST /v1/agent/ask/stream` (`streamAskV24Events` in `packages/workers/src/ask-v24-engine.ts`) runs the tool calls and builds the answer before streaming `status`, `tool_call`, `delta`, `artifact`, `schema_proposal`, `pipeline_proposal`, `proposal`, and `done` events over `text/event-stream`. It delivers generated answers and tool traces over SSE rather than streaming incremental provider tokens during model generation.
+
+### Gmail initial sync depth
+
+When you connect a Gmail mailbox, initial bootstrap (`GmailWorkspaceAdapter` in `packages/mail/src/lane1.ts`) fetches up to `50` recent messages before transitioning to incremental `historyId` synchronization and multi-tick bounded `nextPageToken` reconciliation. Full historical mailbox archive backfill is not implemented.
+
+### Multi-value contact fields
+
+Contact suppression, inbound reply resolution, and lookup index primary, secondary, and historical email addresses in `crm_contact_email_identities` alongside `crm_people.emails_json`, extract multi-column and multi-value CSV email fields across both the generic browser CSV wizard and incumbent migrations, and scan legacy `custom_fields` email keys inside SQL suppression checks. Native multi-value UI columns and indexed secondary company domains are not implemented yet.
+
+### Apollo credit estimation, confidence gating, and phone reveals
+
+- `POST /v1/enrichment/apollo/search` estimates required enrichment credits (`credits_estimated_to_enrich` in `apps/api/src/routes-gtm-compat.ts`) at `1` credit per contact needing enrichment. Actual credit consumption depends on your Apollo plan and which fields Apollo reveals.
+- Low-confidence, conflicting, probable, or identity-less bulk Apollo responses never overwrite existing contact records automatically (`packages/workers/src/enrichment-providers.ts`).
+- Apollo phone number reveals (`reveal_phone_number: true`) are unsupported and fail closed with `422 APOLLO_PHONE_REVEAL_UNSUPPORTED` because asynchronous webhook callback handling (`webhook_url`) is not wired.
+- Archway CRM does not include a bundled prospect contact database or phone dialer. You supply your own `env:CRM_ENRICH_APOLLO_KEY` credential.
+
+### Migration gaps and manual rollback
+
+- Bulk CSV migration does not yet automate historical notes, timeline activities, historical meetings, Attio list-entry custom attributes, or active sequence enrollments. See [COMPATIBILITY.md](COMPATIBILITY.md) for the four-type compatibility summary and full evidence-tagged feature table.
+- Automated batch reversal is not implemented. Every imported record logs an audit event containing `import_batch_id`, and rolling back a production import requires restoring a pre-migration PostgreSQL backup taken with [deploy/single-host/backup.sh](../deploy/single-host/backup.sh).
+
+### OpenAPI runtime response validation coverage
+
+OpenAPI 3.1 (`/v1/openapi.json`) documents `313` paths, `376` total operations (`370` `/v1` operations), and `408` component schemas (`45,797` bytes hosted and `45,775` bytes local gzipped, backed by [RELEASE-EVIDENCE.json](RELEASE-EVIDENCE.json)), verified across three distinct tiers:
+
+1. **Route coverage and path-parameter name parity across all `370` `/v1` operations (`313` paths).** `apps/api/test/rest-idempotency-and-openapi-live-pg.test.mjs` verifies every registered `/v1` route and path-parameter name against live Hono `app.routes`, along with typed JSON request bodies.
+2. **Bidirectional runtime query and path parameter spying and live contract checks.** `apps/api/test/openapi-parameter-parity.test.mjs` runs bidirectional runtime query and path parameter spying across `32` probed operations (`31` paths, including pipeline and stage deletion) and verifies `11` Zod component schemas. `apps/api/test/mcp-cursor-and-openapi-contract-live-pg.test.mjs` adds live PostgreSQL 18 contract checks on pipeline and stage CRUD and delete plus `18` routes.
+3. **Strict multi-key top-level response schemas, raw documents, and live validation.** Out of `354` `/v1` operations returning JSON 2xx responses, `254` require at least two top-level response keys (covering record CRUD, query and pagination, relationships, import reconciliation and chunk manifests, pipelines and forecasts, quotes and delivery health, mailboxes and cadences, agent approvals, and `ErrorEnvelope` responses), validated by `apps/api/test/openapi-strict-response-contracts.test.mjs` and live PostgreSQL 18 tests including Journeys 52 and 56 (including nullable `GET /v1/analytics/web-funnel` for scoped reps and raw-document schemas on `/v1/openapi.json`, `/v1/agent-card.json`, `/.well-known/agent-card.json`, and `/v1/extensions/manifest`). One JSON-RPC route (`POST /v1/mcp`) uses `McpRpcResponse`, while `99` secondary `/v1` JSON operations (including `3` using `OkEnvelope`) still require only `ok` at the top level and are not all runtime-validated yet.
+
+### Live third-party provider verification gate
+
+Automated CI tests run against real PostgreSQL 18, real loopback HTTP, and real headless Chromium (`playwright-core`) with deterministic local provider adapters. End-to-end verification against real operator-held Google (Gmail and Google Calendar), Microsoft 365 (Graph Mail and Calendar), Apollo, Slack, Resend, and AWS SES accounts remains an open pre-deployment gate tracked in [OSS-RELEASE-CHECKLIST.md](OSS-RELEASE-CHECKLIST.md).
+
+### Native non-Rosetta `x86_64` Linux host verification gate
+
+`deploy/docker-compose.prod.yml` passed production builds, empty installs (`CRM_SEED_DEMO_RECORDS=0`, `5` of `5` healthy containers), `pg_dump` (`321,516` bytes), `psql` restore (`CRM_RESTORE_READY`, `103` `FORCE RLS` tables, `104` public tables, `38` migrations, exact 38-file digest `9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b`), and `crm_app` runtime privilege smoke on `2027-01-01` at commit `7cf01de` on native `linux/arm64` and Rosetta 2 OCI `linux/amd64` (verified ELF `0x003e` `EM_X86_64` on all `5` containers). Native non-Rosetta `x86_64` Linux host verification remains an open operator gate in [OSS-RELEASE-CHECKLIST.md](OSS-RELEASE-CHECKLIST.md).
+
+### Benchmark scale boundaries
+
+Published measurements in [BENCHMARKS.md](BENCHMARKS.md) test single-host workspaces up to `5,000` companies, `2,000` people, `600` deals, and `15` activities with warm PostgreSQL buffers. `GET /v1/pipelines/board` returns the full board payload without per-stage pagination and gets slower as open deal counts grow. Workloads at `25,000` contacts, `5,000` deals, and `500,000+` activities (and `50,000` companies / `1,000,000` activities) have not been benchmarked yet.
+
+### Large core source files
+
+Core route, proxy, and repository modules (`apps/api/src/app.ts` at `14,050` lines, `packages/db/src/repository.ts` at `7,786` lines, `apps/app/src/app/api/crm/[...path]/route.ts` at `4,265` lines, and `packages/db/src/phase4.ts` at `4,184` lines) remain large. Waves 6 through 9 extracted canonical deal stages and forecast resets, multi-column email suppressions, canonical minor-unit money, authoritative quote pricing and SaaS billing intervals (`packages/contracts/src/quote-pricing.ts`), quote portal lifecycle states, composer idempotency keys, cadence proposal decisions, typed Ask proposal execution (`apps/api/src/proposal-executor.ts`), and REST idempotency reconciliation into focused modules documented in [ARCHITECTURE.md](ARCHITECTURE.md), and further modularization of legacy routes remains ongoing contributor work.
+
+## Upgrade and schema compatibility policy
+
+Archway CRM maintains strict forward-only schema integrity in PostgreSQL 18:
+
+1. **Forward-only numbered SQL migrations (`0001` through `0038`).** Every schema change lands as a new contiguous file under `sql/NNNN_<name>.sql`. Historical migrations listed in [sql/frozen-migrations.json](../sql/frozen-migrations.json) are immutable. `applyCrmMigrations()` verifies recorded SHA-256 checksums in `public.crm_schema_migrations` under a PostgreSQL session advisory lock and refuses to run if any historical file changed, disappeared, or appeared out of order.
+2. **Backup and restore verification before every upgrade.** Stop `crm-worker` and automated outbound senders, capture a logical backup with [deploy/single-host/backup.sh](../deploy/single-host/backup.sh), apply migrations with `archway-crm migrate`, and verify restored copies with [deploy/single-host/verify-restore.sql](../deploy/single-host/verify-restore.sql) (`CRM_RESTORE_READY`) and the exact 38-file migration manifest digest `9e16af7a4d8767a685488ec0b24419442a23d5ddbddc79b8e1c8cacc96902a2b` in [deploy/DEPLOY.md](../deploy/DEPLOY.md#verify-migration-history-before-promotion).
+3. **No automated down-migrations.** Rolling back a schema release requires restoring the pre-upgrade PostgreSQL backup and pinning `crm-api`, `crm-worker`, `crm-app`, and `crm-portals` to the matching container tag.
+4. **Semantic versioning policy.** Patch releases (`2.7.x`) ship bug fixes and backward-compatible additive changes. Minor releases (`2.x.0`) may add forward-only SQL migrations, optional fields, and new MCP tools while preserving documented `/v1` contracts. Breaking API, auth, or default-behavior changes are documented with explicit upgrade and rollback instructions in [CHANGELOG.md](../CHANGELOG.md).
+
+## Running Archway CRM independently
+
+Archway CRM runs its entire core CRM stack on **PostgreSQL 18 alone**, with zero dependency on other Archway services (`archway-flows`, `archway-connections`, `archway-campaigns`, `archway-helpdesk`, `archway-console`, or an external Action Ledger).
+
+Every standalone component works out of the box after `./deploy/single-host/up.sh`:
+
+- **Control plane API (`apps/api`, port `4201`).** Serves the REST `/v1` API, OpenAPI 3.1 explorer (`/v1/docs`), Rust/WASM query compiler (`crates/crm-kernel`), standalone email and password sign-in (`crm_local_users`), single-use local PostgreSQL approval warrants (`PostgresLocalActionLedger` in `crm_local_warrants`), and the 94-tool MCP `2025-06-18` server (`/v1/mcp`). It also runs 5-second outbox recovery timers (`crm_buyer_effect_outbox`, plus `crm_connections_outbox` when `ARCHWAY_CONNECTIONS_URL` is configured outside shadow mode) and on-demand semantic embedding reindexing (`POST /v1/search/embeddings/reindex`).
+- **Background worker (`packages/workers`).** Polls PostgreSQL directly for mailbox sync sweeps, cadence ticks, webhook retries, rotting deal escalations, expired snoozed inbox thread reopening, queued playbook drains, and auto-capture scans. No Redis, Kafka, or Temporal service is required.
+- **Operator web app (`apps/app`, port `3020`).** Runs the Next.js 16 workspace (`/sign-in`, `/today`, `/pipeline`, `/inbox`, `/directory/[slug]`, `/records/[slug]/[id]`, `/ask`, `/reports`, `/catalog`, and `/governance`).
+- **Buyer portals (`apps/portals`, port `4321`).** Runs Astro 5 public quote rooms (`/q/[token]`), lead forms (`/apply/[token]`), booking pages (`/book/[token]`), and pricing estimators (`/estimate/[token]`).
+- **Clients and SDKs.** `packages/cli` (`archway-crm` and `mcp-stdio`), `packages/sdk` (`@archwayai/crm-sdk`), `packages/sdk-python` (`archway-crm`), and `apps/extension` (Manifest V3 Chromium Clipper) talk directly to `apps/api`.
+
+Optional external integrations stay inactive unless you explicitly configure them:
+
+- Leave `ARCHWAY_CONSOLE_*` unset to use standalone local authentication at `/sign-in`.
+- Leave `ARCHWAY_ACTION_LEDGER_URL` unset to use standalone local PostgreSQL warrants at `/governance?warrant=<actionId>` and `/governance?proposal=<id>`.
+- Leave `ARCHWAY_CONNECTIONS_URL` unset to disable outbound event delivery to `archway-connections`.
+- Omit `--profile temporal` in Docker Compose to run without Temporal.

@@ -1,3 +1,5 @@
+import { minorUnitsToMajorString, parseCanonicalMoney } from '@archwayai/crm-contracts';
+
 export type InlineEditableObject = 'deal' | 'company' | 'person';
 
 /** Standard-object cells the directory edits in place through `parseInlineFieldValue`. */
@@ -31,7 +33,6 @@ export type InlineParseResult =
   | { ok: false; error: string };
 
 const CUSTOM_PREFIX = 'custom:';
-const MONEY_RE = /^\p{Sc}?\s*(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d{1,2}))?$/u;
 
 const REQUIRED_TEXT_FIELDS: Record<string, string> = {
   stage_slug: 'Stage',
@@ -68,12 +69,40 @@ function readCsvValue(slug: string, row: Record<string, unknown>, key: string): 
   return row[key] ?? values[key];
 }
 
-function formatCsvValue(value: unknown, column: DirectoryCsvColumn): string {
+function isMinorUnitHeader(label: string): boolean {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .endsWith('_cents');
+}
+
+function formatExactIntegerMinorUnits(raw: bigint, minorUnit: boolean, currency?: string | null): string {
+  if (minorUnit) return raw.toString();
+  return minorUnitsToMajorString(raw, currency);
+}
+
+function formatCsvValue(value: unknown, column: DirectoryCsvColumn, currency?: string | null): string {
   if (value === null || value === undefined || value === '') return '';
   if (column.money || column.key.endsWith('_cents')) {
+    const headerLabel = column.label ?? humanizeKey(column.key);
+    const minorUnit = isMinorUnitHeader(headerLabel);
+    if (typeof value === 'bigint') {
+      return formatExactIntegerMinorUnits(value, minorUnit, currency);
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      // Preserve arbitrary-precision Postgres bigint integer strings verbatim without IEEE-754 Number precision loss.
+      if (/^-?\d+$/.test(trimmed)) {
+        return formatExactIntegerMinorUnits(BigInt(trimmed), minorUnit, currency);
+      }
+    }
     const cents = Number(value);
     // An unreadable amount is exported as stored, so the file never shows NaN or a made-up zero.
-    if (Number.isFinite(cents)) return (cents / 100).toFixed(2);
+    if (Number.isFinite(cents)) {
+      return minorUnit ? String(Math.trunc(cents)) : minorUnitsToMajorString(cents, currency);
+    }
   }
   // Numbers cannot carry a formula, and quoting a negative one would turn it into text.
   if (typeof value === 'number') return String(value);
@@ -91,24 +120,35 @@ export function buildFilteredDirectoryCsv(
 ): string {
   const lines = [
     columns.map((column) => quoteCsvCell(neutralizeCsvFormula(column.label ?? humanizeKey(column.key)))),
-    ...rows.map((row) =>
-      columns.map((column) => quoteCsvCell(formatCsvValue(readCsvValue(slug, row, column.key), column))),
-    ),
+    ...rows.map((row) => {
+      const rowCurrency =
+        typeof row.currency === 'string' && row.currency.trim() ? row.currency.trim() : undefined;
+      return columns.map((column) =>
+        quoteCsvCell(formatCsvValue(readCsvValue(slug, row, column.key), column, rowCurrency)),
+      );
+    }),
   ];
   return `${options.bom ? '\uFEFF' : ''}${lines.map((cells) => cells.join(',')).join('\r\n')}`;
 }
 
 export type MoneyParseResult = { ok: true; cents: number } | { ok: false; error: string };
 
-export function parseMoneyToCents(rawInput: string): MoneyParseResult {
+export function parseMoneyToCents(rawInput: string, currency?: string): MoneyParseResult {
   const raw = rawInput.trim();
   if (!raw) return { ok: false, error: 'Enter an amount.' };
-  if (/^\p{Sc}?\s*-|^\(.*\)$/u.test(raw)) return { ok: false, error: 'Amount cannot be negative.' };
-  const match = MONEY_RE.exec(raw);
-  if (!match) return { ok: false, error: `"${raw}" is not a valid amount. Use a format like 48000 or $48,000.50.` };
-  const cents = Number(match[1]!.replace(/,/g, '')) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
-  if (!Number.isSafeInteger(cents)) return { ok: false, error: 'Amount is too large.' };
-  return { ok: true, cents };
+  if (/^\p{Sc}?\s*-|^-\s*\p{Sc}|^\(.*\)$/u.test(raw)) return { ok: false, error: 'Amount cannot be negative.' };
+  const parsed = parseCanonicalMoney({
+    rawAmount: raw,
+    rawCurrency: currency,
+    numberFormat: 'us',
+  });
+  if (!parsed.ok || parsed.minorUnits === undefined) {
+    return {
+      ok: false,
+      error: parsed.error ?? `"${raw}" is not a valid amount. Use a format like 48000 or $48,000.50.`,
+    };
+  }
+  return { ok: true, cents: parsed.minorUnits };
 }
 
 function isCalendarDate(value: string): boolean {
@@ -119,10 +159,10 @@ function isCalendarDate(value: string): boolean {
 }
 
 /** Turns what the user typed into a record PATCH body, or explains why it cannot be saved. */
-export function parseInlineFieldValue(fieldKey: string, rawInput: string): InlineParseResult {
+export function parseInlineFieldValue(fieldKey: string, rawInput: string, currency?: string): InlineParseResult {
   const value = rawInput.trim();
   if (fieldKey === 'amount_cents' || fieldKey === 'arr_cents') {
-    const money = parseMoneyToCents(value);
+    const money = parseMoneyToCents(value, currency);
     return money.ok ? { ok: true, patch: { [fieldKey]: money.cents } } : money;
   }
   if (fieldKey === 'close_date') {

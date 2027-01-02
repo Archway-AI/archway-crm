@@ -16,6 +16,9 @@
     "typecheck": "tsc -b",
     "test": "tsc -b && node --test test/*.test.mjs"
   },
+  "dependencies": {
+    "@archwayai/crm-contracts": "workspace:*"
+  },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "typescript": "^5.8.0"

@@ -5,13 +5,17 @@ import {
   computeCpqQuotePricing,
   convertCurrencyCents,
   fiscalQuarterRange,
+  forecastOutcome,
   verifySignedWebhookSignature,
 } from '../dist/revenue.js';
 
-test('convertCurrencyCents performs exact BigInt FX conversion with direct and inverse rates', () => {
+test('convertCurrencyCents performs exact BigInt FX conversion with direct, inverse, and cross-exponent rates', () => {
   const fx = new Map([
     ['EUR->USD', 1_085_000],
     ['GBP->USD', 1_270_000],
+    ['JPY->USD', 6_700],
+    ['KWD->USD', 3_250_000],
+    ['USD->KRW', 1_350_000_000],
   ]);
 
   assert.deepEqual(convertCurrencyCents(10_000, 'USD', 'USD', fx), {
@@ -25,8 +29,37 @@ test('convertCurrencyCents performs exact BigInt FX conversion with direct and i
   const inv = convertCurrencyCents(108_50, 'USD', 'EUR', fx);
   assert.deepEqual(inv, { ok: true, convertedCents: 100_00 });
 
-  const missing = convertCurrencyCents(50_00, 'JPY', 'USD', fx);
-  assert.deepEqual(missing, { ok: false, missingPair: 'JPY->USD' });
+  // JPY (0 dec) -> USD (2 dec): 10,000 JPY * 0.0067 = $67.00 = 6,700 cents (NEVER 67 cents!)
+  assert.deepEqual(convertCurrencyCents(10_000, 'JPY', 'USD', fx), {
+    ok: true,
+    convertedCents: 6_700,
+  });
+  // USD (2 dec) -> JPY (0 dec) via inverse of JPY->USD (0.0067): $67.00 -> 10,000 JPY
+  assert.deepEqual(convertCurrencyCents(6_700, 'USD', 'JPY', fx), {
+    ok: true,
+    convertedCents: 10_000,
+  });
+  // KWD (3 dec) -> USD (2 dec): 1.250 KWD (1,250 fils) * 3.25 = $4.0625 -> 406 cents
+  assert.deepEqual(convertCurrencyCents(1_250, 'KWD', 'USD', fx), {
+    ok: true,
+    convertedCents: 406,
+  });
+  // KRW (0 dec) -> USD (2 dec) via inverse USD->KRW = 1350: 135,000 KRW -> $100.00 = 10,000 cents
+  assert.deepEqual(convertCurrencyCents(135_000, 'KRW', 'USD', fx), {
+    ok: true,
+    convertedCents: 10_000,
+  });
+
+  const missing = convertCurrencyCents(50_00, 'CAD', 'USD', fx);
+  assert.deepEqual(missing, { ok: false, missingPair: 'CAD->USD' });
+});
+
+test('forecastOutcome counts won revenue ONLY from status=won, never open deals with stale closed forecast_category', () => {
+  assert.equal(forecastOutcome({ status: 'won', forecast_category: 'closed' }), 'won');
+  assert.equal(forecastOutcome({ status: 'won', forecast_category: 'pipeline' }), 'won');
+  assert.equal(forecastOutcome({ status: 'lost', forecast_category: 'closed' }), 'lost');
+  assert.equal(forecastOutcome({ status: 'open', forecast_category: 'closed' }), 'open');
+  assert.equal(forecastOutcome({ status: 'open', forecast_category: 'pipeline' }), 'open');
 });
 
 test('computeCpqQuotePricing combines price book overrides, volume tiers, extra discounts, and FX', () => {

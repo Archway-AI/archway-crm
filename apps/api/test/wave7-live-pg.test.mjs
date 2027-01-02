@@ -6,6 +6,7 @@ import {
   applyCrmMigrations,
   createCrmPool,
   CrmRepository,
+  withOrgWriteQuery,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
@@ -376,6 +377,25 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.ok(forecastRes.forecast.totals.commit_cents >= 5_000_000);
 
     // Forecast ?pipeline=<slug> filters crm_deals to that pipeline and rejects invalid slugs
+    const partnerPipRes = await app
+      .fetch(
+        new Request('http://local/v1/pipelines', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            slug: 'partner_channel',
+            name: 'Partner Channel',
+            stages: [
+              { slug: 'proposal', name: 'Proposal', stage_category: 'open', probability_bps: 7000 },
+              { slug: 'closed_won', name: 'Closed Won', stage_category: 'won', probability_bps: 10000 },
+              { slug: 'closed_lost', name: 'Closed Lost', stage_category: 'lost', probability_bps: 0 },
+            ],
+          }),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(partnerPipRes.ok, true);
+
     const secondDeal = await app
       .fetch(
         new Request('http://local/v1/objects/deal/records', {
@@ -481,6 +501,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(room.documents.length, 1);
     assert.equal(room.documents[0].title, 'Archway W-9 2026');
 
+    await withOrgWriteQuery(appPool, ORG_A, `UPDATE public.crm_quotes SET status = 'sent' WHERE id = $1`, [quote.quote.id]);
     await app.fetch(
       new Request(`http://local/v1/public/quotes/${qPortal.token}/accept`, {
         method: 'POST',

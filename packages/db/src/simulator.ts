@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { normalizeEmail } from '@archwayai/crm-contracts';
 import {
   initKernel,
   type GateViolation,
@@ -7,6 +8,7 @@ import {
 import { withOrgRead, withOrgReadQuery } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { getCachedObjectMeta, loadObjectMeta } from './schema-meta.js';
+import { checkEmailSuppressionTx } from './suppressions.js';
 
 export interface LedgerDryRunVerdict {
   verdict: 'auto_approve' | 'require_approval' | 'deny';
@@ -253,41 +255,46 @@ export async function simulateCrmAction(
 
   if (input.kind === 'quote_issue') {
     const overrideRecipient = (input.recipient_email ?? '').trim().toLowerCase() || null;
-    const qSimRes = await withOrgReadQuery<{
-      payload: {
-        quote: Record<string, unknown> | null;
-        deal: Record<string, unknown> | null;
-        person: Record<string, unknown> | null;
-      };
-    }>(
-      pool,
-      ctx.orgId,
-      `WITH q AS (
-         SELECT * FROM public.crm_quotes WHERE id = $1 LIMIT 1
-       ),
-       eff AS (
-         SELECT NULLIF(lower(btrim(COALESCE($2::text, (SELECT recipient_email FROM q LIMIT 1), ''))), '') AS recipient
-       )
-       SELECT jsonb_build_object(
-         'quote', (SELECT row_to_json(q) FROM q LIMIT 1),
-         'deal', (
-           SELECT row_to_json(d) FROM (
-             SELECT * FROM public.crm_deals WHERE id = (SELECT deal_id FROM q LIMIT 1) LIMIT 1
-           ) d
+    const { payload: qp, suppression } = await withOrgRead(pool, ctx.orgId, async (client) => {
+      const qSimRes = await client.query<{
+        payload: {
+          quote: Record<string, unknown> | null;
+          deal: Record<string, unknown> | null;
+          person: Record<string, unknown> | null;
+        };
+      }>(
+        `WITH q AS (
+           SELECT * FROM public.crm_quotes WHERE id = $1 LIMIT 1
          ),
-         'person', (
-           SELECT row_to_json(p) FROM (
-             SELECT id, primary_email_norm, consent_state
-             FROM public.crm_people
-             WHERE primary_email_norm = (SELECT recipient FROM eff LIMIT 1)
-               AND archived_at IS NULL
-             LIMIT 1
-           ) p
+         eff AS (
+           SELECT NULLIF(lower(btrim(COALESCE($2::text, (SELECT recipient_email FROM q LIMIT 1), ''))), '') AS recipient
          )
-       ) AS payload`,
-      [input.quote_id, overrideRecipient],
-    );
-    const qp = qSimRes.rows[0]?.payload;
+         SELECT jsonb_build_object(
+           'quote', (SELECT row_to_json(q) FROM q LIMIT 1),
+           'deal', (
+             SELECT row_to_json(d) FROM (
+               SELECT * FROM public.crm_deals WHERE id = (SELECT deal_id FROM q LIMIT 1) LIMIT 1
+             ) d
+           ),
+           'person', (
+             SELECT row_to_json(p) FROM (
+               SELECT id, primary_email_norm, consent_state
+               FROM public.crm_people
+               WHERE primary_email_norm = (SELECT recipient FROM eff LIMIT 1)
+                 AND archived_at IS NULL
+               LIMIT 1
+             ) p
+           )
+         ) AS payload`,
+        [input.quote_id, overrideRecipient],
+      );
+      const payload = qSimRes.rows[0]?.payload;
+      const effRecipient = normalizeEmail(
+        overrideRecipient ?? (payload?.quote?.recipient_email ? String(payload.quote.recipient_email) : null),
+      );
+      const sup = effRecipient ? await checkEmailSuppressionTx(client, effRecipient) : null;
+      return { payload, suppression: sup };
+    });
     const quote = qp?.quote ?? null;
     if (!quote) {
       throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quote_id}' not found`);
@@ -310,11 +317,11 @@ export async function simulateCrmAction(
         message: 'recipient_email is required to issue a quote via Lane 2 mail',
       });
     }
-    if (data.person && String(data.person.consent_state) === 'withdrawn') {
+    if ((data.person && String(data.person.consent_state) === 'withdrawn') || suppression?.suppressed) {
       violations.push({
         code: 'consent_withdrawn',
         field: 'recipient_email',
-        message: `Recipient '${data.recipient}' has withdrawn consent; outbound send is blocked`,
+        message: `Recipient '${data.recipient}' has withdrawn consent or is durably suppressed; outbound send is blocked`,
       });
     }
     const qStatus = String(data.quote.status ?? 'draft');

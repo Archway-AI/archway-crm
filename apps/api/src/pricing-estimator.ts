@@ -1,6 +1,12 @@
-import type { PricingEstimatorPackage } from '@archwayai/crm-contracts';
+import type { BillingFrequency, PricingEstimatorPackage, QuotePricingLineInput } from '@archwayai/crm-contracts';
 
-import { SAAS_PRICING_PACKAGES, AGENCY_RETAINER_PACKAGES, annualDiscount } from '@archwayai/crm-contracts';
+import {
+  AGENCY_RETAINER_PACKAGES,
+  annualDiscount,
+  calculateQuotePricing,
+  QuotePricingError,
+  SAAS_PRICING_PACKAGES,
+} from '@archwayai/crm-contracts';
 export { SAAS_PRICING_PACKAGES, AGENCY_RETAINER_PACKAGES };
 
 export interface ComputedEstimatorLineItem {
@@ -9,16 +15,23 @@ export interface ComputedEstimatorLineItem {
   quantity: number;
   unit_price_cents: number;
   discount_bps: number;
-  billing_interval: 'one_time' | 'monthly' | 'annual';
+  billing_interval: BillingFrequency;
+  billing_frequency: BillingFrequency;
   line_total_cents: number;
 }
 
 export interface ComputedEstimatorResult {
+  currency: string;
   billing_cycle: 'monthly' | 'annual';
   annual_discount_pct: number;
   monthly_recurring_cents: number;
   annual_recurring_cents: number;
+  annualized_recurring_cents: number;
   one_time_cents: number;
+  one_time_total_cents: number;
+  initial_due_cents: number;
+  contract_term_months: number | null;
+  total_contract_value_cents: number;
   quote_total_cents: number;
   line_items: ComputedEstimatorLineItem[];
 }
@@ -58,86 +71,122 @@ export function computeEstimatorTotals(
   selections: ReadonlyArray<{ package_id: string; quantity: number }>,
   billingCycle: 'monthly' | 'annual',
   annualDiscountPct = 15,
+  opts: { currency?: string } = {},
 ): ComputedEstimatorResult {
   const pkgMap = new Map(packages.map((p) => [p.id, p]));
   const safeDiscountPct = annualDiscount(annualDiscountPct);
   const discountBps = billingCycle === 'annual' ? safeDiscountPct * 100 : 0;
+  const targetCurrency = opts.currency?.trim().toUpperCase() || 'USD';
 
-  let monthlyRecurringCents = 0;
-  let annualRecurringCents = 0;
-  let oneTimeCents = 0;
-  const lineItems: ComputedEstimatorLineItem[] = [];
+  const draftItems: QuotePricingLineInput[] = [];
 
   for (const sel of selections) {
     const pkg = pkgMap.get(sel.package_id);
     if (!pkg) continue;
     const qty = Math.max(1, Math.min(pkg.max_qty, Math.round(sel.quantity)));
+    const sku = pkg.id.toUpperCase().slice(0, 32);
 
     if (pkg.billing_interval === 'one_time') {
-      const total = qty * pkg.unit_price_cents;
-      oneTimeCents += total;
-      lineItems.push({
+      draftItems.push({
         name: pkg.name,
-        sku: pkg.id.toUpperCase().slice(0, 32),
+        sku,
         quantity: qty,
         unit_price_cents: pkg.unit_price_cents,
         discount_bps: 0,
         billing_interval: 'one_time',
-        line_total_cents: total,
+        billing_frequency: 'one_time',
       });
     } else if (pkg.billing_interval === 'annual') {
-      const total = qty * pkg.unit_price_cents;
-      annualRecurringCents += total;
-      monthlyRecurringCents += Math.round(total / 12);
-      lineItems.push({
-        name: pkg.name,
-        sku: pkg.id.toUpperCase().slice(0, 32),
-        quantity: qty,
-        unit_price_cents: pkg.unit_price_cents,
-        discount_bps: 0,
-        billing_interval: 'annual',
-        line_total_cents: total,
-      });
+      if (billingCycle === 'monthly') {
+        if (pkg.unit_price_cents % 12 !== 0) {
+          throw new QuotePricingError(
+            422,
+            'INCOMPATIBLE_BILLING_CYCLE',
+            `Package '${pkg.name}' is priced annually (${pkg.unit_price_cents} minor units/yr) and cannot be converted evenly to monthly billing. Select annual billing or configure a price divisible by 12.`,
+            {
+              package_id: pkg.id,
+              package_billing_interval: 'annual',
+              selected_billing_cycle: 'monthly',
+              unit_price_cents: pkg.unit_price_cents,
+            },
+          );
+        }
+        const monthlyUnit = pkg.unit_price_cents / 12;
+        draftItems.push({
+          name: `${pkg.name} (Monthly)`,
+          sku,
+          quantity: qty,
+          unit_price_cents: monthlyUnit,
+          discount_bps: 0,
+          billing_interval: 'monthly',
+          billing_frequency: 'monthly',
+        });
+      } else {
+        draftItems.push({
+          name: pkg.name,
+          sku,
+          quantity: qty,
+          unit_price_cents: pkg.unit_price_cents,
+          discount_bps: 0,
+          billing_interval: 'annual',
+          billing_frequency: 'annual',
+        });
+      }
     } else if (billingCycle === 'annual') {
       const annualUnit = pkg.unit_price_cents * 12;
-      const discountedTotal = Math.round(qty * annualUnit * ((10000 - discountBps) / 10000));
-      annualRecurringCents += discountedTotal;
-      monthlyRecurringCents += Math.round(discountedTotal / 12);
-      lineItems.push({
+      draftItems.push({
         name: `${pkg.name} (Annual)`,
-        sku: pkg.id.toUpperCase().slice(0, 32),
+        sku,
         quantity: qty,
         unit_price_cents: annualUnit,
         discount_bps: discountBps,
         billing_interval: 'annual',
-        line_total_cents: discountedTotal,
+        billing_frequency: 'annual',
       });
     } else {
-      const monthlyTotal = qty * pkg.unit_price_cents;
-      monthlyRecurringCents += monthlyTotal;
-      annualRecurringCents += monthlyTotal * 12;
-      lineItems.push({
+      draftItems.push({
         name: pkg.name,
-        sku: pkg.id.toUpperCase().slice(0, 32),
+        sku,
         quantity: qty,
         unit_price_cents: pkg.unit_price_cents,
         discount_bps: 0,
         billing_interval: 'monthly',
-        line_total_cents: monthlyTotal,
+        billing_frequency: 'monthly',
       });
     }
   }
 
-  const quoteTotalCents =
-    billingCycle === 'annual' ? annualRecurringCents + oneTimeCents : monthlyRecurringCents + oneTimeCents;
+  const priced = calculateQuotePricing({
+    targetCurrency,
+    items: draftItems,
+  });
+
+  const lineItems: ComputedEstimatorLineItem[] = priced.line_items.map((li) => ({
+    name: li.name,
+    sku: li.sku,
+    quantity: li.quantity,
+    unit_price_cents: li.unit_price_cents,
+    discount_bps: li.effective_discount_bps,
+    billing_interval: li.billing_interval,
+    billing_frequency: li.billing_frequency,
+    line_total_cents: li.line_total_cents,
+  }));
+
+  const annualizedRecurringCents = priced.annual_recurring_cents + priced.monthly_recurring_cents * 12;
 
   return {
+    currency: priced.currency,
     billing_cycle: billingCycle,
     annual_discount_pct: safeDiscountPct,
-    monthly_recurring_cents: monthlyRecurringCents,
-    annual_recurring_cents: annualRecurringCents,
-    one_time_cents: oneTimeCents,
-    quote_total_cents: quoteTotalCents,
+    monthly_recurring_cents: priced.monthly_recurring_cents,
+    annual_recurring_cents: priced.annual_recurring_cents,
+    annualized_recurring_cents: annualizedRecurringCents,
+    one_time_cents: priced.one_time_total_cents,
+    one_time_total_cents: priced.one_time_total_cents,
+    initial_due_cents: priced.initial_due_cents,
+    contract_term_months: priced.contract_term_months,
+    total_contract_value_cents: priced.total_contract_value_cents,
+    quote_total_cents: priced.total_cents,
     line_items: lineItems,
   };
 }

@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { formatCanonicalMoney } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, CrmRepository, type ActorContext } from './repository.js';
 
@@ -325,7 +326,9 @@ export function aggregateEstateSignals(rows: EstateSignalRows, now: Date = new D
       source: 'commerce',
       severity: 'info',
       headline: order.headline,
-      detail: order.currency ? `${order.currency} ${(order.cents / 100).toFixed(2)}` : 'Amount not recorded',
+      detail: order.currency
+        ? formatCanonicalMoney(order.cents, order.currency, { symbol: false, includeCode: true })
+        : 'Amount not recorded',
       occurred_at: toIso(order.occurredAt),
     });
   }

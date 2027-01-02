@@ -20,8 +20,8 @@ describe('@archwayai/crm-mail quote proposal email builder', () => {
     });
 
     assert.equal(rendered.subject, 'Quote v3: Northstar <Q2> Wholesale');
-    assert.match(rendered.text, /Quote v3 \(USD 2500\.00\)/);
-    assert.match(rendered.text, /- Roaster Tier & Support \(Qty 2\): USD 2000\.00/);
+    assert.match(rendered.text, /Quote v3 \(USD 2,500\.00\)/);
+    assert.match(rendered.text, /- Roaster Tier & Support \(Qty 2\): USD 2,000\.00/);
     assert.match(rendered.text, /- Onboarding Setup \(Qty 1\): USD 500\.00/);
     assert.match(rendered.text, /Review & Accept Quote: https:\/\/portals\.archway\.example\/q\/pt1\.org_a\.abc123\.sig/);
     assert.match(rendered.text, /Download PDF: https:\/\/api\.archway\.example\/v1\/public\/quotes\/pt1\.org_a\.abc123\.sig\/pdf/);
@@ -30,7 +30,7 @@ describe('@archwayai/crm-mail quote proposal email builder', () => {
     assert.match(rendered.html, /Roaster Tier &amp; Support/);
     assert.match(rendered.html, /href="https:\/\/portals\.archway\.example\/q\/pt1\.org_a\.abc123\.sig"/);
     assert.match(rendered.html, /href="https:\/\/api\.archway\.example\/v1\/public\/quotes\/pt1\.org_a\.abc123\.sig\/pdf"/);
-    assert.match(rendered.html, /USD 2500\.00/);
+    assert.match(rendered.html, /USD 2,500\.00/);
   });
 
   it('caps line items at 15 and strips unsafe non-http(s) URLs', () => {
@@ -67,5 +67,33 @@ describe('@archwayai/crm-mail quote proposal email builder', () => {
     );
     assert.equal(accepted.subject, 'Confirmation: Accepted Minimal');
     assert.match(accepted.text, /Thank you Maya Chen\. Your acceptance of Quote v1 \(USD 12\.34\) has been recorded\./);
+  });
+
+  it('formats zero-decimal (JPY) and three-decimal (KWD) ISO-4217 currencies canonically without 100x distortion', () => {
+    const jpyProposal = buildQuoteProposalEmail({
+      quote: { title: 'Tokyo Annual', version_num: 1, total_cents: 10000, currency: 'JPY' },
+      lineItems: [{ name: 'Annual License', quantity: 1, line_total_cents: 10000 }],
+    });
+    assert.match(jpyProposal.text, /Quote v1 \(JPY 10,000\)/);
+    assert.match(jpyProposal.text, /- Annual License \(Qty 1\): JPY 10,000/);
+    assert.doesNotMatch(jpyProposal.text, /JPY 100\.00/);
+
+    const jpyAccepted = buildQuoteAcceptedEmail(
+      { title: 'Tokyo Annual', version_num: 1, total_cents: 10000, currency: 'JPY' },
+      'Kenji Sato',
+    );
+    assert.equal(
+      jpyAccepted.text,
+      'Thank you Kenji Sato. Your acceptance of Quote v1 (JPY 10,000) has been recorded.',
+    );
+
+    const kwdAccepted = buildQuoteAcceptedEmail(
+      { title: 'Kuwait Retainer', version_num: 2, total_cents: 1250, currency: 'KWD' },
+      'Nadia Al-Mansoor',
+    );
+    assert.equal(
+      kwdAccepted.text,
+      'Thank you Nadia Al-Mansoor. Your acceptance of Quote v2 (KWD 1.250) has been recorded.',
+    );
   });
 });

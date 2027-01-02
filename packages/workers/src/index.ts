@@ -1,31 +1,50 @@
 import { prepareMailboxMessage, processInboundReplyIntent } from './reply-intent.js';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
+  buildLegacyCustomFieldsEmailExtractSql,
+  buildLegacyCustomFieldsEmailMatchSql,
+  CADENCE_DISPATCH_RELEASED_PREFIX,
   CrmDomainError,
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
   CrmV24Repository,
+  extractPersonEmailIdentities,
+  findSuppressedEmailsTx,
+  isLivePostgresPool,
+  isReleasedDispatchReceipt,
+  LEGACY_CUSTOM_FIELD_EMAIL_KEYS,
   openSequenceRuns,
+  reserveMailboxDailySendSlotOnClient,
+  summarizeImportReconciliation,
   withOrgReadQuery,
   withOrgTx,
   withOrgWriteQuery,
   type ActorContext,
+  type BulkIngestRowDisposition,
+  type ImportManifestRowInput,
+  type ImportReconciliationSummary,
+  type IngestedInbound,
 } from '@archwayai/crm-db';
 import {
   applyPrivacyTier,
   assessMailboxSyncHealth,
+  DEFAULT_MAILBOX_MAX_SYNC_AGE_MS,
   dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   MailPolicyError,
+  resolveMailboxMaxSyncAgeMs,
   type CrmShadowConfig,
   type ImapPrivacyTier,
+  type MailboxOAuthOperation,
   type MailboxPrivacyTier,
   type RepMailboxAdapter,
   type RepMailboxProvider,
   type SyncedEmailMessage,
 } from '@archwayai/crm-mail';
+export { DEFAULT_MAILBOX_MAX_SYNC_AGE_MS, resolveMailboxMaxSyncAgeMs };
 import { publicCadenceRun } from './cadence-view.js';
 import type { CrmAiClient } from './ai-gateway.js';
 import {
@@ -103,7 +122,12 @@ export interface CrmWorkerDeps {
   trackingSecret?: string;
   publicBaseUrl?: string;
   allowSandboxFallback?: boolean;
-  resolveConnectToken?: (bindingRef: string, orgId?: string) => Promise<string | undefined>;
+  maxMailboxSyncStaleMs?: number;
+  resolveConnectToken?: (
+    bindingRef: string,
+    orgId?: string,
+    opts?: { requiredOperation?: MailboxOAuthOperation },
+  ) => Promise<string | undefined>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
 }
 
@@ -257,6 +281,7 @@ export async function runOrgMailboxSyncSweep(
   deduplicated: number;
   inboundClassified: number;
   errors: MailboxSyncErrorEntry[];
+  failedMailboxIds: string[];
 }> {
   const actor: ActorContext = {
     orgId,
@@ -271,7 +296,13 @@ export async function runOrgMailboxSyncSweep(
   let deduplicated = 0;
   let inboundClassified = 0;
   const errors: MailboxSyncErrorEntry[] = [];
-  const degradedMailboxes: Array<{ mailboxId: string; error: string; attemptedAt: string }> = [];
+  const failedMailboxIdSet = new Set<string>();
+  const degradedMailboxes: Array<{
+    mailboxId: string;
+    error: string;
+    attemptedAt: string;
+    reconsentRequired?: boolean;
+  }> = [];
   const replyDeps: CrmWorkerDeps = deps.repo ? deps : { ...deps, repo: new CrmRepository(deps.pool) };
 
   const normalizeSyncCursor = (
@@ -279,27 +310,71 @@ export async function runOrgMailboxSyncSweep(
     prevCursor: Record<string, unknown>,
     nextCursor: Record<string, unknown>,
   ): Record<string, unknown> => {
+    const nowIso = new Date().toISOString();
     if (
-      provider !== 'gmail' &&
+      (provider !== 'gmail' || prevCursor.reconsentRequired === true) &&
       prevCursor.syncHealth === 'degraded' &&
       nextCursor.syncHealth === 'degraded' &&
-      (!Array.isArray(nextCursor.pendingMessageIds) || nextCursor.pendingMessageIds.length === 0)
+      nextCursor.lastSyncError === prevCursor.lastSyncError &&
+      assessMailboxSyncHealth({
+        ...nextCursor,
+        syncHealth: 'healthy',
+        reconsentRequired: false,
+        missingScopes: undefined,
+      }).healthy
     ) {
       const recovered: Record<string, unknown> = { ...nextCursor };
-      const nowIso = new Date().toISOString();
       recovered.syncHealth = 'healthy';
       recovered.lastSyncAttemptAt = nowIso;
+      recovered.lastSyncedAt = nowIso;
       recovered.lastHealthySyncAt = nowIso;
       delete recovered.lastSyncError;
+      delete recovered.reconsentRequired;
+      delete recovered.missingScopes;
       return recovered;
+    }
+    const withoutStaleReconsent: Record<string, unknown> = { ...nextCursor };
+    delete withoutStaleReconsent.reconsentRequired;
+    delete withoutStaleReconsent.missingScopes;
+    if (assessMailboxSyncHealth(withoutStaleReconsent).healthy) {
+      delete withoutStaleReconsent.lastSyncError;
+      const hasNewHealthyTs =
+        typeof withoutStaleReconsent.lastHealthySyncAt === 'string' &&
+        withoutStaleReconsent.lastHealthySyncAt.trim().length > 0 &&
+        withoutStaleReconsent.lastHealthySyncAt !== prevCursor.lastHealthySyncAt;
+      const hasNewSyncedTs =
+        typeof withoutStaleReconsent.lastSyncedAt === 'string' &&
+        withoutStaleReconsent.lastSyncedAt.trim().length > 0 &&
+        withoutStaleReconsent.lastSyncedAt !== prevCursor.lastSyncedAt;
+      return {
+        ...withoutStaleReconsent,
+        syncHealth: 'healthy',
+        lastSyncAttemptAt:
+          typeof withoutStaleReconsent.lastSyncAttemptAt === 'string' &&
+          withoutStaleReconsent.lastSyncAttemptAt.trim().length > 0 &&
+          withoutStaleReconsent.lastSyncAttemptAt !== prevCursor.lastSyncAttemptAt
+            ? withoutStaleReconsent.lastSyncAttemptAt
+            : nowIso,
+        lastSyncedAt: hasNewSyncedTs ? withoutStaleReconsent.lastSyncedAt : nowIso,
+        lastHealthySyncAt: hasNewHealthyTs ? withoutStaleReconsent.lastHealthySyncAt : nowIso,
+      };
     }
     return nextCursor;
   };
 
   const recordSyncFailure = (mailboxId: string, provider: RepMailboxProvider, err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
+    const reconsentRequired =
+      (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
+      err.code === 'MAILBOX_INSUFFICIENT_SCOPE';
+    failedMailboxIdSet.add(mailboxId);
     errors.push({ mailboxId, provider, error: message });
-    degradedMailboxes.push({ mailboxId, error: message, attemptedAt: new Date().toISOString() });
+    degradedMailboxes.push({
+      mailboxId,
+      error: message,
+      attemptedAt: new Date().toISOString(),
+      reconsentRequired,
+    });
   };
 
   const surfacePartialDegradation = (
@@ -307,14 +382,13 @@ export async function runOrgMailboxSyncSweep(
     provider: RepMailboxProvider,
     nextCursor: Record<string, unknown>,
   ) => {
-    if (nextCursor.syncHealth === 'degraded') {
+    const health = assessMailboxSyncHealth(nextCursor);
+    if (!health.healthy) {
+      failedMailboxIdSet.add(mailboxId);
       errors.push({
         mailboxId,
         provider,
-        error:
-          typeof nextCursor.lastSyncError === 'string' && nextCursor.lastSyncError.trim()
-            ? nextCursor.lastSyncError.trim()
-            : 'Mailbox sync degraded',
+        error: health.lastSyncError ?? health.detail ?? 'Mailbox sync degraded',
       });
     }
   };
@@ -324,15 +398,15 @@ export async function runOrgMailboxSyncSweep(
     provider: RepMailboxProvider,
     tier: MailboxPrivacyTier,
     rawMessages: SyncedEmailMessage[],
-    inboundMap: Map<string, { personId: string | null; withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] } }> | undefined,
+    inboundMap: Map<string, IngestedInbound> | undefined,
   ) => {
     if (!inboundMap || inboundMap.size === 0) return;
     let ordinary = 0;
     for (const msg of rawMessages) {
       const event = inboundMap.get(msg.externalMessageId);
-      if (!event || msg.direction !== 'inbound' || !(msg.bodyText || msg.subject)) continue;
+      if (!event || msg.direction !== 'inbound' || (!(msg.bodyText || msg.subject) && !event.metadataReviewRequired)) continue;
       inboundMap.delete(msg.externalMessageId);
-      const deterministicOnly = !event.withdrawal && ++ordinary > 10;
+      const deterministicOnly = !event.withdrawal && !event.addressSuppressed && ++ordinary > 10;
       try {
         const classified = await processInboundReplyIntent(
           replyDeps,
@@ -368,7 +442,10 @@ export async function runOrgMailboxSyncSweep(
     const adapter = deps.adapters?.[provider];
 
     if (provider === 'imap_smtp' && !adapter) {
-      if (!mb.connect_binding_ref || !deps.vaultMasterKey) continue;
+      if (!mb.connect_binding_ref || !deps.vaultMasterKey) {
+        recordSyncFailure(mailboxId, provider, new Error('Mailbox credentials unavailable or disconnected'));
+        continue;
+      }
       try {
         mailboxesPolled += 1;
         const imapTier: ImapPrivacyTier =
@@ -401,9 +478,16 @@ export async function runOrgMailboxSyncSweep(
       try {
         const accessToken =
           mb.connect_binding_ref && deps.resolveConnectToken
-            ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
+            ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId, {
+                requiredOperation: 'sync',
+              })
             : undefined;
-        if (!accessToken) continue;
+        if (!accessToken) {
+          if (deps.resolveConnectToken && mb.connect_binding_ref) {
+            recordSyncFailure(mailboxId, provider, new Error('Mailbox credentials unavailable or disconnected'));
+          }
+          continue;
+        }
         mailboxesPolled += 1;
         const syncOut = await adapter.sync(prevCursor, {
           accessToken,
@@ -449,23 +533,33 @@ export async function runOrgMailboxSyncSweep(
       deps.pool,
       orgId,
       `UPDATE public.crm_mailboxes m
-       SET cursor_json = COALESCE(m.cursor_json, '{}'::jsonb) || jsonb_build_object(
-             'syncHealth', 'degraded',
-             'lastSyncError', u.error_msg,
-             'lastSyncAttemptAt', u.attempted_at
-           ),
+       SET cursor_json = COALESCE(m.cursor_json, '{}'::jsonb)
+             || jsonb_build_object(
+                  'syncHealth', 'degraded',
+                  'lastSyncError', u.error_msg,
+                  'lastSyncAttemptAt', u.attempted_at
+                )
+             || CASE WHEN u.reconsent_required THEN jsonb_build_object('reconsentRequired', true) ELSE '{}'::jsonb END,
            updated_at = now()
-       FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, error_msg, attempted_at)
+       FROM unnest($1::uuid[], $2::text[], $3::text[], $4::boolean[]) AS u(id, error_msg, attempted_at, reconsent_required)
        WHERE m.id = u.id`,
       [
         degradedMailboxes.map((d) => d.mailboxId),
         degradedMailboxes.map((d) => d.error.slice(0, 1000)),
         degradedMailboxes.map((d) => d.attemptedAt),
+        degradedMailboxes.map((d) => d.reconsentRequired === true),
       ],
     ).catch(() => null);
   }
 
-  return { mailboxesPolled, messagesSynced, deduplicated, inboundClassified, errors };
+  return {
+    mailboxesPolled,
+    messagesSynced,
+    deduplicated,
+    inboundClassified,
+    errors,
+    failedMailboxIds: [...failedMailboxIdSet],
+  };
 }
 
 /**
@@ -478,6 +572,56 @@ export function isAutomatedOutboundInterlocked(
 ): boolean {
   const raw = (env.CRM_DISABLE_AUTOMATED_OUTBOUND ?? '').trim().toLowerCase();
   return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+export type CadenceOriginActorType = 'human' | 'agent' | 'system';
+
+export function resolveCadenceOriginActorType(
+  ctx: ActorContext,
+  explicitOrigin?: CadenceOriginActorType,
+): CadenceOriginActorType {
+  if (explicitOrigin === 'agent') return 'agent';
+  const actorId = (ctx.actorId ?? '').trim();
+  if (
+    ctx.actorKind === 'agent' ||
+    Boolean(ctx.agentPrincipal) ||
+    ctx.sourceKind === 'agent' ||
+    /^(?:agent|mcp):/i.test(actorId)
+  ) {
+    return 'agent';
+  }
+  if (explicitOrigin === 'system') return 'system';
+  if (ctx.actorKind === 'flow' || ctx.actorKind === 'sync') return 'system';
+  return 'human';
+}
+
+function renderCadenceStepContent(
+  step: CadenceStepSpec,
+  person: {
+    first_name: string | null;
+    last_name: string | null;
+    company_name: string | null;
+  },
+  toEmail: string,
+  variantKey: 'A' | 'B',
+): { subject: string; body: string } {
+  const renderVars = (tpl: string): string => {
+    const first = person.first_name?.trim() || 'there';
+    const last = person.last_name?.trim() || '';
+    const full = `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim() || first;
+    const company = person.company_name?.trim() || 'your team';
+    return tpl
+      .replace(/\{\{\s*first_name\s*\}\}/gi, first)
+      .replace(/\{\{\s*last_name\s*\}\}/gi, last)
+      .replace(/\{\{\s*full_name\s*\}\}/gi, full)
+      .replace(/\{\{\s*company_name\s*\}\}/gi, company)
+      .replace(/\{\{\s*email\s*\}\}/gi, toEmail);
+  };
+  const resolvedStep = resolveSequenceStepVariant(step as unknown as Record<string, unknown>, variantKey);
+  return {
+    subject: renderVars(resolvedStep.subject),
+    body: renderVars(resolvedStep.body_text),
+  };
 }
 
 /**
@@ -497,6 +641,7 @@ export async function enrollRepCadence(
     ab_enabled?: boolean;
     split_pct_b?: number;
     variant_key?: 'A' | 'B';
+    origin_actor_type?: CadenceOriginActorType;
   },
 ): Promise<Record<string, unknown>> {
   if (isAutomatedOutboundInterlocked()) {
@@ -510,6 +655,60 @@ export async function enrollRepCadence(
     throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
   }
   return withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const personRes = await client.query<{
+      id: string;
+      primary_email_norm: string | null;
+      emails_json: unknown;
+      custom_fields: unknown;
+      consent_state: string;
+      archived_at: string | null;
+      identity_emails: string[] | null;
+    }>(
+      `SELECT p.id, p.primary_email_norm, p.emails_json, p.custom_fields, p.consent_state, p.archived_at,
+              ARRAY(
+                SELECT i.email_norm
+                FROM public.crm_contact_email_identities i
+                WHERE i.person_id = p.id
+              ) AS identity_emails
+       FROM public.crm_people p
+       WHERE p.id = $1
+       LIMIT 1`,
+      [input.person_id],
+    );
+    const personRow = personRes.rows[0];
+    if (!personRow) {
+      if (isLivePostgresPool(deps.pool)) {
+        throw new CrmDomainError(404, 'PERSON_NOT_FOUND', `Person '${input.person_id}' not found`);
+      }
+    } else {
+      if (personRow.archived_at) {
+        throw new CrmDomainError(404, 'PERSON_NOT_FOUND', `Person '${input.person_id}' not found`);
+      }
+      if (personRow.consent_state === 'withdrawn') {
+        throw new CrmDomainError(
+          403,
+          'CONSENT_WITHDRAWN',
+          'Cannot enroll a contact whose consent is withdrawn.',
+        );
+      }
+      const identities = extractPersonEmailIdentities({
+        primary_email_norm: personRow.primary_email_norm,
+        emails_json: personRow.emails_json,
+        custom_fields: personRow.custom_fields,
+        extraEmails: personRow.identity_emails ?? [],
+      });
+      if (identities.allEmails.length > 0) {
+        const suppressedSet = await findSuppressedEmailsTx(client, identities.allEmails);
+        if (suppressedSet.size > 0) {
+          throw new CrmDomainError(
+            403,
+            'CONSENT_WITHDRAWN',
+            'Cannot enroll a contact with a suppressed email address.',
+          );
+        }
+      }
+    }
+
     const open = await openSequenceRuns(client, ctx.orgId, [input.person_id], input.cadence_slug, 'enroll');
     if (open.some(row => row.legacy_alias_ambiguous)) {
       throw new CrmDomainError(409, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS',
@@ -532,17 +731,22 @@ export async function enrollRepCadence(
         variantKey = chooseSequenceVariant({
           org_id: ctx.orgId,
           template_slug: input.cadence_slug,
-          contact_key: abRow?.person_email?.trim() || input.person_id,
+          contact_key: abRow?.person_email?.trim() || personRow?.primary_email_norm?.trim() || input.person_id,
           ab_enabled: true,
           split_pct_b: input.split_pct_b,
         });
       }
     }
-    const firstDelay = input.steps[0]?.delay_hours ?? 0;
+    const originActorType = resolveCadenceOriginActorType(ctx, input.origin_actor_type);
+    const persistedSteps =
+      originActorType === 'agent'
+        ? input.steps.map((s) => ({ ...s, requires_approval: true }))
+        : input.steps;
+    const firstDelay = persistedSteps[0]?.delay_hours ?? 0;
     const res = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_cadence_runs
-        (org_id, cadence_slug, mailbox_id, person_id, deal_id, status, current_step, steps_json, next_run_at, temporal_workflow_id, started_by, variant_key)
-       VALUES ($1, $2, $3, $4, $5, 'active', 0, $6::jsonb, now() + make_interval(hours => $7), $8, $9, $10)
+        (org_id, cadence_slug, mailbox_id, person_id, deal_id, status, current_step, steps_json, next_run_at, temporal_workflow_id, started_by, variant_key, origin_actor_type)
+       VALUES ($1, $2, $3, $4, $5, 'active', 0, $6::jsonb, now() + make_interval(hours => $7), $8, $9, $10, $11)
        RETURNING *`,
       [
         ctx.orgId,
@@ -550,11 +754,12 @@ export async function enrollRepCadence(
         input.mailbox_id,
         input.person_id,
         input.deal_id ?? null,
-        JSON.stringify(input.steps),
+        JSON.stringify(persistedSteps),
         firstDelay,
         input.temporal_workflow_id ?? `wf_cadence_${input.cadence_slug}_${Date.now()}`,
         ctx.actorId,
         variantKey,
+        originActorType,
       ],
     );
     return publicCadenceRun(res.rows[0]!);
@@ -583,6 +788,13 @@ export async function advanceRepCadenceStep(
   cadenceRunId: string,
   opts: {
     hasApprovalWarrant?: boolean;
+    actionWarrant?: { actionId: string; warrantToken?: string; verified: true };
+    expectedStepIndex?: number;
+    expectedPersonId?: string;
+    expectedRecipientEmail?: string;
+    expectedMailboxId?: string;
+    overrideSubject?: string;
+    overrideBodyText?: string;
     now?: Date;
     env?: Record<string, string | undefined>;
     /** Recheck the worker's due list. Explicit manual advances may run early. */
@@ -591,6 +803,10 @@ export async function advanceRepCadenceStep(
     approvalCheckOnly?: boolean;
     /** Explicit opt-in ONLY for isolated unit tests without live mailbox adapters. */
     allowSandboxFallback?: boolean;
+    /** Optional max acceptable age (ms) since last healthy mailbox sync before deferring sends (defaults to 15 min). */
+    maxMailboxSyncStaleMs?: number;
+    /** Mailboxes whose sync failed during the current worker tick; blocked fail-closed even if older cursor says healthy. */
+    blockedMailboxIds?: ReadonlySet<string>;
   } = {},
 ): Promise<{
   cadenceRunId: string;
@@ -612,6 +828,11 @@ export async function advanceRepCadenceStep(
   externalMessageId?: string;
   variantKey?: 'A' | 'B';
   reason?: string;
+  proposalId?: string;
+  governanceUrl?: string;
+  stepIndex?: number;
+  recipientEmail?: string;
+  mailboxEmail?: string;
 }> {
   const now = opts.now ?? new Date();
 
@@ -639,13 +860,59 @@ export async function advanceRepCadenceStep(
       primary_email_norm: string | null;
       consent_state: string;
       company_name: string | null;
+      is_email_suppressed?: boolean;
     }>(
       `SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.consent_state,
-              c.name AS company_name
+              c.name AS company_name,
+              EXISTS (
+                WITH person_emails(email_norm) AS (
+                  SELECT p.primary_email_norm
+                  UNION
+                  SELECT i.email_norm FROM public.crm_contact_email_identities i WHERE i.person_id = p.id
+                  UNION
+                  SELECT lower(btrim(elem))
+                  FROM jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(p.emails_json) = 'array' THEN p.emails_json ELSE '[]'::jsonb END
+                  ) AS elem
+                  UNION
+                  SELECT lower(btrim(elem))
+                  FROM jsonb_array_elements_text(
+                    CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
+                  ) AS elem
+                  UNION
+                  ${buildLegacyCustomFieldsEmailExtractSql('$2', 'p')}
+                )
+                SELECT 1
+                FROM person_emails pe
+                WHERE pe.email_norm IS NOT NULL AND pe.email_norm <> ''
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM public.crm_email_suppressions s
+                      WHERE s.email_norm = pe.email_norm AND s.status = 'suppressed'
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM public.crm_people wp
+                      LEFT JOIN public.crm_email_suppressions rs
+                        ON rs.org_id = wp.org_id AND rs.email_norm = pe.email_norm
+                      WHERE wp.consent_state = 'withdrawn'
+                        AND NOT (rs.status = 'reconsented' AND rs.reconsented_at IS NOT NULL AND rs.reconsented_at >= wp.updated_at)
+                        AND (
+                          wp.primary_email_norm = pe.email_norm
+                          OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? pe.email_norm)
+                          OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? pe.email_norm)
+                          OR ${buildLegacyCustomFieldsEmailMatchSql('pe.email_norm', '$2', 'wp')}
+                          OR EXISTS (
+                            SELECT 1 FROM public.crm_contact_email_identities wi
+                            WHERE wi.person_id = wp.id AND wi.email_norm = pe.email_norm
+                          )
+                        )
+                    )
+                  )
+              ) AS is_email_suppressed
        FROM public.crm_people p
        LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
        WHERE p.id = $1`,
-      [run.person_id],
+      [run.person_id, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
     );
     const person = personRes.rows[0];
     if (!person) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
@@ -659,6 +926,25 @@ export async function advanceRepCadenceStep(
        LIMIT 1`,
       [run.person_id, run.started_at],
     );
+
+    // Stop Condition 1b: Pending metadata-only inbound reply compliance review for this person/email
+    let hasPendingMetadataReview = false;
+    if (isLivePostgresPool(deps.pool)) {
+      const reviewRes = await client.query<{ id: string }>(
+        `SELECT p.id
+         FROM public.crm_agent_proposals p
+         WHERE p.kind = 'opt_out_compliance'
+           AND p.intent = 'metadata_only_reply_requires_review'
+           AND p.status = 'pending'
+           AND (
+             p.person_id = $1
+             OR ($2::text IS NOT NULL AND lower(btrim(COALESCE(p.payload_json->>'from_email', ''))) = $2)
+           )
+         LIMIT 1`,
+        [run.person_id, person.primary_email_norm ? person.primary_email_norm.trim().toLowerCase() : null],
+      );
+      hasPendingMetadataReview = Boolean(reviewRes.rows[0]);
+    }
 
     // Stop Condition 2: Linked deal closed (won or lost)
     let dealClosed = false;
@@ -674,27 +960,63 @@ export async function advanceRepCadenceStep(
       run,
       person,
       hasInboundReply: Boolean(replyRes.rows[0]),
+      hasPendingMetadataReview,
       dealClosed,
       hold,
     };
   });
 
   if (!snapshot) return { cadenceRunId, outcome: 'noop' };
-  const { run, person, hasInboundReply, dealClosed, hold } = snapshot;
+  const { run, person, hasInboundReply, hasPendingMetadataReview, dealClosed, hold } = snapshot;
   if (run.status !== 'active' || (opts.scheduled && !run.is_due)) {
     return { cadenceRunId, outcome: 'noop' };
   }
 
   const stepIdx = Number(run.current_step ?? 0);
+  if (opts.expectedStepIndex !== undefined && stepIdx !== opts.expectedStepIndex) {
+    return { cadenceRunId, outcome: 'noop', reason: 'step_already_advanced' };
+  }
+  if (opts.expectedPersonId !== undefined && String(run.person_id) !== opts.expectedPersonId) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_person_changed' };
+  }
+  if (opts.expectedMailboxId !== undefined && String(run.mailbox_id) !== opts.expectedMailboxId) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_mailbox_changed' };
+  }
+  const normalizedExpectedRecipient = opts.expectedRecipientEmail?.trim().toLowerCase();
+  if (
+    normalizedExpectedRecipient !== undefined &&
+    (person.primary_email_norm?.trim().toLowerCase() ?? '') !== normalizedExpectedRecipient
+  ) {
+    return { cadenceRunId, outcome: 'noop', reason: 'target_recipient_changed' };
+  }
   const markStopped = async (
     status: 'stopped_reply' | 'stopped_consent' | 'stopped_deal_closed',
     reason: string,
   ) => {
-    const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
-      `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now()
-       WHERE id = $1 AND status = 'active' AND current_step = $4`,
-      [cadenceRunId, status, reason, stepIdx],
-    ));
+    const result = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+      const upd = await client.query(
+        `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now()
+         WHERE id = $1 AND status = 'active' AND current_step = $4`,
+        [cadenceRunId, status, reason, stepIdx],
+      );
+      if (upd.rowCount === 1) {
+        const expirePromise = client.query(
+          `UPDATE public.crm_agent_proposals
+           SET status = 'expired', updated_at = now()
+           WHERE org_id = $1
+             AND kind = 'cadence_send'
+             AND status = 'pending'
+             AND (payload_json->>'cadence_run_id') = $2`,
+          [ctx.orgId, cadenceRunId],
+        );
+        if (isLivePostgresPool(deps.pool)) {
+          await expirePromise;
+        } else {
+          await expirePromise.catch(() => null);
+        }
+      }
+      return upd;
+    });
     return { cadenceRunId, outcome: result.rowCount ? status : 'noop' as const };
   };
 
@@ -716,8 +1038,11 @@ export async function advanceRepCadenceStep(
   if (isAutomatedOutboundInterlocked(opts.env)) {
     return markPausedForEligibility('paused_outbound_interlock');
   }
-  if (person.consent_state === 'withdrawn') {
+  if (person.consent_state === 'withdrawn' || person.is_email_suppressed === true) {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
+  }
+  if (hasPendingMetadataReview) {
+    return markStopped('stopped_reply', 'metadata_only_reply_requires_review');
   }
   if (hasInboundReply) {
     return markStopped('stopped_reply', 'Inbound reply detected on mailbox timeline');
@@ -729,10 +1054,14 @@ export async function advanceRepCadenceStep(
 
   const steps = (run.steps_json as CadenceStepSpec[]) ?? [];
   const step = steps[stepIdx];
-  if (opts.approvalCheckOnly) {
-    return { cadenceRunId, outcome: step?.requires_approval ? 'awaiting_approval' : 'noop' };
-  }
+  const runOriginActorType = String(run.origin_actor_type ?? 'human');
+  const stepRequiresApproval = Boolean(step?.requires_approval) || runOriginActorType === 'agent';
+  const hasVerifiedWarrant = opts.hasApprovalWarrant === true || opts.actionWarrant?.verified === true;
+
   if (!step) {
+    if (opts.approvalCheckOnly) {
+      return { cadenceRunId, outcome: 'noop' };
+    }
     const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
       `UPDATE public.crm_cadence_runs SET status = 'completed', updated_at = now()
        WHERE id = $1 AND status = 'active' AND current_step = $2`,
@@ -741,8 +1070,8 @@ export async function advanceRepCadenceStep(
     return { cadenceRunId, outcome: result.rowCount ? 'completed' : 'noop' };
   }
 
-  if (step.requires_approval && !opts.hasApprovalWarrant) {
-    return { cadenceRunId, outcome: 'awaiting_approval' };
+  if (opts.approvalCheckOnly && !stepRequiresApproval) {
+    return { cadenceRunId, outcome: 'noop' };
   }
 
   const mailboxId = String(run.mailbox_id);
@@ -752,7 +1081,24 @@ export async function advanceRepCadenceStep(
   if (state.recipientConsentState === 'withdrawn') {
     return markStopped('stopped_consent', 'Recipient withdrew consent');
   }
-  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json);
+  if (opts.blockedMailboxIds?.has(mailboxId)) {
+    return {
+      cadenceRunId,
+      outcome: 'deferred_mailbox_unhealthy',
+      reason: 'mailbox_sync_sweep_failed',
+    };
+  }
+  const maxStaleMs = resolveMailboxMaxSyncAgeMs({
+    explicitMs: opts.maxMailboxSyncStaleMs,
+    depsMs: deps.maxMailboxSyncStaleMs,
+    env: opts.env ?? process.env,
+  });
+  const requireFreshSync = opts.scheduled === true && maxStaleMs !== undefined;
+  const mailboxSyncHealth = assessMailboxSyncHealth(state.mailbox.cursor_json, {
+    now,
+    maxStaleMs,
+    requireFreshSync,
+  });
   if (!mailboxSyncHealth.healthy) {
     return {
       cadenceRunId,
@@ -760,6 +1106,133 @@ export async function advanceRepCadenceStep(
       reason: mailboxSyncHealth.reason ?? 'mailbox_sync_unhealthy',
     };
   }
+
+  const variantKey: 'A' | 'B' = run.variant_key === 'B' ? 'B' : 'A';
+  const renderedDefault = renderCadenceStepContent(step, person, toEmail, variantKey);
+  const renderedSubject = opts.overrideSubject?.trim() ? opts.overrideSubject.trim() : renderedDefault.subject;
+  const renderedBody = opts.overrideBodyText?.trim() ? opts.overrideBodyText.trim() : renderedDefault.body;
+
+  if (stepRequiresApproval && !hasVerifiedWarrant) {
+    if (String(state.mailbox.status ?? 'active') !== 'active') {
+      return {
+        cadenceRunId,
+        outcome: 'deferred_mailbox_unhealthy',
+        reason: `mailbox_status_${String(state.mailbox.status)}`,
+      };
+    }
+
+    const mailboxEmail = String(state.mailbox.email_address ?? '');
+    const cadenceSlug = String(run.cadence_slug ?? 'cadence');
+    const headline = `Approve cadence step ${stepIdx + 1} email to ${toEmail}`.slice(0, 200);
+    const rationale =
+      runOriginActorType === 'agent'
+        ? `Agent-originated cadence '${cadenceSlug}' step ${stepIdx + 1} of ${steps.length} requires human approval before sending from ${mailboxEmail || mailboxId} to ${toEmail}.`
+        : `Approval-gated cadence '${cadenceSlug}' step ${stepIdx + 1} of ${steps.length} requires human approval before sending from ${mailboxEmail || mailboxId} to ${toEmail}.`;
+    const proposalPayload = {
+      cadence_run_id: cadenceRunId,
+      cadence_slug: cadenceSlug,
+      step_index: stepIdx,
+      step_number: stepIdx + 1,
+      total_steps: steps.length,
+      mailbox_id: mailboxId,
+      mailbox_email: mailboxEmail,
+      mailbox_provider: String(state.mailbox.provider ?? ''),
+      recipient_email: toEmail,
+      subject: renderedSubject,
+      body_text: renderedBody,
+      variant_key: variantKey,
+      origin_actor_type: runOriginActorType,
+      started_by: String(run.started_by ?? ctx.actorId),
+    };
+
+    let proposalId: string | undefined;
+    let proposalCreated = false;
+    const persistProposal = async () =>
+      withOrgTx(deps.pool, ctx.orgId, async (client) => {
+        const ins = await client.query<{ id: string }>(
+          `INSERT INTO public.crm_agent_proposals (
+             org_id, kind, intent, confidence_bps, risk, status,
+             object_slug, record_id, deal_id, person_id,
+             headline, rationale, draft_reply_subject, draft_reply_text,
+             payload_json, created_by
+           ) VALUES (
+             $1, 'cadence_send', 'cadence_step_send', 9500, 'high', 'pending',
+             'person', $2, $3, $4,
+             $5, $6, $7, $8,
+             $9::jsonb, $10
+           )
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+          [
+            ctx.orgId,
+            person.id,
+            run.deal_id ?? null,
+            person.id,
+            headline,
+            rationale,
+            renderedSubject,
+            renderedBody,
+            JSON.stringify(proposalPayload),
+            String(run.started_by ?? ctx.actorId),
+          ],
+        );
+        if (ins.rows[0]?.id) {
+          return { id: String(ins.rows[0].id), created: true };
+        }
+        const existing = await client.query<{ id: string }>(
+          `SELECT id
+           FROM public.crm_agent_proposals
+           WHERE org_id = $1
+             AND kind = 'cadence_send'
+             AND status = 'pending'
+             AND (payload_json->>'cadence_run_id') = $2
+             AND ((payload_json->>'step_index')::integer) = $3
+           LIMIT 1`,
+          [ctx.orgId, cadenceRunId, stepIdx],
+        );
+        return existing.rows[0]?.id ? { id: String(existing.rows[0].id), created: false } : null;
+      });
+
+    const persisted = isLivePostgresPool(deps.pool)
+      ? await persistProposal()
+      : await persistProposal().catch(() => null);
+    if (persisted?.id) {
+      proposalId = persisted.id;
+      proposalCreated = persisted.created;
+    }
+
+    if (proposalCreated && proposalId) {
+      await deps.onEvent
+        ?.(ctx.orgId, 'crm_agent_proposal_created', {
+          proposal_id: proposalId,
+          kind: 'cadence_send',
+          risk: 'high',
+          object_slug: 'person',
+          record_id: person.id,
+          cadence_run_id: cadenceRunId,
+          step_index: stepIdx,
+          headline,
+          created_by: String(run.started_by ?? ctx.actorId),
+        })
+        .catch(() => null);
+    }
+
+    return {
+      cadenceRunId,
+      outcome: 'awaiting_approval',
+      ...(proposalId
+        ? {
+            proposalId,
+            governanceUrl: `/governance?proposal=${encodeURIComponent(proposalId)}`,
+          }
+        : {}),
+      stepIndex: stepIdx,
+      recipientEmail: toEmail,
+      mailboxEmail,
+      variantKey,
+    };
+  }
+
   try {
     enforceRepSendPolicy({
       dailySentCount: state.dailySentCount,
@@ -779,23 +1252,6 @@ export async function advanceRepCadenceStep(
     }
     throw err;
   }
-
-  const renderVars = (tpl: string): string => {
-    const first = person.first_name?.trim() || 'there';
-    const last = person.last_name?.trim() || '';
-    const full = `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim() || first;
-    const company = person.company_name?.trim() || 'your team';
-    return tpl
-      .replace(/\{\{\s*first_name\s*\}\}/gi, first)
-      .replace(/\{\{\s*last_name\s*\}\}/gi, last)
-      .replace(/\{\{\s*full_name\s*\}\}/gi, full)
-      .replace(/\{\{\s*company_name\s*\}\}/gi, company)
-      .replace(/\{\{\s*email\s*\}\}/gi, toEmail);
-  };
-  const variantKey: 'A' | 'B' = run.variant_key === 'B' ? 'B' : 'A';
-  const resolvedStep = resolveSequenceStepVariant(step as unknown as Record<string, unknown>, variantKey);
-  const renderedSubject = renderVars(resolvedStep.subject);
-  const renderedBody = renderVars(resolvedStep.body_text);
 
   const pauseMailboxError = async (reason: string) => {
     const result = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
@@ -842,10 +1298,23 @@ export async function advanceRepCadenceStep(
   let adapter: RepMailboxAdapter | undefined;
 
   if (!deps.shadow?.enabled) {
-    accessToken =
-      deps.adapters?.[provider] && state.mailbox.connect_binding_ref && deps.resolveConnectToken
-        ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref), ctx.orgId)
-        : undefined;
+    if (deps.adapters?.[provider] && state.mailbox.connect_binding_ref && deps.resolveConnectToken) {
+      try {
+        accessToken = await deps.resolveConnectToken(
+          String(state.mailbox.connect_binding_ref),
+          ctx.orgId,
+          { requiredOperation: 'send' },
+        );
+      } catch (err) {
+        if (
+          (err instanceof CrmDomainError || err instanceof MailPolicyError) &&
+          err.code === 'MAILBOX_INSUFFICIENT_SCOPE'
+        ) {
+          return pauseMailboxError(`Mailbox error: ${err.message}`);
+        }
+        throw err;
+      }
+    }
 
     if (provider === 'imap_smtp') {
       if (deps.adapters?.imap_smtp) {
@@ -878,44 +1347,190 @@ export async function advanceRepCadenceStep(
 
   const transport = deps.shadow?.enabled ? 'shadow' : sealedSend || adapter ? 'adapter' : 'sandbox';
   const idempotencyKey = `cadence_${run.id}_step_${stepIdx}`;
+  const dailySendCap = Number(state.mailbox.daily_send_cap ?? 100);
 
-  // Commit the unique claim before transport. A timeout or crash never releases it.
-  const decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
-    const { rows: [current] } = await client.query<{
-      status: string;
-      current_step: number;
-      consent_state: string;
-      has_inbound_reply: boolean;
-      mailbox_cursor_json?: Record<string, unknown> | null;
-    }>(
-      `SELECT r.status, r.current_step, p.consent_state,
-              mb.cursor_json AS mailbox_cursor_json,
-              EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
-                      WHERE m.person_id = r.person_id AND m.direction = 'inbound'
-                        AND m.occurred_at >= r.started_at) AS has_inbound_reply
-       FROM public.crm_cadence_runs r
-       JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
-       JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
-       WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
-         AND p.primary_email_norm = $4 AND p.archived_at IS NULL
-         AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
-       FOR UPDATE OF r SKIP LOCKED`,
-      [cadenceRunId, run.person_id, mailboxId, toEmail, opts.scheduled === true],
-    );
-    if (!current || current.status !== 'active' || current.current_step !== stepIdx) return 'noop';
-    if (current.consent_state === 'withdrawn') return 'stopped_consent';
-    if (current.has_inbound_reply) return 'stopped_reply';
-    if (!assessMailboxSyncHealth(current.mailbox_cursor_json).healthy) return 'deferred_mailbox_unhealthy';
-    const latestHold = await commercialHold(person.id);
-    if (latestHold === 'noop') return 'noop';
-    if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
-    const claim = await client.query(
-      `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
-       VALUES ($1, $2, $3, $4) ON CONFLICT (org_id, run_id, step_index) DO NOTHING`,
-      [ctx.orgId, cadenceRunId, stepIdx, transport],
-    );
-    return claim.rowCount === 1 ? 'claimed' : 'noop';
-  });
+  class DailyCapExceededRollback extends Error {
+    constructor() {
+      super('DAILY_SEND_CAP_REACHED');
+    }
+  }
+
+  // Commit the unique claim (and atomic daily send cap slot for live adapter sends)
+  // before transport. A timeout or crash never releases it; cap exhaustion rolls back
+  // the dispatch claim cleanly so the step defers without wedging.
+  let decision:
+    | 'claimed'
+    | 'noop'
+    | 'stopped_consent'
+    | 'stopped_reply'
+    | 'deferred_mailbox_unhealthy'
+    | 'deferred_daily_cap'
+    | 'paused_outbound_interlock'
+    | 'paused_existing_customer'
+    | 'paused_support_escalation';
+  const requiredStepIdx = opts.expectedStepIndex ?? stepIdx;
+  const requiredPersonId = opts.expectedPersonId ?? String(run.person_id);
+  const requiredMailboxId = opts.expectedMailboxId ?? mailboxId;
+  const requiredRecipientEmail = (opts.expectedRecipientEmail ?? toEmail).trim().toLowerCase();
+
+  try {
+    decision = await withOrgTx(deps.pool, ctx.orgId, async client => {
+      const { rows: [current] } = await client.query<{
+        status: string;
+        current_step: number;
+        person_id?: string;
+        mailbox_id?: string;
+        primary_email_norm?: string | null;
+        consent_state: string;
+        has_inbound_reply: boolean;
+        is_email_suppressed?: boolean;
+        mailbox_cursor_json?: Record<string, unknown> | null;
+      }>(
+        `SELECT r.status, r.current_step, r.person_id, r.mailbox_id,
+                p.primary_email_norm, p.consent_state,
+                mb.cursor_json AS mailbox_cursor_json,
+                EXISTS (SELECT 1 FROM public.crm_mailbox_sync_events m
+                        WHERE m.person_id = r.person_id AND m.direction = 'inbound'
+                          AND m.occurred_at >= r.started_at) AS has_inbound_reply,
+                EXISTS (
+                  WITH person_emails(email_norm) AS (
+                    SELECT $4::text
+                    UNION
+                    SELECT i.email_norm FROM public.crm_contact_email_identities i WHERE i.person_id = r.person_id
+                    UNION
+                    SELECT lower(btrim(elem))
+                    FROM jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(p.emails_json) = 'array' THEN p.emails_json ELSE '[]'::jsonb END
+                    ) AS elem
+                    UNION
+                    SELECT lower(btrim(elem))
+                    FROM jsonb_array_elements_text(
+                      CASE WHEN jsonb_typeof(p.custom_fields->'secondary_emails') = 'array' THEN p.custom_fields->'secondary_emails' ELSE '[]'::jsonb END
+                    ) AS elem
+                    UNION
+                    ${buildLegacyCustomFieldsEmailExtractSql('$7', 'p')}
+                  )
+                  SELECT 1
+                  FROM person_emails pe
+                  WHERE pe.email_norm IS NOT NULL AND pe.email_norm <> ''
+                    AND (
+                      EXISTS (
+                        SELECT 1 FROM public.crm_email_suppressions s
+                        WHERE s.email_norm = pe.email_norm AND s.status = 'suppressed'
+                      )
+                      OR EXISTS (
+                        SELECT 1 FROM public.crm_people wp
+                        LEFT JOIN public.crm_email_suppressions rs
+                          ON rs.org_id = wp.org_id AND rs.email_norm = pe.email_norm
+                        WHERE wp.consent_state = 'withdrawn'
+                          AND NOT (rs.status = 'reconsented' AND rs.reconsented_at IS NOT NULL AND rs.reconsented_at >= wp.updated_at)
+                          AND (
+                            wp.primary_email_norm = pe.email_norm
+                            OR (jsonb_typeof(wp.emails_json) = 'array' AND wp.emails_json ? pe.email_norm)
+                            OR (jsonb_typeof(wp.custom_fields->'secondary_emails') = 'array' AND (wp.custom_fields->'secondary_emails') ? pe.email_norm)
+                            OR ${buildLegacyCustomFieldsEmailMatchSql('pe.email_norm', '$7', 'wp')}
+                            OR EXISTS (
+                              SELECT 1 FROM public.crm_contact_email_identities wi
+                              WHERE wi.person_id = wp.id AND wi.email_norm = pe.email_norm
+                            )
+                          )
+                      )
+                    )
+                ) AS is_email_suppressed
+         FROM public.crm_cadence_runs r
+         JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+         JOIN public.crm_mailboxes mb ON mb.org_id = r.org_id AND mb.id = r.mailbox_id
+         WHERE r.id = $1 AND r.person_id = $2 AND r.mailbox_id = $3
+           AND lower(btrim(p.primary_email_norm)) = $4 AND p.archived_at IS NULL
+           AND r.current_step = $6
+           AND (NOT $5::boolean OR r.next_run_at IS NULL OR r.next_run_at <= now())
+         FOR UPDATE OF r SKIP LOCKED`,
+        [cadenceRunId, requiredPersonId, requiredMailboxId, requiredRecipientEmail, opts.scheduled === true, requiredStepIdx, LEGACY_CUSTOM_FIELD_EMAIL_KEYS],
+      );
+      if (
+        !current ||
+        current.status !== 'active' ||
+        Number(current.current_step) !== requiredStepIdx ||
+        (current.person_id !== undefined && String(current.person_id) !== requiredPersonId) ||
+        (current.mailbox_id !== undefined && String(current.mailbox_id) !== requiredMailboxId) ||
+        (current.primary_email_norm !== undefined &&
+          String(current.primary_email_norm ?? '').trim().toLowerCase() !== requiredRecipientEmail)
+      ) {
+        return 'noop';
+      }
+      if (current.consent_state === 'withdrawn' || current.is_email_suppressed === true) return 'stopped_consent';
+      if (current.has_inbound_reply) return 'stopped_reply';
+      if (!assessMailboxSyncHealth(current.mailbox_cursor_json, { now, maxStaleMs, requireFreshSync }).healthy) {
+        return 'deferred_mailbox_unhealthy';
+      }
+      const latestHold = await commercialHold(person.id);
+      if (latestHold === 'noop') return 'noop';
+      if (latestHold) return (await markPausedForEligibility(latestHold)).outcome;
+      const claim = await client.query<{ reclaimed?: boolean }>(
+        `INSERT INTO public.crm_cadence_dispatch_claims (org_id, run_id, step_index, transport)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (org_id, run_id, step_index) DO UPDATE
+           SET receipt_id = NULL, acknowledged_at = NULL
+           WHERE starts_with(public.crm_cadence_dispatch_claims.receipt_id, $5)
+         RETURNING (xmax <> 0) AS reclaimed`,
+        [ctx.orgId, cadenceRunId, stepIdx, transport, CADENCE_DISPATCH_RELEASED_PREFIX],
+      );
+      if (claim.rowCount !== 1) return 'noop';
+      if (transport === 'adapter' && isLivePostgresPool(deps.pool)) {
+        const reserved = await reserveMailboxDailySendSlotOnClient(client, {
+          mailboxId,
+          dailyCap: dailySendCap,
+          now,
+        });
+        if (!reserved.allowed) {
+          throw new DailyCapExceededRollback();
+        }
+      }
+      if (claim.rows[0]?.reclaimed === true) {
+        const auditSourceKind =
+          ctx.sourceKind === 'ui' ||
+          ctx.sourceKind === 'api' ||
+          ctx.sourceKind === 'agent' ||
+          ctx.sourceKind === 'flow' ||
+          ctx.sourceKind === 'sync' ||
+          ctx.sourceKind === 'bulk' ||
+          ctx.sourceKind === 'cli'
+            ? ctx.sourceKind
+            : 'flow';
+        const auditActorKind =
+          ctx.actorKind === 'person' ||
+          ctx.actorKind === 'agent' ||
+          ctx.actorKind === 'flow' ||
+          ctx.actorKind === 'sync'
+            ? ctx.actorKind
+            : 'flow';
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json, occurred_at)
+           VALUES ($1, 'cadence_run', $2::uuid, 'cadence_dispatch.reclaimed_for_retry', $3, $4, $5, $6::jsonb, clock_timestamp())`,
+          [
+            ctx.orgId,
+            cadenceRunId,
+            auditSourceKind,
+            auditActorKind,
+            ctx.actorId || 'crm-durable-worker',
+            JSON.stringify({ run_id: cadenceRunId, step_index: stepIdx, transport }),
+          ],
+        );
+      }
+      return 'claimed';
+    });
+  } catch (err) {
+    if (err instanceof DailyCapExceededRollback) {
+      const result = await withOrgTx(deps.pool, ctx.orgId, client => client.query(
+        `UPDATE public.crm_cadence_runs SET next_run_at = $2::timestamptz + interval '12 hours', updated_at = now()
+         WHERE id = $1 AND status = 'active' AND current_step = $3`,
+        [cadenceRunId, now.toISOString(), stepIdx],
+      ));
+      return { cadenceRunId, outcome: result.rowCount ? 'deferred_daily_cap' : 'noop' };
+    }
+    throw err;
+  }
   if (decision === 'stopped_consent') return markStopped(decision, 'Recipient withdrew consent');
   if (decision === 'stopped_reply') return markStopped(decision, 'Inbound reply detected on mailbox timeline');
   if (decision === 'deferred_mailbox_unhealthy') {
@@ -975,6 +1590,8 @@ export async function advanceRepCadenceStep(
   }
 
   let externalMessageId: string;
+  let sentThreadId: string | null = null;
+  let sentRfcMessageId: string | null = null;
   if (deps.shadow?.enabled) {
     const sunk = await dispatchCrmShadowWebhook(
       deps.shadow,
@@ -1014,12 +1631,14 @@ export async function advanceRepCadenceStep(
     };
     const sent = sealedSend ? await sealedSend(message) : await adapter!.send(message, { accessToken });
     externalMessageId = sent.externalMessageId;
+    sentThreadId = sent.threadId ?? null;
+    sentRfcMessageId = sent.rfcMessageId ?? null;
   } else {
     externalMessageId = `cadence_sbx_${idempotencyKey}`;
   }
 
   // Save the acknowledgement independently of history ingestion and advancement.
-  if (typeof externalMessageId !== 'string' || !externalMessageId.trim()) {
+  if (typeof externalMessageId !== 'string' || !externalMessageId.trim() || isReleasedDispatchReceipt(externalMessageId)) {
     throw new Error('Missing cadence dispatch receipt');
   }
   await withOrgTx(deps.pool, ctx.orgId, async client => {
@@ -1050,6 +1669,8 @@ export async function advanceRepCadenceStep(
   const redacted = applyPrivacyTier(
     {
       externalMessageId,
+      threadId: sentThreadId,
+      rfcMessageId: sentRfcMessageId,
       direction: 'outbound',
       fromEmail: String(state.mailbox.email_address),
       toEmails: [toEmail],
@@ -1085,10 +1706,20 @@ export async function advanceRepCadenceStep(
   };
 }
 
+export interface ChunkedCsvIngestErrorEntry {
+  rowIndex: number;
+  sourceRowNumber: number;
+  uniqueValue: string;
+  code: string;
+  message: string;
+}
+
 /**
- * 4. Chunked Durable CSV Bulk Ingest Workflow with RFC-4180 Error Report Generation:
- * Processes large CSV imports in bounded transactional chunks (default 250 rows/chunk)
- * and builds an RFC-4180 downloadable error report CSV ready for R2 upload.
+ * 4. Chunked Durable CSV Bulk Ingest Workflow with Atomic Per-Chunk Receipts & Honest Reconciliation:
+ * Processes large CSV imports in bounded transactional chunks (default 250 rows/chunk),
+ * commits each chunk atomically with `crm_import_manifest_chunks` + `crm_import_manifest_rows`
+ * + manifest progress so interrupted or concurrent imports never duplicate or leave phantom writes,
+ * and never reports `status = 'completed'` or `balanced = true` while `unconfirmed > 0`.
  */
 export async function runChunkedCsvIngest(
   deps: CrmWorkerDeps,
@@ -1098,49 +1729,393 @@ export async function runChunkedCsvIngest(
     uniqueField: string;
     csvText: string;
     chunkSize?: number;
+    chunkIndex?: number;
+    manifestId?: string;
+    fileSha256?: string;
+    resume?: boolean;
+    mapping?: Record<string, string>;
+    restIdempotencyKey?: string | null;
+    onChunkAfterRowRecordingTx?: (chunkIndex: number) => ((client: PoolClient) => Promise<void>) | undefined;
   },
 ): Promise<{
+  manifestId: string | null;
+  status: 'completed' | 'partial' | 'failed';
+  fileSha256: string;
+  resumed: boolean;
+  resumedChunks: number;
   totalRows: number;
+  totalChunks: number;
   chunksProcessed: number;
   processedRows: number;
   failedRows: number;
+  reconciliation: ImportReconciliationSummary;
+  errors: ChunkedCsvIngestErrorEntry[];
   errorCsv: string;
   jobIds: string[];
+  warnings: string[];
 }> {
-  const parsed = parseCsvRecords(input.csvText, input.objectSlug);
+  const actualSha = sha256Hex(input.csvText);
+  if (input.fileSha256 !== undefined && input.fileSha256.trim().toLowerCase() !== actualSha) {
+    throw new CrmDomainError(
+      409,
+      'IMPORT_MANIFEST_MISMATCH',
+      'Supplied file_sha256 does not match the SHA-256 digest of csv_text',
+      {
+        expected_file_sha256: input.fileSha256.trim().toLowerCase(),
+        actual_file_sha256: actualSha,
+      },
+    );
+  }
+  const parsed = parseCsvRecords(input.csvText, input.objectSlug, input.mapping);
+  if (parsed.fatalError) {
+    throw parsed.fatalError;
+  }
+  const fileSha256 = actualSha;
   const chunkSize = Math.max(1, Math.min(input.chunkSize ?? 250, 1000));
-  let processedRows = 0;
-  let failedRows = 0;
-  let chunksProcessed = 0;
-  const jobIds: string[] = [];
-  const errorLines = ['row_index,unique_value,error'];
-
   const csvEscape = (v: string) =>
     /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 
-  for (let offset = 0; offset < parsed.rows.length; offset += chunkSize) {
-    const slice = parsed.rows.slice(offset, offset + chunkSize);
-    const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
-    chunksProcessed += 1;
-    jobIds.push(String(job.id));
-    processedRows += Number(job.processed_rows ?? 0);
-    failedRows += Number(job.failed_rows ?? 0);
+  const parseRejectedRows: ImportManifestRowInput[] = [];
+  const parseErrorsByRow = new Map<number, Array<{ code: string; message: string }>>();
+  for (const err of parsed.errors) {
+    if (err.code === 'INCONSISTENT_ROW_WIDTH') {
+      parseRejectedRows.push({
+        sourceRowNumber: err.sourceRowNumber ?? err.rowIndex + 1,
+        chunkIndex: null,
+        disposition: 'rejected',
+        uniqueValue: '',
+        errorCode: 'INCONSISTENT_ROW_WIDTH',
+        errorMessage: err.message,
+      });
+      continue;
+    }
+    const list = parseErrorsByRow.get(err.rowIndex) ?? [];
+    list.push({ code: err.code ?? 'INVALID_CSV_VALUE', message: err.message });
+    parseErrorsByRow.set(err.rowIndex, list);
+  }
 
-    const errs = (job.error_summary_json as Array<{ rowIndex: number; message: string }>) ?? [];
-    for (const e of errs) {
-      const globalIdx = offset + e.rowIndex + 1;
-      const keyVal = String(slice[e.rowIndex]?.[input.uniqueField] ?? '');
-      errorLines.push(`${globalIdx},${csvEscape(keyVal)},${csvEscape(e.message)}`);
+  const validIndexedRows: Array<{ sourceRowNumber: number; row: Record<string, unknown> }> = [];
+  for (let i = 0; i < parsed.rows.length; i++) {
+    const row = parsed.rows[i]!;
+    const sourceRowNumber = parsed.rowSourceNumbers[i] ?? i + 1;
+    const rowParseErrors = parseErrorsByRow.get(i);
+    if (rowParseErrors && rowParseErrors.length > 0) {
+      const keyVal = String(row[input.uniqueField] ?? '');
+      parseRejectedRows.push({
+        sourceRowNumber,
+        chunkIndex: null,
+        disposition: 'rejected',
+        uniqueValue: keyVal,
+        errorCode: rowParseErrors[0]!.code,
+        errorMessage: rowParseErrors.map((e) => e.message).join('; '),
+      });
+      continue;
+    }
+    validIndexedRows.push({ sourceRowNumber, row });
+  }
+
+  const totalSourceRows = validIndexedRows.length + parseRejectedRows.length;
+  const totalChunks = Math.ceil(validIndexedRows.length / chunkSize);
+
+  const canUseManifest =
+    typeof deps.repo.getOrCreateImportManifest === 'function' &&
+    typeof deps.repo.recordImportManifestRows === 'function' &&
+    typeof deps.repo.updateImportManifestProgress === 'function' &&
+    typeof deps.repo.getImportManifest === 'function' &&
+    isLivePostgresPool(deps.pool);
+
+  let manifestId: string | null = null;
+  let resumed = false;
+  const committedChunks = new Set<number>();
+
+  const parseCommittedIndices = (raw: unknown): number[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: number[] = [];
+    for (const idx of raw) {
+      const n =
+        typeof idx === 'number'
+          ? idx
+          : typeof idx === 'string' && /^\d+$/.test(idx.trim())
+            ? Number(idx.trim())
+            : NaN;
+      if (Number.isInteger(n) && n >= 0) out.push(n);
+    }
+    return out;
+  };
+  const collectCommittedFromSnapshot = (
+    snapshot: { manifest?: { committed_chunks_json?: unknown }; chunks?: Array<{ status: string; chunk_index: number }> } | null,
+  ): number[] => {
+    if (!snapshot) return [...committedChunks].sort((a, b) => a - b);
+    const merged = new Set<number>(parseCommittedIndices(snapshot.manifest?.committed_chunks_json));
+    if (Array.isArray(snapshot.chunks)) {
+      for (const ch of snapshot.chunks) {
+        if (ch.status === 'committed' && Number.isInteger(Number(ch.chunk_index)) && Number(ch.chunk_index) >= 0) {
+          merged.add(Number(ch.chunk_index));
+        }
+      }
+    }
+    return [...merged].sort((a, b) => a - b);
+  };
+
+  if (canUseManifest) {
+    const created = await deps.repo.getOrCreateImportManifest(ctx, {
+      manifestId: input.manifestId,
+      objectSlug: input.objectSlug,
+      uniqueField: input.uniqueField,
+      fileSha256,
+      mapping: input.mapping,
+      chunkSize,
+      totalSourceRows,
+      totalChunks,
+      resume: Boolean(input.resume || input.manifestId),
+      restIdempotencyKey: input.restIdempotencyKey ?? null,
+    });
+    manifestId = created.manifest.id;
+    resumed = created.resumed;
+    for (const idx of parseCommittedIndices(created.manifest.committed_chunks_json)) {
+      committedChunks.add(idx);
+    }
+    if (parseRejectedRows.length > 0) {
+      await deps.repo.recordImportManifestRows(ctx, manifestId, parseRejectedRows);
     }
   }
 
+  let chunksProcessed = 0;
+  let resumedChunks = 0;
+  const jobIds: string[] = [];
+  const inMemoryRows = new Map<number, ImportManifestRowInput>();
+  for (const r of parseRejectedRows) {
+    inMemoryRows.set(r.sourceRowNumber, r);
+  }
+
+  for (let offset = 0; offset < validIndexedRows.length; offset += chunkSize) {
+    const chunkIndex = Math.floor(offset / chunkSize);
+    if (input.chunkIndex !== undefined && chunkIndex !== input.chunkIndex) {
+      continue;
+    }
+    if (committedChunks.has(chunkIndex)) {
+      resumedChunks += 1;
+      continue;
+    }
+
+    const indexedSlice = validIndexedRows.slice(offset, offset + chunkSize);
+    const slice = indexedSlice.map((entry) => entry.row);
+    const canExecuteAtomically =
+      canUseManifest &&
+      Boolean(manifestId) &&
+      typeof deps.repo.executeImportManifestChunk === 'function';
+
+    try {
+      if (canExecuteAtomically && manifestId) {
+        const chunkOut = await deps.repo.executeImportManifestChunk(ctx, {
+          manifestId,
+          chunkIndex,
+          rowStart: offset,
+          totalSourceRows,
+          totalChunks,
+          objectSlug: input.objectSlug,
+          uniqueField: input.uniqueField,
+          indexedRows: indexedSlice,
+          onAfterRowRecordingTx: input.onChunkAfterRowRecordingTx?.(chunkIndex),
+        });
+        for (const idx of chunkOut.committedChunks) {
+          committedChunks.add(idx);
+        }
+        if (chunkOut.alreadyCommitted) {
+          resumedChunks += 1;
+        } else {
+          chunksProcessed += 1;
+          if (chunkOut.jobId) jobIds.push(chunkOut.jobId);
+          for (const rowRec of chunkOut.rows) {
+            inMemoryRows.set(rowRec.sourceRowNumber, rowRec);
+          }
+        }
+      } else {
+        const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
+        chunksProcessed += 1;
+        jobIds.push(String(job.id));
+
+        const chunkRows: ImportManifestRowInput[] = [];
+        const rawDispositions = Array.isArray((job as { rowDispositions?: unknown }).rowDispositions)
+          ? ((job as { rowDispositions: BulkIngestRowDisposition[] }).rowDispositions)
+          : null;
+
+        if (rawDispositions && rawDispositions.length > 0) {
+          for (const disp of rawDispositions) {
+            const entry = indexedSlice[disp.rowIndex];
+            const sourceRowNumber = entry ? entry.sourceRowNumber : offset + disp.rowIndex + 1;
+            const rowRec: ImportManifestRowInput = {
+              sourceRowNumber,
+              chunkIndex,
+              disposition: disp.disposition,
+              recordId: disp.recordId ?? null,
+              uniqueValue: disp.uniqueValue ?? String(slice[disp.rowIndex]?.[input.uniqueField] ?? ''),
+              errorCode: disp.errorCode ?? null,
+              errorMessage: disp.errorMessage ?? null,
+            };
+            chunkRows.push(rowRec);
+            inMemoryRows.set(sourceRowNumber, rowRec);
+          }
+        } else {
+          // Fallback for unit-test mock repositories that omit `rowDispositions`
+          const errs = (job.error_summary_json as Array<{ rowIndex: number; code?: string; message: string }>) ?? [];
+          const errBySliceIdx = new Map<number, { code?: string; message: string }>();
+          for (const e of errs) {
+            errBySliceIdx.set(e.rowIndex, { code: e.code, message: e.message });
+          }
+          for (let j = 0; j < indexedSlice.length; j++) {
+            const entry = indexedSlice[j]!;
+            const err = errBySliceIdx.get(j);
+            const uniqueValue = String(entry.row[input.uniqueField] ?? '');
+            const rowRec: ImportManifestRowInput = err
+              ? {
+                  sourceRowNumber: entry.sourceRowNumber,
+                  chunkIndex,
+                  disposition: 'rejected',
+                  uniqueValue,
+                  errorCode: err.code ?? 'INGEST_ERROR',
+                  errorMessage: err.message,
+                }
+              : {
+                  sourceRowNumber: entry.sourceRowNumber,
+                  chunkIndex,
+                  disposition: 'created',
+                  uniqueValue,
+                };
+            chunkRows.push(rowRec);
+            inMemoryRows.set(entry.sourceRowNumber, rowRec);
+          }
+        }
+
+        if (canUseManifest && manifestId) {
+          await deps.repo.recordImportManifestRows(ctx, manifestId, chunkRows);
+          committedChunks.add(chunkIndex);
+          const partialReconciliation = summarizeImportReconciliation(totalSourceRows, [...inMemoryRows.values()]);
+          const isComplete =
+            partialReconciliation.balanced &&
+            partialReconciliation.unconfirmed === 0 &&
+            committedChunks.size >= totalChunks;
+          await deps.repo.updateImportManifestProgress(ctx, manifestId, {
+            committedChunks: [...committedChunks],
+            reconciliation: partialReconciliation,
+            status: isComplete ? 'completed' : 'running',
+          });
+        } else {
+          committedChunks.add(chunkIndex);
+        }
+      }
+    } catch (err) {
+      if (canUseManifest && manifestId) {
+        const snapshot = await deps.repo.getImportManifest(ctx, manifestId).catch(() => null);
+        const committedFromDb = collectCommittedFromSnapshot(
+          snapshot as { manifest?: { committed_chunks_json?: unknown }; chunks?: Array<{ status: string; chunk_index: number }> } | null,
+        );
+        const partialRec = summarizeImportReconciliation(
+          totalSourceRows,
+          snapshot ? snapshot.rows : [...inMemoryRows.values()],
+        );
+        await deps.repo
+          .updateImportManifestProgress(ctx, manifestId, {
+            committedChunks: committedFromDb,
+            reconciliation: partialRec,
+            status: committedFromDb.length > 0 ? 'partial' : 'failed',
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  let finalRows: Array<{
+    sourceRowNumber: number;
+    disposition: string;
+    uniqueValue: string;
+    errorCode: string;
+    errorMessage: string;
+  }>;
+
+  if (canUseManifest && manifestId) {
+    const stored = await deps.repo.getImportManifest(ctx, manifestId);
+    const dbCommitted = collectCommittedFromSnapshot(
+      stored as { manifest?: { committed_chunks_json?: unknown }; chunks?: Array<{ status: string; chunk_index: number }> },
+    );
+    if (dbCommitted.length > 0 || committedChunks.size === 0) {
+      committedChunks.clear();
+      for (const idx of dbCommitted) committedChunks.add(idx);
+    }
+    finalRows = stored.rows.map((r) => ({
+      sourceRowNumber: r.source_row_number,
+      disposition: r.disposition,
+      uniqueValue: r.unique_value ?? '',
+      errorCode: r.error_code ?? '',
+      errorMessage: r.error_message ?? '',
+    }));
+  } else {
+    finalRows = [...inMemoryRows.values()]
+      .sort((a, b) => a.sourceRowNumber - b.sourceRowNumber)
+      .map((r) => ({
+        sourceRowNumber: r.sourceRowNumber,
+        disposition: r.disposition,
+        uniqueValue: r.uniqueValue ?? '',
+        errorCode: r.errorCode ?? '',
+        errorMessage: r.errorMessage ?? '',
+      }));
+  }
+
+  const reconciliation = summarizeImportReconciliation(totalSourceRows, finalRows);
+  const allChunksCommitted = totalChunks === 0 || committedChunks.size >= totalChunks;
+  const finalStatus: 'completed' | 'partial' | 'failed' =
+    allChunksCommitted && reconciliation.balanced && reconciliation.unconfirmed === 0
+      ? 'completed'
+      : committedChunks.size > 0 || finalRows.length > 0
+        ? 'partial'
+        : 'failed';
+  if (canUseManifest && manifestId) {
+    await deps.repo.updateImportManifestProgress(ctx, manifestId, {
+      committedChunks: [...committedChunks],
+      reconciliation,
+      status: finalStatus,
+    });
+  }
+
+  const errors: ChunkedCsvIngestErrorEntry[] = [];
+  const errorLines = ['row_index,unique_value,error'];
+  for (const row of finalRows) {
+    if (row.disposition === 'rejected') {
+      errors.push({
+        rowIndex: row.sourceRowNumber - 1,
+        sourceRowNumber: row.sourceRowNumber,
+        uniqueValue: row.uniqueValue,
+        code: row.errorCode || 'INGEST_ERROR',
+        message: row.errorMessage || 'Rejected',
+      });
+      errorLines.push(`${row.sourceRowNumber},${csvEscape(row.uniqueValue)},${csvEscape(row.errorMessage || 'Rejected')}`);
+    }
+  }
+
+  const processedRows =
+    reconciliation.created +
+    reconciliation.updated +
+    reconciliation.matched_unchanged +
+    reconciliation.consolidated_duplicate;
+  const failedRows = reconciliation.rejected;
+
   return {
-    totalRows: parsed.rawRowCount,
+    manifestId,
+    status: finalStatus,
+    fileSha256,
+    resumed,
+    resumedChunks,
+    totalRows: totalSourceRows,
+    totalChunks,
     chunksProcessed,
     processedRows,
     failedRows,
+    reconciliation,
+    errors,
     errorCsv: errorLines.join('\n'),
     jobIds,
+    warnings: parsed.warnings,
   };
 }
 

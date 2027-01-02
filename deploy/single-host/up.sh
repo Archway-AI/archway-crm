@@ -39,10 +39,8 @@ CRM_PORTAL_SIGNING_SECRET=$(openssl rand -hex 24)
 CRM_COMMERCE_WEBHOOK_SECRET=$(openssl rand -hex 24)
 CRM_VAULT_MASTER_KEY=$(openssl rand -hex 32)
 CRM_PUBLIC_BASE_URL=http://127.0.0.1:4201
-CRM_PUBLIC_API_URL=http://127.0.0.1:4201
-PORTALS_URL=http://127.0.0.1:4321
 CRM_APP_URL=http://127.0.0.1:3020
-CRM_APP_PUBLIC_URL=http://127.0.0.1:3020
+CRM_PORTALS_URL=http://127.0.0.1:4321
 ARCHWAY_CRM_ORG_ID=org_demo
 ARCHWAY_CRM_WORKER_ORGS=org_demo
 CRM_MAIL_PROVIDER=sandbox
@@ -97,11 +95,11 @@ STOP_ENV_FILE="${CRM_ENV_FILE:-deploy/.env}"
 
 echo ""
 echo "Archway CRM standalone stack is running."
-echo "  Workspace UI       http://127.0.0.1:3020/today"
-echo "  First-run Sign-in  http://127.0.0.1:3020/sign-in"
-echo "  API Explorer       http://127.0.0.1:4201/v1/docs"
-echo "  OpenAPI 3.1 JSON   http://127.0.0.1:4201/v1/openapi.json"
-echo "  Public Portals     http://127.0.0.1:4321/"
+echo "  Workspace UI       ${CRM_APP_URL:-http://127.0.0.1:3020}/today"
+echo "  First-run Sign-in  ${CRM_APP_URL:-http://127.0.0.1:3020}/sign-in"
+echo "  API Explorer       ${CRM_PUBLIC_BASE_URL:-http://127.0.0.1:4201}/v1/docs"
+echo "  OpenAPI 3.1 JSON   ${CRM_PUBLIC_BASE_URL:-http://127.0.0.1:4201}/v1/openapi.json"
+echo "  Public Portals     ${CRM_PORTALS_URL:-http://127.0.0.1:4321}/"
 echo "  Secrets file       ${ENV_FILE}"
 echo "  Stop stack         docker compose --env-file ${STOP_ENV_FILE} -f deploy/docker-compose.prod.yml down"
 echo "  Optional Temporal  docker compose --env-file ${STOP_ENV_FILE} -f deploy/docker-compose.prod.yml --profile temporal up -d temporal"

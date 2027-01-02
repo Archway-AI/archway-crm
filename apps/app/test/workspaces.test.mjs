@@ -42,7 +42,8 @@ test('Deal drafts explain the effect of saving and link access', () => {
   const { DealRoomSellerPanel } = require('../src/components/DealRoomSellerPanel.tsx');
   const props = { dealTitle: 'Renewal', dealId: 'deal', quotes: [{ id: 'q', status: 'sent', version_num: 1, title: 'Original' }], nextVersionNum: 2 };
   const draft = render(CpqQuoteBuilder, props);
-  assert.match(draft, /Saving updates the deal amount and currency/);
+  assert.match(draft, /Update deal amount and currency when saving draft/);
+  assert.match(draft, /Saving keeps the deal amount unchanged unless checked above/);
   assert.match(draft, /Earlier links still show their original quote/);
   const total = draft.split('<strong>Total</strong>')[1]?.split('</section>')[0];
   assert.match(total, /<strong aria-live="polite">Total unavailable<\/strong>/);

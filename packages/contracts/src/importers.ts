@@ -1,11 +1,77 @@
-import { parseCsvRecords } from './csv.js';
+import { CsvMalformedError, parseCsvRecords } from './csv.js';
+import {
+  isValidIsoCurrency,
+  normalizeIsoCurrency,
+  parseCanonicalMoney,
+  parseMoneyCents,
+  parseMoneyCentsDetailed,
+  type ParsedMoneyResult,
+} from './money.js';
 import { normalizeDomain, normalizeEmail, slugify } from './normalize.js';
+
+export { isValidIsoCurrency, parseMoneyCents, parseMoneyCentsDetailed, type ParsedMoneyResult };
 
 export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo';
 
 export type MigrationNumberFormat = 'auto' | 'us' | 'eu';
 
+export type MigrationDateFormat = 'auto' | 'iso' | 'mdy' | 'dmy';
+
+export interface ParsedImportDateResult {
+  ok: boolean;
+  date?: string;
+  code?: 'AMBIGUOUS_DATE_FORMAT' | 'INVALID_DATE';
+  message?: string;
+}
+
 export type MigrationConsentState = 'unknown' | 'granted' | 'withdrawn';
+
+export type StageMatchKind =
+  | 'exact_configured'
+  | 'operator_mapped'
+  | 'vendor_default'
+  | 'ambiguous_rejected'
+  | 'unmapped';
+
+export type MigrationCurrencyConflictCode =
+  | 'CURRENCY_CONFLICT'
+  | 'UNRECOGNIZED_CURRENCY_COLUMN'
+  | 'INVALID_CURRENCY_CODE';
+
+export type MigrationParseConflictCode =
+  | MigrationCurrencyConflictCode
+  | 'AMBIGUOUS_DATE_FORMAT';
+
+export interface MigrationParseConflict {
+  object: 'company' | 'person' | 'deal';
+  reason:
+    | 'invalid_currency'
+    | 'currency_conflict'
+    | 'CURRENCY_CHANGE_REQUIRES_AMOUNT'
+    | 'invalid_amount'
+    | 'ambiguous_date'
+    | 'unmapped_stage'
+    | 'ambiguous_stage'
+    | 'malformed_csv_row';
+  code?: MigrationParseConflictCode;
+  currency_columns?: string[];
+  incoming_title?: string;
+  incoming_name?: string;
+  incoming_email?: string;
+  incoming_domain?: string;
+  incoming_external_id?: string | null;
+  incoming_currency?: string;
+  incoming_amount?: string;
+  incoming_amount_cents?: number;
+  incoming_stage?: string;
+  incoming_close_date?: string;
+  source_row_number?: number;
+  line?: number;
+  message?: string;
+  matched_ids: string[];
+  existing_external_ids: string[];
+  action: 'skipped';
+}
 
 export interface NormalizedMigrationBundle {
   source: MigrationSource;
@@ -13,6 +79,9 @@ export interface NormalizedMigrationBundle {
   people: Array<Record<string, unknown>>;
   deals: Array<Record<string, unknown>>;
   listAssignments: Array<{ listSlug: string; listName: string; email: string }>;
+  won_revenue_by_quarter: Record<string, Record<string, number>>;
+  unattributed_won_cents: number;
+  conflicts: MigrationParseConflict[];
   warnings: string[];
 }
 
@@ -35,38 +104,109 @@ export interface ParseIncumbentOptions {
   validStages?: readonly PipelineStageRef[];
   validStagesByPipeline?: ReadonlyMap<string, readonly PipelineStageRef[]>;
   numberFormat?: MigrationNumberFormat;
+  dateFormat?: MigrationDateFormat;
+  stageMap?: Readonly<Record<string, string>>;
+  confirmAmbiguousMatches?: boolean;
+  /**
+   * When true (used by CrmPhase4Repository.executeIncumbentMigration), amounts without an explicit
+   * currency that fail only precision/ambiguity under the default 2-decimal assumption (e.g.
+   * `1.250` on an existing KWD deal) are deferred to the DB reconciliation stage so the persisted
+   * record currency can be resolved before scaling or quarantining.
+   */
+  deferUnqualifiedMoneyPrecision?: boolean;
 }
 
-export interface ParsedMoneyResult {
-  cents: number | undefined;
-  detectedCurrency?: string;
-  ambiguous?: boolean;
-  invalid?: boolean;
-  warning?: string;
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+function computeSlugCollisionHash(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1].map((n) => n.toString(16).padStart(8, '0')).join('');
 }
 
-const KNOWN_ISO_CURRENCIES = new Set([
-  'AED', 'AFN', 'ALL', 'AMD', 'ANG', 'AOA', 'ARS', 'AUD', 'AWG', 'AZN',
-  'BAM', 'BBD', 'BDT', 'BGN', 'BHD', 'BIF', 'BMD', 'BND', 'BOB', 'BRL',
-  'BSD', 'BTN', 'BWP', 'BYN', 'BZD', 'CAD', 'CDF', 'CHF', 'CLP', 'CNY',
-  'COP', 'CRC', 'CUP', 'CVE', 'CZK', 'DJF', 'DKK', 'DOP', 'DZD', 'EGP',
-  'ERN', 'ETB', 'EUR', 'FJD', 'FKP', 'GBP', 'GEL', 'GHS', 'GIP', 'GMD',
-  'GNF', 'GTQ', 'GYD', 'HKD', 'HNL', 'HTG', 'HUF', 'IDR', 'ILS', 'INR',
-  'IQD', 'IRR', 'ISK', 'JMD', 'JOD', 'JPY', 'KES', 'KGS', 'KHR', 'KMF',
-  'KPW', 'KRW', 'KWD', 'KYD', 'KZT', 'LAK', 'LBP', 'LKR', 'LRD', 'LSL',
-  'LYD', 'MAD', 'MDL', 'MGA', 'MKD', 'MMK', 'MNT', 'MOP', 'MRU', 'MUR',
-  'MVR', 'MWK', 'MXN', 'MYR', 'MZN', 'NAD', 'NGN', 'NIO', 'NOK', 'NPR',
-  'NZD', 'OMR', 'PAB', 'PEN', 'PGK', 'PHP', 'PKR', 'PLN', 'PYG', 'QAR',
-  'RON', 'RSD', 'RUB', 'RWF', 'SAR', 'SBD', 'SCR', 'SDG', 'SEK', 'SGD',
-  'SHP', 'SLE', 'SOS', 'SRD', 'SSP', 'STN', 'SVC', 'SYP', 'SZL', 'THB',
-  'TJS', 'TMT', 'TND', 'TOP', 'TRY', 'TTD', 'TWD', 'TZS', 'UAH', 'UGX',
-  'USD', 'UYU', 'UZS', 'VES', 'VND', 'VUV', 'WST', 'XAF', 'XCD', 'XOF',
-  'XPF', 'YER', 'ZAR', 'ZMW', 'ZWL',
-]);
+export function normalizeBaseListSlug(listName: string): string {
+  const base = slugify(listName, {
+    prefix: 'l',
+    maxLength: 62,
+    fallback: 'imported_list',
+    collapseUnderscores: true,
+    trimTrailingAfterSlice: true,
+  });
+  return base.length < 2 ? `l_${base}` : base;
+}
 
-const EU_DEFAULT_CURRENCIES = new Set([
-  'EUR', 'DKK', 'NOK', 'SEK', 'PLN', 'CZK', 'HUF', 'RON', 'BGN', 'ISK', 'TRY', 'BRL', 'ARS', 'CLP', 'COP', 'UYU',
-]);
+export function disambiguateListSlug(
+  listName: string,
+  takenSlugs: ReadonlySet<string>,
+  baseSlugInput?: string,
+): string {
+  const base = baseSlugInput ?? normalizeBaseListSlug(listName);
+  const fullHash = computeSlugCollisionHash(listName.trim().toLowerCase());
+  for (const hexLen of [4, 6, 8]) {
+    const suffix = fullHash.slice(0, hexLen);
+    const maxPrefix = Math.max(1, 62 - 1 - suffix.length);
+    const prefix = base.slice(0, maxPrefix).replace(/_+$/, '') || 'l';
+    const candidate = `${prefix}_${suffix}`;
+    if (!takenSlugs.has(candidate)) return candidate;
+  }
+  for (let n = 2; n < 10_000; n++) {
+    const suffix = `${fullHash.slice(0, 4)}_${n}`;
+    const maxPrefix = Math.max(1, 62 - 1 - suffix.length);
+    const prefix = base.slice(0, maxPrefix).replace(/_+$/, '') || 'l';
+    const candidate = `${prefix}_${suffix}`;
+    if (!takenSlugs.has(candidate)) return candidate;
+  }
+  return `${base.slice(0, 50)}_${fullHash.slice(0, 8)}`;
+}
 
 const OPEN_STAGE_FALLBACKS: Record<string, readonly string[]> = {
   qualification: ['qualification', 'inbound_application', 'inbound_mql', 'warm_intro', 'new_brief', 'discovery'],
@@ -102,6 +242,9 @@ const BOUNCE_INDICATOR_COLUMNS = [
   'email_bounced_reason',
   'emailbounceddate',
   'email_bounced_date',
+  'email_hard_bounce_reason',
+  'hs_email_hard_bounce_reason',
+  'hard_bounce_reason',
 ] as const;
 
 const CONSENT_STATUS_COLUMNS = [
@@ -111,6 +254,25 @@ const CONSENT_STATUS_COLUMNS = [
   'email_consent',
   'email_opt_in',
 ] as const;
+
+const OPT_OUT_FLAG_COLUMN_SET = new Set<string>(OPT_OUT_FLAG_COLUMNS);
+const BOUNCE_INDICATOR_COLUMN_SET = new Set<string>(BOUNCE_INDICATOR_COLUMNS);
+const CONSENT_STATUS_COLUMN_SET = new Set<string>(CONSENT_STATUS_COLUMNS);
+
+export const SUBSCRIPTION_OPT_OUT_COLUMN_RE =
+  /^(?:opted_out_of_email|hs_email_optout|unsubscribed_from)(?:_|$)/i;
+
+export function isOptOutFlagColumn(normalizedHeader: string): boolean {
+  return OPT_OUT_FLAG_COLUMN_SET.has(normalizedHeader) || SUBSCRIPTION_OPT_OUT_COLUMN_RE.test(normalizedHeader);
+}
+
+export function isConsentImportColumn(normalizedHeader: string): boolean {
+  return (
+    isOptOutFlagColumn(normalizedHeader) ||
+    BOUNCE_INDICATOR_COLUMN_SET.has(normalizedHeader) ||
+    CONSENT_STATUS_COLUMN_SET.has(normalizedHeader)
+  );
+}
 
 const WITHDRAWN_TOKENS = new Set([
   'opted_out',
@@ -163,17 +325,135 @@ export function deriveImportedDealProbabilityBps(
     : 2500;
 }
 
-function mapStageName(
+/**
+ * Guardrail rejecting negated, pending, conditional, or non-qualifying stage labels so they are
+ * NEVER silently inferred into terminal (closed_won / closed_lost) or qualification stages.
+ */
+const UNSAFE_AMBIGUOUS_STAGE_RE =
+  /\b(?:not\s+won|not\s+closed|unwon|non[\s-]?won|unqualified|not\s+qualified|non[\s-]?qualified|pending|awaiting|countersign(?:ature)?|conditional|subject\s+to|tentative|on\s+hold|stalled)\b/i;
+
+type CanonicalStageBucket = { stageSlug: string; status: 'open' | 'won' | 'lost' };
+
+/**
+ * Exact normalized vendor-default stage labels ONLY (zero broad substring regexes).
+ * Keys are whitespace-collapsed lowercase exact strings.
+ */
+const COMMON_EXACT_STAGE_LABELS: Readonly<Record<string, CanonicalStageBucket>> = {
+  // Qualification / Intake
+  qualification: { stageSlug: 'qualification', status: 'open' },
+  qualified: { stageSlug: 'qualification', status: 'open' },
+  'qualified to buy': { stageSlug: 'qualification', status: 'open' },
+  qualifiedtobuy: { stageSlug: 'qualification', status: 'open' },
+  'appointment scheduled': { stageSlug: 'qualification', status: 'open' },
+  appointmentscheduled: { stageSlug: 'qualification', status: 'open' },
+  inbound: { stageSlug: 'qualification', status: 'open' },
+  'inbound lead': { stageSlug: 'qualification', status: 'open' },
+  'inbound application': { stageSlug: 'qualification', status: 'open' },
+  lead: { stageSlug: 'qualification', status: 'open' },
+  new: { stageSlug: 'qualification', status: 'open' },
+  prospecting: { stageSlug: 'qualification', status: 'open' },
+  'warm intro': { stageSlug: 'qualification', status: 'open' },
+  // Discovery / Demo
+  discovery: { stageSlug: 'discovery', status: 'open' },
+  demo: { stageSlug: 'discovery', status: 'open' },
+  'product demo': { stageSlug: 'discovery', status: 'open' },
+  'technical demo': { stageSlug: 'discovery', status: 'open' },
+  scoping: { stageSlug: 'discovery', status: 'open' },
+  'needs analysis': { stageSlug: 'discovery', status: 'open' },
+  'value proposition': { stageSlug: 'discovery', status: 'open' },
+  'id. decision makers': { stageSlug: 'discovery', status: 'open' },
+  'perception analysis': { stageSlug: 'discovery', status: 'open' },
+  contacted: { stageSlug: 'discovery', status: 'open' },
+  meeting: { stageSlug: 'discovery', status: 'open' },
+  'sample review': { stageSlug: 'discovery', status: 'open' },
+  sample_review: { stageSlug: 'discovery', status: 'open' },
+  'sample sent': { stageSlug: 'discovery', status: 'open' },
+  // Proposal / Quote
+  proposal: { stageSlug: 'proposal', status: 'open' },
+  'proposal/price quote': { stageSlug: 'proposal', status: 'open' },
+  'proposal / price quote': { stageSlug: 'proposal', status: 'open' },
+  'proposal scope': { stageSlug: 'proposal', status: 'open' },
+  quote: { stageSlug: 'proposal', status: 'open' },
+  'quote sent': { stageSlug: 'proposal', status: 'open' },
+  'quote & terms': { stageSlug: 'proposal', status: 'open' },
+  'presentation scheduled': { stageSlug: 'proposal', status: 'open' },
+  presentationscheduled: { stageSlug: 'proposal', status: 'open' },
+  // Negotiation / Review
+  negotiation: { stageSlug: 'negotiation', status: 'open' },
+  'negotiation/review': { stageSlug: 'negotiation', status: 'open' },
+  'negotiation / review': { stageSlug: 'negotiation', status: 'open' },
+  contract: { stageSlug: 'negotiation', status: 'open' },
+  'contract sent': { stageSlug: 'negotiation', status: 'open' },
+  contractsent: { stageSlug: 'negotiation', status: 'open' },
+  'contract review': { stageSlug: 'negotiation', status: 'open' },
+  'decision maker bought-in': { stageSlug: 'negotiation', status: 'open' },
+  'decision maker bought in': { stageSlug: 'negotiation', status: 'open' },
+  decisionmakerboughtin: { stageSlug: 'negotiation', status: 'open' },
+  'sow & deposit': { stageSlug: 'negotiation', status: 'open' },
+  'security & legal': { stageSlug: 'negotiation', status: 'open' },
+  // Terminal Won (STRICT exact labels ONLY)
+  'closed won': { stageSlug: 'closed_won', status: 'won' },
+  closed_won: { stageSlug: 'closed_won', status: 'won' },
+  'closed-won': { stageSlug: 'closed_won', status: 'won' },
+  closedwon: { stageSlug: 'closed_won', status: 'won' },
+  won: { stageSlug: 'closed_won', status: 'won' },
+  'contract signed': { stageSlug: 'closed_won', status: 'won' },
+  // Terminal Lost (STRICT exact labels ONLY)
+  'closed lost': { stageSlug: 'closed_lost', status: 'lost' },
+  closed_lost: { stageSlug: 'closed_lost', status: 'lost' },
+  'closed-lost': { stageSlug: 'closed_lost', status: 'lost' },
+  closedlost: { stageSlug: 'closed_lost', status: 'lost' },
+  lost: { stageSlug: 'closed_lost', status: 'lost' },
+  declined: { stageSlug: 'closed_lost', status: 'lost' },
+  disqualified: { stageSlug: 'closed_lost', status: 'lost' },
+};
+
+const WHOLESALE_SAMPLE_LABELS = new Set([
+  'discovery',
+  'demo',
+  'product demo',
+  'technical demo',
+  'sample review',
+  'sample_review',
+  'sample sent',
+]);
+
+export interface ClassifiedIncumbentStage {
+  stageSlug: string;
+  status: 'open' | 'won' | 'lost';
+  matched: boolean;
+  matchKind: StageMatchKind;
+  reason?: 'ambiguous_stage' | 'unmapped_stage';
+}
+
+function lookupStageMap(
+  raw: string,
+  stageMap?: Readonly<Record<string, string>>,
+): string | undefined {
+  if (!stageMap) return undefined;
+  const trimmed = raw.trim();
+  if (Object.hasOwn(stageMap, trimmed)) return stageMap[trimmed];
+  const lower = trimmed.toLowerCase();
+  for (const [k, v] of Object.entries(stageMap)) {
+    if (k.trim().toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+export function classifyIncumbentStage(
   raw: unknown,
   pipelineSlug = 'sales',
   validStages?: readonly PipelineStageRef[],
-): { stageSlug: string; status: 'open' | 'won' | 'lost'; matched: boolean } {
-  const s = String(raw ?? '').trim().toLowerCase();
+  stageMap?: Readonly<Record<string, string>>,
+): ClassifiedIncumbentStage {
+  const trimmed = String(raw ?? '').trim();
+  const s = trimmed.toLowerCase().replace(/\s+/g, ' ');
   const isWholesale =
     pipelineSlug === 'wholesale' ||
     pipelineSlug.startsWith('wholesale_') ||
     Boolean(validStages?.some((st) => st.slug === 'sample_review'));
 
+  // 1. Exact configured pipeline stage match (slug, normalized slug, or case-insensitive name)
   if (validStages?.length && s) {
     const rawSlug = s.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
     const exact = validStages.find(
@@ -181,19 +461,82 @@ function mapStageName(
     );
     if (exact) {
       const status = exact.stage_category === 'won' || exact.stage_category === 'lost' ? exact.stage_category : 'open';
-      return { stageSlug: exact.slug, status, matched: true };
+      return { stageSlug: exact.slug, status, matched: true, matchKind: 'exact_configured' };
     }
   }
 
-  if (/closed\s*won|\bwon\b|contract\s*signed/.test(s)) return { stageSlug: 'closed_won', status: 'won', matched: true };
-  if (/closed\s*lost|\blost\b|disqualif|declin/.test(s)) return { stageSlug: 'closed_lost', status: 'lost', matched: true };
-  if (isWholesale && /sample|demo|discover/.test(s)) return { stageSlug: 'sample_review', status: 'open', matched: true };
-  if (/sample/.test(s)) return { stageSlug: 'discovery', status: 'open', matched: true };
-  if (/negotiat|decision|contract|review/.test(s)) return { stageSlug: 'negotiation', status: 'open', matched: true };
-  if (/propos|quote|presentation/.test(s)) return { stageSlug: 'proposal', status: 'open', matched: true };
-  if (/discover|demo|scop/.test(s)) return { stageSlug: 'discovery', status: 'open', matched: true };
-  if (/qualif|lead|inbound|new|prospect/.test(s)) return { stageSlug: 'qualification', status: 'open', matched: true };
-  return { stageSlug: 'qualification', status: 'open', matched: false };
+  // 2. Explicit operator-supplied stage_map override
+  if (trimmed && stageMap) {
+    const mappedTarget = lookupStageMap(trimmed, stageMap)?.trim();
+    if (mappedTarget) {
+      const mappedLower = mappedTarget.toLowerCase();
+      const mappedSlug = mappedLower.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+      if (validStages?.length) {
+        const exactTarget = validStages.find(
+          (st) =>
+            st.slug === mappedLower ||
+            st.slug === mappedSlug ||
+            (st.name && st.name.trim().toLowerCase() === mappedLower),
+        );
+        if (exactTarget) {
+          const status =
+            exactTarget.stage_category === 'won' || exactTarget.stage_category === 'lost'
+              ? exactTarget.stage_category
+              : 'open';
+          return { stageSlug: exactTarget.slug, status, matched: true, matchKind: 'operator_mapped' };
+        }
+      } else if (mappedSlug) {
+        const status =
+          mappedSlug === 'closed_won' ? 'won' : mappedSlug === 'closed_lost' ? 'lost' : 'open';
+        return { stageSlug: mappedSlug, status, matched: true, matchKind: 'operator_mapped' };
+      }
+    }
+  }
+
+  // 3. Reject negated / pending / conditional / unqualified phrases BEFORE any vendor default mapping
+  if (s && UNSAFE_AMBIGUOUS_STAGE_RE.test(s)) {
+    return {
+      stageSlug: '',
+      status: 'open',
+      matched: false,
+      matchKind: 'ambiguous_rejected',
+      reason: 'ambiguous_stage',
+    };
+  }
+
+  // 4. Exact source/vendor default label lookup (ZERO substring regexes)
+  if (s) {
+    const vendorDefault = COMMON_EXACT_STAGE_LABELS[s];
+    if (vendorDefault) {
+      if (isWholesale && WHOLESALE_SAMPLE_LABELS.has(s)) {
+        return { stageSlug: 'sample_review', status: 'open', matched: true, matchKind: 'vendor_default' };
+      }
+      return {
+        stageSlug: vendorDefault.stageSlug,
+        status: vendorDefault.status,
+        matched: true,
+        matchKind: 'vendor_default',
+      };
+    }
+  }
+
+  // 5. Unmapped stage — NEVER silently default to closed_won, closed_lost, or qualification
+  return {
+    stageSlug: '',
+    status: 'open',
+    matched: false,
+    matchKind: 'unmapped',
+    reason: 'unmapped_stage',
+  };
+}
+
+function mapStageName(
+  raw: unknown,
+  pipelineSlug = 'sales',
+  validStages?: readonly PipelineStageRef[],
+  stageMap?: Readonly<Record<string, string>>,
+): ClassifiedIncumbentStage {
+  return classifyIncumbentStage(raw, pipelineSlug, validStages, stageMap);
 }
 
 export function resolveImportedPipelineSlug(
@@ -262,17 +605,24 @@ export function isImportedDealStageMatched(
   rawStage: string,
   pipelineSlug: string,
   validStages?: readonly PipelineStageRef[],
+  stageMap?: Readonly<Record<string, string>>,
 ): boolean {
-  return mapStageName(rawStage, pipelineSlug, validStages).matched;
+  return mapStageName(rawStage, pipelineSlug, validStages, stageMap).matched;
 }
 
 export function resolveImportedDealStage(
-  mapped: { stageSlug: string; status: 'open' | 'won' | 'lost'; rawStage?: string; pipelineSlug?: string },
+  mapped: {
+    stageSlug: string;
+    status: 'open' | 'won' | 'lost';
+    rawStage?: string;
+    pipelineSlug?: string;
+    stageMap?: Readonly<Record<string, string>>;
+  },
   pipelineStages: readonly PipelineStageRef[],
 ): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
   if (pipelineStages.length === 0) {
     if (mapped.rawStage?.trim()) {
-      const remapped = mapStageName(mapped.rawStage, mapped.pipelineSlug ?? 'sales');
+      const remapped = mapStageName(mapped.rawStage, mapped.pipelineSlug ?? 'sales', undefined, mapped.stageMap);
       if (remapped.matched) {
         return { stageSlug: remapped.stageSlug, status: remapped.status };
       }
@@ -297,7 +647,7 @@ export function resolveImportedDealStage(
     if (exactRaw) {
       return { stageSlug: exactRaw.slug, status: categoryOf(exactRaw) };
     }
-    const reclassified = mapStageName(raw, mapped.pipelineSlug ?? '', ordered);
+    const reclassified = mapStageName(raw, mapped.pipelineSlug ?? '', ordered, mapped.stageMap);
     if (reclassified.matched) {
       targetStageSlug = reclassified.stageSlug;
       targetStatus = reclassified.status;
@@ -347,239 +697,128 @@ export function resolveImportedDealStage(
   return { stageSlug: fallback.slug, status: categoryOf(fallback) };
 }
 
-export function parseMoneyCentsDetailed(
-  raw: unknown,
-  opts: { numberFormat?: MigrationNumberFormat; currency?: string; alreadyCents?: boolean } = {},
-): ParsedMoneyResult {
-  const numberFormat: MigrationNumberFormat = opts.numberFormat ?? 'auto';
-  if (raw === undefined || raw === null) return { cents: undefined };
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw < 0) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${String(raw)}"` };
-    }
-    const cents = opts.alreadyCents ? Math.round(raw) : Math.round(raw * 100);
-    if (!Number.isSafeInteger(cents)) {
-      return { cents: undefined, invalid: true, warning: `out-of-range monetary value "${String(raw)}"` };
-    }
-    return { cents };
+function buildValidIsoDate(year: number, month: number, day: number): string | undefined {
+  if (year < 1900 || year > 2999 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return undefined;
   }
-
-  const rawStr = String(raw).trim();
-  if (!rawStr) return { cents: undefined };
-  if (rawStr.startsWith('-') || /^\(.*\)$/.test(rawStr)) {
-    return { cents: undefined, invalid: true, warning: `invalid negative monetary value "${rawStr}"` };
-  }
-
-  let symbolHint: string | undefined;
-  if (rawStr.includes('€')) symbolHint = 'EUR';
-  else if (rawStr.includes('£')) symbolHint = 'GBP';
-  else if (rawStr.includes('₹')) symbolHint = 'INR';
-  else if (rawStr.includes('$')) symbolHint = 'USD';
-
-  let s = rawStr.replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
-  let isoHint: string | undefined;
-  const leadIso = /^([A-Za-z]{3})[\s$€£¥₹]+(.+)$/.exec(s);
-  if (leadIso && KNOWN_ISO_CURRENCIES.has(leadIso[1]!.toUpperCase())) {
-    isoHint = leadIso[1]!.toUpperCase();
-    s = leadIso[2]!.trim();
-  }
-  const trailIso = /^(.+?)[\s$€£¥₹]+([A-Za-z]{3})$/.exec(s);
-  if (trailIso && KNOWN_ISO_CURRENCIES.has(trailIso[2]!.toUpperCase())) {
-    isoHint = isoHint ?? trailIso[2]!.toUpperCase();
-    s = trailIso[1]!.trim();
-  }
-  s = s.replace(/^[$€£¥₹\s]+|[$€£¥₹\s]+$/g, '');
-
-  let hadSpaceThousands = false;
-  if (/[\s\u00A0\u202F']/.test(s)) {
-    if (!/^\d{1,3}(?:[\s\u00A0\u202F']\d{3})+(?:[.,]\d+)?$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    hadSpaceThousands = true;
-    s = s.replace(/[\s\u00A0\u202F']/g, '');
-  }
-
-  if (!/^(?:\d|\d[\d.,]*\d)$/.test(s) || /[.,]{2}/.test(s)) {
-    return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-  }
-
-  const dotCount = (s.match(/\./g) ?? []).length;
-  const commaCount = (s.match(/,/g) ?? []).length;
-  const detectedCurrency = isoHint ?? symbolHint;
-  const effectiveCurrency = opts.currency?.trim().toUpperCase() || detectedCurrency;
-
-  const toCents = (majorValue: number): ParsedMoneyResult => {
-    const cents = opts.alreadyCents ? Math.round(majorValue) : Math.round(majorValue * 100);
-    if (!Number.isFinite(cents) || !Number.isSafeInteger(cents) || cents < 0) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    return detectedCurrency ? { cents, detectedCurrency } : { cents };
-  };
-
-  if (dotCount === 0 && commaCount === 0) {
-    return toCents(Number(s));
-  }
-
-  if (dotCount > 0 && commaCount > 0) {
-    const lastDot = s.lastIndexOf('.');
-    const lastComma = s.lastIndexOf(',');
-    if (lastComma > lastDot) {
-      if (commaCount !== 1 || !/^\d{1,3}(?:\.\d{3})+,\d+$/.test(s)) {
-        return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-      }
-      if (numberFormat === 'us') {
-        return {
-          cents: undefined,
-          invalid: true,
-          warning: `EU-formatted monetary value "${rawStr}" conflicts with number_format="us"`,
-        };
-      }
-      return toCents(Number(s.replace(/\./g, '').replace(',', '.')));
-    }
-    if (dotCount !== 1 || !/^\d{1,3}(?:,\d{3})+\.\d+$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US-formatted monetary value "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    return toCents(Number(s.replace(/,/g, '')));
-  }
-
-  if (commaCount > 1) {
-    if (!/^\d{1,3}(?:,\d{3})+$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US-grouped monetary value "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    return toCents(Number(s.replace(/,/g, '')));
-  }
-
-  if (dotCount > 1) {
-    if (!/^\d{1,3}(?:\.\d{3})+$/.test(s)) {
-      return { cents: undefined, invalid: true, warning: `invalid monetary value "${rawStr}"` };
-    }
-    if (numberFormat === 'us') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `EU-grouped monetary value "${rawStr}" conflicts with number_format="us"`,
-      };
-    }
-    return toCents(Number(s.replace(/\./g, '')));
-  }
-
-  if (commaCount === 1) {
-    const [intPart, fracPart] = s.split(',') as [string, string];
-    if (hadSpaceThousands) {
-      if (numberFormat === 'us') {
-        return {
-          cents: undefined,
-          invalid: true,
-          warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
-        };
-      }
-      return toCents(Number(`${intPart}.${fracPart}`));
-    }
-    if (fracPart.length === 1 || fracPart.length === 2) {
-      if (numberFormat === 'us') {
-        return {
-          cents: undefined,
-          invalid: true,
-          warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
-        };
-      }
-      return toCents(Number(`${intPart}.${fracPart}`));
-    }
-    if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0') {
-      if (numberFormat === 'us') return toCents(Number(`${intPart}${fracPart}`));
-      if (numberFormat === 'eu') return toCents(Number(`${intPart}.${fracPart}`));
-      const parsed = toCents(Number(`${intPart}${fracPart}`));
-      return {
-        ...parsed,
-        ambiguous: true,
-        warning: `ambiguous monetary format "${rawStr}" (3 digits after comma); pass number_format="us" or "eu"`,
-      };
-    }
-    if (numberFormat === 'us') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `EU decimal comma "${rawStr}" conflicts with number_format="us"`,
-      };
-    }
-    return toCents(Number(`${intPart}.${fracPart}`));
-  }
-
-  // Single dot, 0 commas
-  const [intPart, fracPart] = s.split('.') as [string, string];
-  if (hadSpaceThousands) {
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    return toCents(Number(s));
-  }
-  if (fracPart.length === 1 || fracPart.length === 2) {
-    if (numberFormat === 'eu') {
-      return {
-        cents: undefined,
-        invalid: true,
-        warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
-      };
-    }
-    return toCents(Number(s));
-  }
-  if (fracPart.length === 3 && intPart.length >= 1 && intPart.length <= 3 && intPart !== '0') {
-    if (numberFormat === 'eu') return toCents(Number(`${intPart}${fracPart}`));
-    if (numberFormat === 'us') return toCents(Number(s));
-    const preferThousands = Boolean(effectiveCurrency && EU_DEFAULT_CURRENCIES.has(effectiveCurrency));
-    const parsed = preferThousands ? toCents(Number(`${intPart}${fracPart}`)) : toCents(Number(s));
-    return {
-      ...parsed,
-      ambiguous: true,
-      warning: `ambiguous monetary format "${rawStr}" (3 digits after dot); pass number_format="us" or "eu"`,
-    };
-  }
-  if (numberFormat === 'eu') {
-    return {
-      cents: undefined,
-      invalid: true,
-      warning: `US decimal dot "${rawStr}" conflicts with number_format="eu"`,
-    };
-  }
-  return toCents(Number(s));
-}
-
-export function parseMoneyCents(
-  raw: unknown,
-  opts: { numberFormat?: MigrationNumberFormat; currency?: string; alreadyCents?: boolean } = {},
-): number | undefined {
-  return parseMoneyCentsDetailed(raw, opts).cents;
-}
-
-function parseIsoDate(raw: string): string | undefined {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(raw.trim());
-  if (!m) return undefined;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
   const dt = new Date(Date.UTC(year, month - 1, day));
   if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
     return undefined;
   }
-  return `${m[1]}-${m[2]}-${m[3]}`;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function parseImportDate(
+  raw: string,
+  dateFormat: MigrationDateFormat = 'auto',
+): ParsedImportDateResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true };
+
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(trimmed);
+  if (isoMatch) {
+    const date = buildValidIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+    if (date) return { ok: true, date };
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid ISO calendar date "${trimmed}"`,
+    };
+  }
+
+  if (dateFormat === 'iso') {
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Date "${trimmed}" must use ISO YYYY-MM-DD when date_format is "iso"`,
+    };
+  }
+
+  const ymdSlashMatch = /^(\d{4})\/(\d{1,2})\/(\d{1,2})(?:$|[T\s])/.exec(trimmed);
+  if (ymdSlashMatch) {
+    const date = buildValidIsoDate(Number(ymdSlashMatch[1]), Number(ymdSlashMatch[2]), Number(ymdSlashMatch[3]));
+    if (date) return { ok: true, date };
+    return {
+      ok: false,
+      code: 'INVALID_DATE',
+      message: `Invalid calendar date "${trimmed}"`,
+    };
+  }
+
+  const delimitedMatch = /^(\d{1,2})([/-])(\d{1,2})\2(\d{4})(?:$|\s)/.exec(trimmed);
+  if (delimitedMatch) {
+    const first = Number(delimitedMatch[1]);
+    const second = Number(delimitedMatch[3]);
+    const year = Number(delimitedMatch[4]);
+
+    if (dateFormat === 'mdy') {
+      const date = buildValidIsoDate(year, first, second);
+      if (date) return { ok: true, date };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid MDY date "${trimmed}"` };
+    }
+    if (dateFormat === 'dmy') {
+      const date = buildValidIsoDate(year, second, first);
+      if (date) return { ok: true, date };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid DMY date "${trimmed}"` };
+    }
+
+    const asMdy = buildValidIsoDate(year, first, second);
+    const asDmy = buildValidIsoDate(year, second, first);
+    if (first > 12 && second <= 12) {
+      if (asDmy) return { ok: true, date: asDmy };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid calendar date "${trimmed}"` };
+    }
+    if (second > 12 && first <= 12) {
+      if (asMdy) return { ok: true, date: asMdy };
+      return { ok: false, code: 'INVALID_DATE', message: `Invalid calendar date "${trimmed}"` };
+    }
+    if (first <= 12 && second <= 12) {
+      if (first === second && asMdy) {
+        return { ok: true, date: asMdy };
+      }
+      if (asMdy && asDmy) {
+        return {
+          ok: false,
+          code: 'AMBIGUOUS_DATE_FORMAT',
+          message: `Ambiguous date "${trimmed}" could be ${asMdy} (mdy) or ${asDmy} (dmy); select dateFormat "mdy" or "dmy" (or use ISO YYYY-MM-DD)`,
+        };
+      }
+      if (asMdy) return { ok: true, date: asMdy };
+      if (asDmy) return { ok: true, date: asDmy };
+    }
+    return { ok: false, code: 'INVALID_DATE', message: `Invalid calendar date "${trimmed}"` };
+  }
+
+  return {
+    ok: false,
+    code: 'INVALID_DATE',
+    message: `Unrecognized date "${trimmed}" (use ISO YYYY-MM-DD or select dateFormat "mdy" or "dmy")`,
+  };
+}
+
+export function toFiscalQuarter(isoDate: string): string | null {
+  const m = /^(\d{4})-(\d{2})-\d{2}/.exec(isoDate.trim());
+  if (!m) return null;
+  const month = Number(m[2]);
+  if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+  const quarter = Math.floor((month - 1) / 3) + 1;
+  return `${m[1]}-Q${quarter}`;
+}
+
+export function sortWonRevenueByQuarter(
+  raw: Record<string, Record<string, number>>,
+): Record<string, Record<string, number>> {
+  const keys = Object.keys(raw).sort((a, b) => {
+    if (a === 'unattributed') return 1;
+    if (b === 'unattributed') return -1;
+    return a.localeCompare(b);
+  });
+  const sorted: Record<string, Record<string, number>> = {};
+  for (const q of keys) {
+    const ccyEntries = Object.entries(raw[q] ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    sorted[q] = Object.fromEntries(ccyEntries);
+  }
+  return sorted;
 }
 
 function parseProbabilityBps(
@@ -631,70 +870,70 @@ function parseProbabilityBps(
 }
 
 function normalizeConsentToken(raw: string): string {
-  return raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return raw.trim().toLowerCase().replace(/[\s/-]+/g, '_');
 }
 
-function resolveRowConsentState(
-  row: Record<string, unknown>,
-  source: MigrationSource,
-  email: string,
-  warnings: string[],
+export function resolveConsentEntries(
+  entries: ReadonlyArray<readonly [string, unknown]>,
+  source: string = 'csv',
+  email: string = 'contact',
+  warnings: string[] = [],
 ): MigrationConsentState | undefined {
   let sawWithdrawn = false;
   let sawGranted = false;
 
-  for (const col of BOUNCE_INDICATOR_COLUMNS) {
-    const val = row[col];
-    if (val !== undefined && val !== null && String(val).trim() !== '') {
-      sawWithdrawn = true;
-    }
-  }
-
-  for (const col of OPT_OUT_FLAG_COLUMNS) {
-    const raw = row[col];
+  for (const [col, raw] of entries) {
     if (raw === undefined || raw === null) continue;
     const rawStr = String(raw).trim();
     if (!rawStr) continue;
-    if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
-      if (Number(rawStr) > 0) sawWithdrawn = true;
+
+    if (BOUNCE_INDICATOR_COLUMN_SET.has(col)) {
+      const tok = normalizeConsentToken(rawStr);
+      if (!FALSY_OPT_OUT_TOKENS.has(tok) && tok !== 'null' && tok !== 'n_a' && tok !== 'na') {
+        sawWithdrawn = true;
+      }
       continue;
     }
-    const tok = normalizeConsentToken(rawStr);
-    if (TRUTHY_OPT_OUT_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
-      sawWithdrawn = true;
-    } else if (GRANTED_TOKENS.has(tok)) {
-      sawGranted = true;
-    } else if (FALSY_OPT_OUT_TOKENS.has(tok) || NEUTRAL_CONSENT_TOKENS.has(tok)) {
-      // Explicitly not opted out; does not synthesize opt-in consent.
-    } else {
-      warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
-    }
-  }
 
-  for (const col of CONSENT_STATUS_COLUMNS) {
-    const raw = row[col];
-    if (raw === undefined || raw === null) continue;
-    const rawStr = String(raw).trim();
-    if (!rawStr) continue;
-    const tok = normalizeConsentToken(rawStr);
-    if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
-      if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
-        sawGranted = true;
-      } else if (BOOLEAN_FALSE_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
+    if (isOptOutFlagColumn(col)) {
+      if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
+        if (Number(rawStr) > 0) sawWithdrawn = true;
+        continue;
+      }
+      const tok = normalizeConsentToken(rawStr);
+      if (TRUTHY_OPT_OUT_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
         sawWithdrawn = true;
-      } else if (!NEUTRAL_CONSENT_TOKENS.has(tok)) {
+      } else if (GRANTED_TOKENS.has(tok)) {
+        sawGranted = true;
+      } else if (FALSY_OPT_OUT_TOKENS.has(tok) || NEUTRAL_CONSENT_TOKENS.has(tok)) {
+        // Explicitly not opted out; does not synthesize opt-in consent.
+      } else {
         warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
       }
       continue;
     }
-    if (WITHDRAWN_TOKENS.has(tok)) {
-      sawWithdrawn = true;
-    } else if (GRANTED_TOKENS.has(tok)) {
-      sawGranted = true;
-    } else if (NEUTRAL_CONSENT_TOKENS.has(tok)) {
-      // Neutral status (unknown/verified/deliverable); preserve existing state on updates.
-    } else {
-      warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
+
+    if (CONSENT_STATUS_COLUMN_SET.has(col)) {
+      const tok = normalizeConsentToken(rawStr);
+      if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
+        if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
+          sawGranted = true;
+        } else if (BOOLEAN_FALSE_TOKENS.has(tok) || WITHDRAWN_TOKENS.has(tok)) {
+          sawWithdrawn = true;
+        } else if (!NEUTRAL_CONSENT_TOKENS.has(tok)) {
+          warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
+        }
+        continue;
+      }
+      if (WITHDRAWN_TOKENS.has(tok)) {
+        sawWithdrawn = true;
+      } else if (GRANTED_TOKENS.has(tok)) {
+        sawGranted = true;
+      } else if (NEUTRAL_CONSENT_TOKENS.has(tok)) {
+        // Neutral status (unknown/verified/deliverable); preserve existing state on updates.
+      } else {
+        warnings.push(`${source}: unrecognized consent value "${rawStr}" in column "${col}" for ${email}`);
+      }
     }
   }
 
@@ -703,39 +942,591 @@ function resolveRowConsentState(
   return undefined;
 }
 
+export function hasExplicitNonWithdrawnConsentEntries(
+  entries: ReadonlyArray<readonly [string, unknown]>,
+): boolean {
+  for (const [col, raw] of entries) {
+    if (raw === undefined || raw === null) continue;
+    const rawStr = String(raw).trim();
+    if (!rawStr) continue;
+
+    if (isOptOutFlagColumn(col)) {
+      if (col === 'hs_email_bounce' && /^\d+$/.test(rawStr)) {
+        if (Number(rawStr) === 0) return true;
+        continue;
+      }
+      const tok = normalizeConsentToken(rawStr);
+      if (FALSY_OPT_OUT_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) {
+        return true;
+      }
+      continue;
+    }
+
+    if (CONSENT_STATUS_COLUMN_SET.has(col)) {
+      const tok = normalizeConsentToken(rawStr);
+      if (col === 'email_opt_in' || col === 'marketing_consent' || col === 'email_consent') {
+        if (BOOLEAN_TRUE_TOKENS.has(tok) || GRANTED_TOKENS.has(tok)) return true;
+      } else if (GRANTED_TOKENS.has(tok)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveRowConsentState(
+  row: Record<string, unknown>,
+  source: string = 'csv',
+  email: string = 'contact',
+  warnings: string[] = [],
+): MigrationConsentState | undefined {
+  return resolveConsentEntries(Object.entries(row), source, email, warnings);
+}
+
+function parseAssociationIds(raw: string): string[] {
+  if (!raw.trim()) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[;,|]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function collectAssociationIds(row: Record<string, unknown>, keys: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const val = row[key];
+    if (val === undefined || val === null) continue;
+    for (const id of parseAssociationIds(String(val))) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
 function splitFullName(full: string): { first_name: string; last_name?: string } {
   const parts = full.trim().split(/\s+/).filter(Boolean);
   if (parts.length <= 1) return { first_name: parts[0] ?? '' };
   return { first_name: parts[0]!, last_name: parts.slice(1).join(' ') };
 }
 
-function extractFirstDomain(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  for (const token of raw.split(/[;,|\s]+/)) {
-    const cleaned = token.trim();
-    if (!cleaned) continue;
-    const norm = normalizeDomain(cleaned);
-    if (norm) return norm;
+function unwrapMultiValueRaw(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        const items: string[] = [];
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim()) items.push(item.trim());
+          else if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const rec = item as Record<string, unknown>;
+            for (const key of ['domain', 'email_address', 'email', 'value']) {
+              if (typeof rec[key] === 'string' && rec[key].trim()) {
+                items.push(rec[key].trim());
+                break;
+              }
+            }
+          }
+        }
+        return items;
+      }
+    } catch {
+      // Fall back to delimited parsing
+    }
   }
-  return undefined;
+  return [trimmed];
+}
+
+function extractAllDomains(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const chunk of unwrapMultiValueRaw(raw)) {
+    for (const token of chunk.split(/[;,|\s]+/)) {
+      const cleaned = token.trim();
+      if (!cleaned) continue;
+      const norm = normalizeDomain(cleaned);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+  }
+  return out;
+}
+
+function extractFirstDomain(raw: unknown): string | undefined {
+  return extractAllDomains(raw)[0];
+}
+
+export const PRIMARY_EMAIL_COLUMN_KEYS = [
+  'primary_email_norm',
+  'email',
+  'primary_email',
+  'primary_email_address',
+  'email_address',
+  'work_email',
+  'work_email_address',
+  'business_email',
+  'business_email_address',
+  'email_1',
+  'email1',
+] as const;
+
+export const SECONDARY_EMAIL_COLUMN_KEYS = [
+  'personal_email',
+  'personal_email_address',
+  'secondary_email',
+  'secondary_email_address',
+  'secondary_emails',
+  'other_email',
+  'other_email_address',
+  'additional_email_addresses',
+  'additional_email_address',
+  'additional_emails',
+  'additional_email',
+  'hs_additional_emails',
+  'alternate_email',
+  'alternate_emails',
+  'email_addresses',
+  'emails',
+  'email_2',
+  'email2',
+  'email_3',
+  'email3',
+  'email_4',
+  'email4',
+] as const;
+
+export const ALL_RECOGNIZED_EMAIL_COLUMN_KEYS = [
+  ...PRIMARY_EMAIL_COLUMN_KEYS,
+  ...SECONDARY_EMAIL_COLUMN_KEYS,
+] as const;
+
+const RECOGNIZED_EMAIL_COLUMN_SET = new Set<string>(ALL_RECOGNIZED_EMAIL_COLUMN_KEYS);
+const NUMBERED_EMAIL_COLUMN_RE =
+  /^(?:email|work_email|business_email|personal_email|secondary_email|other_email|additional_email|alternate_email)(?:_address(?:es)?)?_?\d+$/;
+
+export const ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN = '(?:^|_)(?:e_?mails?)(?:\\d+)?(?:$|_)';
+export const NON_ADDRESS_EMAIL_HEADER_PATTERN =
+  '(?:^|_)(?:status|state|count|counts|num|number|verified|verification|confidence|score|quality|bounce|bounced|bounces|domain|domains|provider|opt_?out|opt_?in|opted_out|unsubscribed|quarantined|bad_address|permission|permissions|preference|preferences|consent|date|dates|time|timestamp|at|last|recent|next|opened|opens|open|clicked|clicks|click|replied|replies|reply|sent|sends|send|delivered|deliverability|delivery|subject|body|template|campaign|sequence|cadence|subscription|subscriptions|confirmation|format|language|locale|source|reason|error|flag|valid|invalid|catch_?all|risk|disposable|type|activity|engagement|name|id|has_email|is_email|for_emails|marketing_emails|sales_emails|hs_email)(?:$|_)';
+
+const EMAIL_HEADER_TOKEN_RE = new RegExp(ADDITIONAL_EMAIL_HEADER_TOKEN_PATTERN);
+const NON_ADDRESS_EMAIL_HEADER_RE = new RegExp(NON_ADDRESS_EMAIL_HEADER_PATTERN);
+
+function normalizeEmailHeaderSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Canonical detector for additional email identity columns (e.g. `Billing Email`, `Backup Email`,
+ * `Recovery Email`, `Email (Personal)`, `Alt Email`, `E-mail 2`, `Work Email`, `Personal Email`,
+ * `Additional email addresses`) while excluding consent and email-metadata headers (`Email Status`,
+ * `Email Count`, `Email Verified`, `Email Domain`, `Last Email Opened`, `Company Name for Emails`).
+ * Shared across generic CSV imports, browser CSV wizard, incumbent vendor importers, and suppression extraction.
+ */
+export function isAdditionalEmailIdentityColumn(normalizedHeader: string): boolean {
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  if (!slug || isConsentImportColumn(slug)) return false;
+  if (NON_ADDRESS_EMAIL_HEADER_RE.test(slug)) return false;
+  return EMAIL_HEADER_TOKEN_RE.test(slug);
+}
+
+export function isRecognizedEmailColumn(normalizedHeader: string): boolean {
+  const slug = normalizeEmailHeaderSlug(normalizedHeader);
+  if (!slug) return false;
+  return (
+    RECOGNIZED_EMAIL_COLUMN_SET.has(slug) ||
+    NUMBERED_EMAIL_COLUMN_RE.test(slug) ||
+    isAdditionalEmailIdentityColumn(slug)
+  );
+}
+
+/**
+ * Extracts and normalizes all email addresses from a string, array, or structured email object.
+ * Supports semicolon, comma, pipe, and newline delimited lists, JSON arrays, and angle-bracket display names.
+ */
+export function extractAllEmails(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: unknown) => {
+    const norm = normalizeEmail(candidate);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  };
+  const visitString = (str: string) => {
+    for (const chunk of unwrapMultiValueRaw(str)) {
+      for (const segment of chunk.split(/[;,|\r\n]+/)) {
+        const trimmed = segment.trim();
+        if (!trimmed) continue;
+        const angle = trimmed.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
+        const candidate = angle ? angle[1] : trimmed;
+        const norm = normalizeEmail(candidate);
+        if (norm) {
+          if (!seen.has(norm)) {
+            seen.add(norm);
+            out.push(norm);
+          }
+          continue;
+        }
+        const inline = trimmed.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi);
+        if (inline) {
+          for (const match of inline) add(match);
+        }
+      }
+    }
+  };
+  const visit = (val: unknown) => {
+    if (typeof val === 'string') {
+      visitString(val);
+    } else if (Array.isArray(val)) {
+      for (const item of val) visit(item);
+    } else if (val && typeof val === 'object') {
+      const rec = val as Record<string, unknown>;
+      for (const key of ['email', 'email_norm', 'email_address', 'value']) {
+        if (rec[key] !== undefined && rec[key] !== null) {
+          visit(rec[key]);
+          break;
+        }
+      }
+    }
+  };
+  visit(raw);
+  return out;
+}
+
+export interface ContactEmailIdentitiesResult {
+  primaryEmail: string | null;
+  secondaryEmails: string[];
+  allEmails: string[];
+}
+
+/**
+ * Canonical multi-column email identity extractor shared across incumbent CRM migrations,
+ * generic CSV imports, and suppression identity lookups.
+ *
+ * Scans EVERY recognized primary and secondary email column in deterministic precedence order
+ * (`Email` / `Primary Email` / `Email Address` > `Work Email` / `Business Email` > `Email 1` >
+ * `Personal Email` / `Secondary Email` / `Other Email` / `Additional email addresses` / `Emails` / `Email 2..N`),
+ * deduplicates and lowercases all addresses, and returns `{ primaryEmail, secondaryEmails, allEmails }`.
+ */
+export function extractContactEmailIdentitiesFromRow(
+  row: Record<string, unknown>,
+  rawEntries?: ReadonlyArray<{ normalizedHeader: string; targetField?: string; value: unknown; explicitPrimary?: boolean }>,
+): ContactEmailIdentitiesResult {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const pushFrom = (val: unknown) => {
+    for (const email of extractAllEmails(val)) {
+      if (!seen.has(email)) {
+        seen.add(email);
+        ordered.push(email);
+      }
+    }
+  };
+
+  // Group rawEntries by normalizedHeader so duplicate headers (e.g. two Email columns) are both preserved.
+  const rawByHeader = new Map<string, unknown[]>();
+  const explicitPrimaryOverrideTargets: unknown[] = [];
+  const explicitPrimaryTargets: unknown[] = [];
+  const explicitSecondaryTargets: unknown[] = [];
+  if (rawEntries) {
+    for (const entry of rawEntries) {
+      if (entry.explicitPrimary) {
+        explicitPrimaryOverrideTargets.push(entry.value);
+        continue;
+      }
+      const list = rawByHeader.get(entry.normalizedHeader) ?? [];
+      list.push(entry.value);
+      rawByHeader.set(entry.normalizedHeader, list);
+      if (entry.targetField === 'primary_email_norm' && !isRecognizedEmailColumn(entry.normalizedHeader)) {
+        explicitPrimaryTargets.push(entry.value);
+      } else if (entry.targetField === 'emails_json' && !isRecognizedEmailColumn(entry.normalizedHeader)) {
+        explicitSecondaryTargets.push(entry.value);
+      }
+    }
+  }
+
+  for (const v of explicitPrimaryOverrideTargets) pushFrom(v);
+
+  for (const key of PRIMARY_EMAIL_COLUMN_KEYS) {
+    const rawVals = rawByHeader.get(key);
+    if (rawVals) {
+      for (const v of rawVals) pushFrom(v);
+    }
+    if (Object.hasOwn(row, key)) pushFrom(row[key]);
+  }
+  for (const v of explicitPrimaryTargets) pushFrom(v);
+
+  for (const key of SECONDARY_EMAIL_COLUMN_KEYS) {
+    const rawVals = rawByHeader.get(key);
+    if (rawVals) {
+      for (const v of rawVals) pushFrom(v);
+    }
+    if (Object.hasOwn(row, key)) pushFrom(row[key]);
+  }
+  for (const v of explicitSecondaryTargets) pushFrom(v);
+
+  // Catch any numbered or additional email identity column beyond static keys
+  // (e.g. billing_email, backup_email, recovery_email, email_personal, alt_email, e_mail_2, email_5)
+  if (rawEntries) {
+    for (const entry of rawEntries) {
+      const normKey = normalizeEmailHeaderSlug(entry.normalizedHeader);
+      if (
+        normKey &&
+        !RECOGNIZED_EMAIL_COLUMN_SET.has(normKey) &&
+        isRecognizedEmailColumn(normKey)
+      ) {
+        pushFrom(entry.value);
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(row)) {
+    const normKey = normalizeEmailHeaderSlug(key);
+    if (normKey && !RECOGNIZED_EMAIL_COLUMN_SET.has(normKey) && isRecognizedEmailColumn(normKey)) {
+      pushFrom(value);
+    }
+  }
+
+  const primaryEmail = ordered[0] ?? null;
+  const secondaryEmails = ordered.slice(1);
+  return {
+    primaryEmail,
+    secondaryEmails,
+    allEmails: ordered,
+  };
 }
 
 function extractFirstEmail(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  for (const segment of raw.split(/[;,|]+/)) {
-    const trimmed = segment.trim();
-    if (!trimmed) continue;
-    const angle = trimmed.match(/<\s*([^>\s]+@[^>\s]+)\s*>/);
-    const candidate = angle ? angle[1] : trimmed;
-    const norm = normalizeEmail(candidate);
-    if (norm) return norm;
-    const inline = trimmed.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
-    if (inline) {
-      const inlineNorm = normalizeEmail(inline[0]);
-      if (inlineNorm) return inlineNorm;
+  return extractAllEmails(raw)[0];
+}
+
+const COMMON_RECOGNIZED_CURRENCY_COLUMNS = [
+  'currency',
+  'currency_code',
+  'currency_iso_code',
+  'iso_currency_code',
+  'currencyisocode',
+  'amount_currency',
+  'amount_currency_code',
+] as const;
+
+export const DEAL_RECOGNIZED_CURRENCY_COLUMNS = [
+  ...COMMON_RECOGNIZED_CURRENCY_COLUMNS,
+  'deal_currency',
+  'deal_currency_code',
+  'hs_deal_currency_code',
+  'deal_currency_iso',
+  'deal_currency_iso_code',
+  'opportunity_currency',
+  'opportunity_currency_code',
+] as const;
+
+export const COMPANY_RECOGNIZED_CURRENCY_COLUMNS = [
+  ...COMMON_RECOGNIZED_CURRENCY_COLUMNS,
+  'company_currency',
+  'company_currency_code',
+  'hs_company_currency_code',
+  'company_currency_iso',
+  'company_currency_iso_code',
+  'account_currency',
+  'account_currency_code',
+] as const;
+
+const DEAL_RECOGNIZED_CURRENCY_SET = new Set<string>(DEAL_RECOGNIZED_CURRENCY_COLUMNS);
+const COMPANY_RECOGNIZED_CURRENCY_SET = new Set<string>(COMPANY_RECOGNIZED_CURRENCY_COLUMNS);
+
+const CURRENCY_BEARING_HEADER_RE =
+  /(?:^|_)(?:currency|currencies|ccy)(?:$|_)|(?:currency_?iso_?code|iso_?currency|currency_?code|curr_?code|iso_?curr)(?:$|_)/i;
+const NON_CURRENCY_VALUE_HEADER_RE =
+  /(?:^|_)(?:rate|rates|fx_rate|exchange_rate|multiplier|date|timestamp|updated_at|created_at|count|currency_symbol(?:s)?)(?:$|_)|(?:^|_)in_(?:company|home|base|reporting|local|workspace|account|org)_currency(?:$|_)|(?:^|_)amount_in_[a-z0-9_]*currency(?:$|_)/i;
+
+/**
+ * Returns true when a normalized CSV header looks like a currency-bearing column
+ * (e.g. `billing_ccy`, `custom_currency`, `iso_currency_field`) without matching
+ * non-currency fields such as `currency_exchange_rate`, `amount_in_company_currency`,
+ * `hs_amount_in_home_currency`, `currency_symbol`, `recurring_revenue`, or `current_stage`.
+ */
+export function isCurrencyBearingColumn(normalizedHeader: string): boolean {
+  const norm = normalizedHeader.trim().toLowerCase();
+  if (!norm) return false;
+  if (NON_CURRENCY_VALUE_HEADER_RE.test(norm)) return false;
+  return CURRENCY_BEARING_HEADER_RE.test(norm);
+}
+
+export interface MigrationCurrencyResolutionResult {
+  ok: boolean;
+  currency?: string;
+  conflict?: {
+    reason: 'invalid_currency' | 'currency_conflict';
+    code: MigrationCurrencyConflictCode;
+    incomingCurrency: string;
+    currencyColumns: string[];
+    message: string;
+  };
+  warnings: string[];
+}
+
+export function resolveMigrationRowCurrency(input: {
+  rawEntries: ReadonlyArray<{ rawHeader: string; normalizedHeader: string; value: unknown }>;
+  recognizedCurrencyColumns: ReadonlySet<string>;
+  hasMonetaryAmount: boolean;
+  source: string;
+  objectLabel: 'company' | 'deal';
+  recordLabel: string;
+}): MigrationCurrencyResolutionResult {
+  const warnings: string[] = [];
+  const recognizedEntries: Array<{ header: string; normalizedHeader: string; rawValue: string }> = [];
+  const unrecognizedEntries: Array<{ header: string; normalizedHeader: string; rawValue: string }> = [];
+
+  for (const entry of input.rawEntries) {
+    if (entry.value === undefined || entry.value === null) continue;
+    const rawValue = String(entry.value).trim();
+    if (!rawValue) continue;
+    const norm = entry.normalizedHeader.trim().toLowerCase();
+    if (!norm) continue;
+    if (input.recognizedCurrencyColumns.has(norm)) {
+      recognizedEntries.push({
+        header: entry.rawHeader || norm,
+        normalizedHeader: norm,
+        rawValue,
+      });
+    } else if (isCurrencyBearingColumn(norm)) {
+      unrecognizedEntries.push({
+        header: entry.rawHeader || norm,
+        normalizedHeader: norm,
+        rawValue,
+      });
     }
   }
-  return undefined;
+
+  const validRecognized: Array<{ header: string; normalizedHeader: string; currency: string }> = [];
+  for (const entry of recognizedEntries) {
+    const check = normalizeIsoCurrency(entry.rawValue);
+    if (!check.ok) {
+      const upper = entry.rawValue.toUpperCase();
+      const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" with invalid currency "${upper}" in column "${entry.header}" (skipped; not coerced to USD)`;
+      return {
+        ok: false,
+        conflict: {
+          reason: 'invalid_currency',
+          code: 'INVALID_CURRENCY_CODE',
+          incomingCurrency: upper,
+          currencyColumns: [entry.header],
+          message,
+        },
+        warnings,
+      };
+    }
+    if (check.currency) {
+      validRecognized.push({
+        header: entry.header,
+        normalizedHeader: entry.normalizedHeader,
+        currency: check.currency,
+      });
+    }
+  }
+
+  const distinctRecognized = new Map<string, string[]>();
+  for (const entry of validRecognized) {
+    const cols = distinctRecognized.get(entry.currency) ?? [];
+    cols.push(entry.header);
+    distinctRecognized.set(entry.currency, cols);
+  }
+
+  if (distinctRecognized.size > 1) {
+    const detail = validRecognized.map((e) => `${e.header}="${e.currency}"`).join(', ');
+    const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" due to conflicting currency columns (${detail}) (skipped; resolve currency conflict before importing)`;
+    return {
+      ok: false,
+      conflict: {
+        reason: 'currency_conflict',
+        code: 'CURRENCY_CONFLICT',
+        incomingCurrency: [...distinctRecognized.keys()].join(' / '),
+        currencyColumns: validRecognized.map((e) => e.header),
+        message,
+      },
+      warnings,
+    };
+  }
+
+  const resolvedCurrency = validRecognized[0]?.currency;
+
+  if (unrecognizedEntries.length > 0) {
+    if (!resolvedCurrency && input.hasMonetaryAmount) {
+      const detail = unrecognizedEntries.map((e) => `${e.header}="${e.rawValue}"`).join(', ');
+      const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" because unrecognized currency-bearing column(s) ${detail} appeared alongside a monetary amount (skipped; never silently defaulted to USD)`;
+      return {
+        ok: false,
+        conflict: {
+          reason: 'invalid_currency',
+          code: 'UNRECOGNIZED_CURRENCY_COLUMN',
+          incomingCurrency: unrecognizedEntries[0]!.rawValue.toUpperCase(),
+          currencyColumns: unrecognizedEntries.map((e) => e.header),
+          message,
+        },
+        warnings,
+      };
+    }
+
+    if (resolvedCurrency) {
+      const conflictingUnrecognized: Array<{ header: string; rawValue: string }> = [];
+      for (const entry of unrecognizedEntries) {
+        const checked = normalizeIsoCurrency(entry.rawValue);
+        if (!checked.ok || checked.currency !== resolvedCurrency) {
+          conflictingUnrecognized.push({ header: entry.header, rawValue: entry.rawValue });
+        } else {
+          warnings.push(
+            `${input.source}: unrecognized currency-bearing column "${entry.header}" matched resolved currency ${resolvedCurrency} on ${input.objectLabel} "${input.recordLabel}"`,
+          );
+        }
+      }
+      if (conflictingUnrecognized.length > 0) {
+        const detail = [
+          `${validRecognized[0]!.header}="${resolvedCurrency}"`,
+          ...conflictingUnrecognized.map((e) => `${e.header}="${e.rawValue}"`),
+        ].join(', ');
+        const message = `${input.source}: quarantined ${input.objectLabel} "${input.recordLabel}" because unrecognized currency-bearing column conflicts with recognized currency (${detail}) (skipped; never silently defaulted to USD)`;
+        return {
+          ok: false,
+          conflict: {
+            reason: 'currency_conflict',
+            code: 'UNRECOGNIZED_CURRENCY_COLUMN',
+            incomingCurrency: `${resolvedCurrency} / ${conflictingUnrecognized[0]!.rawValue.toUpperCase()}`,
+            currencyColumns: [
+              ...validRecognized.map((e) => e.header),
+              ...conflictingUnrecognized.map((e) => e.header),
+            ],
+            message,
+          },
+          warnings,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    currency: resolvedCurrency,
+    warnings,
+  };
 }
 
 function firstNonEmpty(row: Record<string, unknown>, keys: readonly string[]): string {
@@ -747,15 +1538,6 @@ function firstNonEmpty(row: Record<string, unknown>, keys: readonly string[]): s
     }
   }
   return '';
-}
-
-function inferUnambiguousCurrency(rawValue: unknown, parsed: ParsedMoneyResult): string | undefined {
-  if (parsed.cents === undefined || !parsed.detectedCurrency) return undefined;
-  if (parsed.detectedCurrency !== 'USD') return parsed.detectedCurrency;
-  if (typeof rawValue === 'string' && /(?:^|[\s$€£¥₹])USD(?:$|[\s$€£¥₹])/i.test(rawValue.trim())) {
-    return 'USD';
-  }
-  return undefined;
 }
 
 function firstPresentValue(row: Record<string, unknown>, keys: readonly string[]): { key: string; value: unknown } | undefined {
@@ -784,122 +1566,354 @@ export function parseIncumbentCrmExport(
 ): NormalizedMigrationBundle {
   const defaultPipeline = opts.defaultPipelineSlug?.trim() || 'sales';
   const numberFormat: MigrationNumberFormat = opts.numberFormat ?? 'auto';
+  const dateFormat: MigrationDateFormat = opts.dateFormat ?? 'auto';
   const companies: Array<Record<string, unknown>> = [];
   const people: Array<Record<string, unknown>> = [];
   const deals: Array<Record<string, unknown>> = [];
   const listAssignments: Array<{ listSlug: string; listName: string; email: string }> = [];
+  const wonRevenueByQuarterRaw: Record<string, Record<string, number>> = {};
+  let unattributedWonCents = 0;
+  const conflicts: MigrationParseConflict[] = [];
   const warnings: string[] = [];
 
+  const parseStrictMigrationCsv = (
+    csvText: string,
+    object: 'company' | 'person' | 'deal',
+    fileField: 'companies_csv' | 'people_csv' | 'deals_csv',
+  ) => {
+    const parsed = parseCsvRecords(csvText, 'raw_import');
+    if (parsed.fatalError) {
+      throw new CsvMalformedError(parsed.fatalError.message, parsed.fatalError.line, {
+        ...(parsed.fatalError.details ?? {}),
+        file: fileField,
+        object,
+        source,
+      });
+    }
+    for (const w of parsed.warnings) warnings.push(`${source}: ${w}`);
+    for (const err of parsed.errors) {
+      if (err.code === 'INCONSISTENT_ROW_WIDTH') {
+        conflicts.push({
+          object,
+          reason: 'malformed_csv_row',
+          line: err.line,
+          message: err.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+      }
+    }
+    return parsed;
+  };
+
   if (files.companiesCsv?.trim()) {
-    const parsed = parseCsvRecords(files.companiesCsv, 'raw_import');
+    const parsed = parseStrictMigrationCsv(files.companiesCsv, 'company', 'companies_csv');
+    const companyExtIdKeys = [
+      'id', 'hs_object_id', 'record_id', 'record_id_companies', 'record_id_company', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'apollo_account_id',
+      'hubspot_company_id', 'salesforce_account_id', 'company_record_id', 'object_record_id', 'external_id', 'external_id__c',
+    ] as const;
+    const companyNameKeys = [
+      'name', 'account_name', 'accountname', 'company_name', 'companyname', 'company', 'record_name', 'recordname', 'organization_name',
+    ] as const;
+    const companyOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'company_owner', 'account_owner'] as const;
+    const companyEmployeeKeys = ['numberofemployees', 'number_of_employees', 'employees', 'employee_count'] as const;
     const knownKeys = new Set([
-      'name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name',
+      ...companyNameKeys,
       'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name',
       'urls', 'web_url', 'company_website', 'industry', 'categories', 'category', 'sector',
       'annualrevenue', 'annual_revenue', 'estimated_annual_revenue',
       'estimated_arr', 'estimated_arr_usd',
       'arr', 'customer_arr', 'contracted_arr', 'arr_cents',
-      'currency', 'company_currency',
-      'id', 'account_id', 'company_id', 'record_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c',
-      'lifecycle_stage', 'type', 'status', 'customer_status',
+      ...COMPANY_RECOGNIZED_CURRENCY_COLUMNS,
+      ...companyExtIdKeys,
+      ...companyOwnerKeys,
+      ...companyEmployeeKeys,
+      'city', 'state', 'country',
+      'lifecycle_stage', 'lifecyclestage', 'type', 'status', 'customer_status',
     ]);
-    for (const r of parsed.rows) {
-      const name = firstNonEmpty(r, ['name', 'account_name', 'company_name', 'company', 'record_name', 'organization_name']);
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const r = parsed.rows[rowIdx]!;
+      const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
+      const lineNumber = parsed.rowLineNumbers[rowIdx];
+      const name = firstNonEmpty(r, companyNameKeys);
       const domainRaw = firstNonEmpty(r, [
         'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name', 'urls', 'web_url', 'company_website',
       ]);
-      const domain = extractFirstDomain(domainRaw);
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c']);
+      const allDomains = extractAllDomains(domainRaw);
+      const domain = allDomains[0];
+      const secondaryDomains = allDomains.slice(1);
+      const extId = firstNonEmpty(r, companyExtIdKeys);
       if (!name && !domain && !extId) {
         warnings.push(`${source}: skipped empty company row`);
         continue;
       }
 
       const companyLabel = name || domain || extId;
-      const currencyRaw = firstNonEmpty(r, ['currency', 'company_currency']).toUpperCase();
-      let currency: string | undefined;
-      if (currencyRaw) {
-        if (KNOWN_ISO_CURRENCIES.has(currencyRaw)) {
-          currency = currencyRaw;
-        } else {
-          warnings.push(`${source}: unknown currency "${currencyRaw}" for company "${companyLabel}"`);
-        }
+      const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
+      const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
+      const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
+      const companyRawEntries =
+        parsed.rawRows[rowIdx] && parsed.rawRows[rowIdx]!.length > 0
+          ? parsed.rawRows[rowIdx]!
+          : Object.entries(r).map(([k, v]) => ({ rawHeader: k, normalizedHeader: k, value: v }));
+      const companyCurrencyRes = resolveMigrationRowCurrency({
+        rawEntries: companyRawEntries,
+        recognizedCurrencyColumns: COMPANY_RECOGNIZED_CURRENCY_SET,
+        hasMonetaryAmount: Boolean(annualRevPresent || estArrPresent || arrPresent),
+        source,
+        objectLabel: 'company',
+        recordLabel: companyLabel,
+      });
+      for (const w of companyCurrencyRes.warnings) warnings.push(w);
+      if (!companyCurrencyRes.ok && companyCurrencyRes.conflict) {
+        const c = companyCurrencyRes.conflict;
+        warnings.push(c.message);
+        conflicts.push({
+          object: 'company',
+          reason: c.reason,
+          code: c.code,
+          currency_columns: c.currencyColumns,
+          incoming_name: name || undefined,
+          incoming_domain: domain,
+          incoming_external_id: extId || null,
+          incoming_currency: c.incomingCurrency,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: c.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
       }
+      let currency = companyCurrencyRes.currency;
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
         if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
       }
+      if (secondaryDomains.length > 0) {
+        customFields.secondary_domains = secondaryDomains;
+        warnings.push(
+          `${source}: Preserved ${secondaryDomains.length} secondary domain(s) on custom_fields.secondary_domains for ${domain ?? companyLabel}`,
+        );
+      }
+
+      let moneyRejected:
+        | { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount?: string; ccy?: string }
+        | undefined;
+      let inferredCompanyCurrency: string | undefined;
+      let rawArrText: string | undefined;
+      let arrIsMinorUnits = false;
+      let rawAnnualRevenueText: string | undefined;
+      let rawEstimatedArrText: string | undefined;
+      let arrDeferredError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | undefined;
+      let annualRevDeferredError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | undefined;
+      let estArrDeferredError: { reason: 'currency_conflict' | 'invalid_amount'; message: string; amount: string } | undefined;
+
+      const canDeferMoneyPrecision = (
+        parsedMoney: ReturnType<typeof parseCanonicalMoney>,
+        alreadyMinor: boolean,
+      ): boolean =>
+        Boolean(
+          opts.deferUnqualifiedMoneyPrecision &&
+            !currency &&
+            !alreadyMinor &&
+            (parsedMoney.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' ||
+              parsedMoney.errorCode === 'EXCESS_FRACTIONAL_DIGITS'),
+        );
+
+      const adoptCompanyCurrency = (inferred: string | undefined, rawText: string) => {
+        if (currency || !inferred) return;
+        if (inferredCompanyCurrency && inferredCompanyCurrency !== inferred) {
+          moneyRejected = {
+            reason: 'currency_conflict',
+            message: `${source}: company "${companyLabel}" has conflicting currencies "${inferredCompanyCurrency}" and "${inferred}"`,
+            amount: rawText,
+            ccy: inferred,
+          };
+        } else {
+          inferredCompanyCurrency = inferred;
+        }
+      };
 
       // Prospect annual revenue stays on company financial profile (custom_fields.annual_revenue_cents), never arr_cents
-      let inferredAnnualCurrency: string | undefined;
-      const annualRevPresent = firstPresentValue(r, ['annualrevenue', 'annual_revenue', 'estimated_annual_revenue']);
       if (annualRevPresent) {
-        const annualParsed = parseMoneyCentsDetailed(annualRevPresent.value, { numberFormat, currency });
-        if (annualParsed.warning) {
-          warnings.push(`${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.warning}`);
-        }
-        if (annualParsed.cents !== undefined) {
-          customFields.annual_revenue_cents = annualParsed.cents;
-          inferredAnnualCurrency = inferUnambiguousCurrency(annualRevPresent.value, annualParsed);
+        rawAnnualRevenueText = String(annualRevPresent.value).trim();
+        const annualParsed = parseCanonicalMoney({
+          rawAmount: annualRevPresent.value,
+          rawCurrency: currency,
+          numberFormat,
+        });
+        if (!annualParsed.ok) {
+          const msg = `${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.error ?? annualParsed.warning ?? 'invalid monetary value'}`;
+          if (canDeferMoneyPrecision(annualParsed, false)) {
+            annualRevDeferredError = { reason: 'invalid_amount', message: msg, amount: rawAnnualRevenueText };
+          } else {
+            warnings.push(msg);
+            moneyRejected = {
+              reason: annualParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              amount: String(annualRevPresent.value),
+              ccy: currency ?? annualParsed.detectedCurrency,
+            };
+          }
+        } else {
+          if (annualParsed.warning) {
+            warnings.push(`${source}: company "${companyLabel}" (${annualRevPresent.key}): ${annualParsed.warning}`);
+          }
+          if (annualParsed.minorUnits !== undefined) {
+            customFields.annual_revenue_cents = annualParsed.minorUnits;
+            adoptCompanyCurrency(annualParsed.currency, String(annualRevPresent.value));
+          }
         }
       }
 
-      let inferredEstArrCurrency: string | undefined;
-      const estArrPresent = firstPresentValue(r, ['estimated_arr', 'estimated_arr_usd']);
-      if (estArrPresent) {
-        const estParsed = parseMoneyCentsDetailed(estArrPresent.value, { numberFormat, currency });
-        if (estParsed.warning) {
-          warnings.push(`${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.warning}`);
-        }
-        if (estParsed.cents !== undefined) {
-          customFields.estimated_arr_cents = estParsed.cents;
-          inferredEstArrCurrency = inferUnambiguousCurrency(estArrPresent.value, estParsed);
+      if (!moneyRejected && estArrPresent) {
+        rawEstimatedArrText = String(estArrPresent.value).trim();
+        const estParsed = parseCanonicalMoney({
+          rawAmount: estArrPresent.value,
+          rawCurrency: currency,
+          numberFormat,
+        });
+        if (!estParsed.ok) {
+          const msg = `${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.error ?? estParsed.warning ?? 'invalid monetary value'}`;
+          if (canDeferMoneyPrecision(estParsed, false)) {
+            estArrDeferredError = { reason: 'invalid_amount', message: msg, amount: rawEstimatedArrText };
+          } else {
+            warnings.push(msg);
+            moneyRejected = {
+              reason: estParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              amount: String(estArrPresent.value),
+              ccy: currency ?? estParsed.detectedCurrency,
+            };
+          }
+        } else {
+          if (estParsed.warning) {
+            warnings.push(`${source}: company "${companyLabel}" (${estArrPresent.key}): ${estParsed.warning}`);
+          }
+          if (estParsed.minorUnits !== undefined) {
+            customFields.estimated_arr_cents = estParsed.minorUnits;
+            adoptCompanyCurrency(estParsed.currency, String(estArrPresent.value));
+          }
         }
       }
 
       // Only explicit customer ARR headers populate operational arr_cents
       let arrCents: number | undefined;
-      let inferredArrCurrency: string | undefined;
-      const arrPresent = firstPresentValue(r, ['arr_cents', 'customer_arr', 'contracted_arr', 'arr']);
-      if (arrPresent) {
-        const arrParsed = parseMoneyCentsDetailed(arrPresent.value, {
+      if (!moneyRejected && arrPresent) {
+        rawArrText = String(arrPresent.value).trim();
+        arrIsMinorUnits = arrPresent.key === 'arr_cents';
+        const arrParsed = parseCanonicalMoney({
+          rawAmount: arrPresent.value,
+          rawCurrency: currency,
           numberFormat,
-          currency,
-          alreadyCents: arrPresent.key === 'arr_cents',
+          alreadyMinorUnits: arrIsMinorUnits,
         });
-        if (arrParsed.warning) {
-          warnings.push(`${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.warning}`);
+        if (!arrParsed.ok) {
+          const msg = `${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.error ?? arrParsed.warning ?? 'invalid monetary value'}`;
+          if (canDeferMoneyPrecision(arrParsed, arrIsMinorUnits)) {
+            arrDeferredError = { reason: 'invalid_amount', message: msg, amount: rawArrText };
+          } else {
+            warnings.push(msg);
+            moneyRejected = {
+              reason: arrParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              amount: String(arrPresent.value),
+              ccy: currency ?? arrParsed.detectedCurrency,
+            };
+          }
+        } else {
+          if (arrParsed.warning) {
+            warnings.push(`${source}: company "${companyLabel}" (${arrPresent.key}): ${arrParsed.warning}`);
+          }
+          if (arrParsed.minorUnits !== undefined) {
+            arrCents = arrParsed.minorUnits;
+            adoptCompanyCurrency(arrParsed.currency, String(arrPresent.value));
+          }
         }
-        if (arrParsed.cents !== undefined) {
-          arrCents = arrParsed.cents;
-          inferredArrCurrency = inferUnambiguousCurrency(arrPresent.value, arrParsed);
-        }
+      }
+
+      if (moneyRejected) {
+        if (!warnings.includes(moneyRejected.message)) warnings.push(moneyRejected.message);
+        conflicts.push({
+          object: 'company',
+          reason: moneyRejected.reason,
+          ...(moneyRejected.reason === 'currency_conflict' ? { code: 'CURRENCY_CONFLICT' as const } : {}),
+          incoming_name: name || undefined,
+          incoming_domain: domain,
+          incoming_external_id: extId || null,
+          incoming_currency: moneyRejected.ccy,
+          incoming_amount: moneyRejected.amount,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: moneyRejected.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
       }
 
       if (!currency) {
-        currency = inferredArrCurrency ?? inferredEstArrCurrency ?? inferredAnnualCurrency;
+        currency = inferredCompanyCurrency;
       }
+      const companyCurrencyExplicit = currency !== undefined;
 
       const industry = firstNonEmpty(r, ['industry', 'categories', 'category', 'sector']) || undefined;
-      const stageRaw = firstNonEmpty(r, ['lifecycle_stage', 'type', 'status', 'customer_status']);
+      const stageRaw = firstNonEmpty(r, ['lifecycle_stage', 'lifecyclestage', 'type', 'status', 'customer_status']);
       const lifecycleStage = stageRaw ? (/customer|client/i.test(stageRaw) ? 'customer' : 'prospect') : undefined;
+      const rawEmployees = firstNonEmpty(r, companyEmployeeKeys);
+      let employeeCount: number | undefined;
+      if (rawEmployees) {
+        const cleanedEmp = rawEmployees.replace(/[,\s]/g, '');
+        if (/^\d+$/.test(cleanedEmp)) {
+          employeeCount = Number(cleanedEmp);
+        }
+      }
+      const city = firstNonEmpty(r, ['city']) || undefined;
+      const state = firstNonEmpty(r, ['state']) || undefined;
+      const country = firstNonEmpty(r, ['country']) || undefined;
+      const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
+      const sourceOwnerId = firstNonEmpty(r, companyOwnerKeys) || undefined;
 
       const presentFields: string[] = [];
       if (name) presentFields.push('name');
       if (domain) presentFields.push('domain_norm');
       if (industry) presentFields.push('industry');
-      if (arrCents !== undefined) presentFields.push('arr_cents');
+      if (arrCents !== undefined || arrDeferredError) presentFields.push('arr_cents');
       if (currency) presentFields.push('currency');
       if (lifecycleStage) presentFields.push('lifecycle_stage');
+      if (employeeCount !== undefined) presentFields.push('employee_count');
+      if (city) presentFields.push('city');
+      if (state) presentFields.push('state');
+      if (country) presentFields.push('country');
+      if (explicitOwnerId) presentFields.push('owner_id');
+      if (sourceOwnerId) presentFields.push('source_owner_id');
 
       companies.push({
         name: name || undefined,
+        ...(extId ? { external_id: extId } : {}),
         domain_norm: domain,
         industry,
         arr_cents: arrCents,
         currency,
+        currency_explicit: companyCurrencyExplicit,
+        ...(rawArrText !== undefined ? { raw_arr_text: rawArrText, arr_is_minor_units: arrIsMinorUnits } : {}),
+        ...(rawAnnualRevenueText !== undefined ? { raw_annual_revenue_text: rawAnnualRevenueText } : {}),
+        ...(rawEstimatedArrText !== undefined ? { raw_estimated_arr_text: rawEstimatedArrText } : {}),
+        ...(arrDeferredError ? { arr_deferred_error: arrDeferredError } : {}),
+        ...(annualRevDeferredError ? { annual_revenue_deferred_error: annualRevDeferredError } : {}),
+        ...(estArrDeferredError ? { estimated_arr_deferred_error: estArrDeferredError } : {}),
         lifecycle_stage: lifecycleStage,
+        ...(employeeCount !== undefined ? { employee_count: employeeCount } : {}),
+        ...(city ? { city } : {}),
+        ...(state ? { state } : {}),
+        ...(country ? { country } : {}),
+        ...(explicitOwnerId ? { owner_id: explicitOwnerId } : {}),
+        ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,
@@ -908,24 +1922,51 @@ export function parseIncumbentCrmExport(
   }
 
   if (files.peopleCsv?.trim()) {
-    const parsed = parseCsvRecords(files.peopleCsv, 'raw_import');
+    const parsed = parseStrictMigrationCsv(files.peopleCsv, 'person', 'people_csv');
+    const personAssocCompanyIdKeys = [
+      'associated_company_ids', 'associated_company_id', 'associatedcompanyid', 'associated_account_ids', 'associated_account_id',
+      'record_id_companies', 'record_id_company',
+      'company_id', 'account_id', 'accountid', 'primary_company_id',
+    ] as const;
+    const personExtIdKeys = [
+      'id', 'hs_object_id', 'record_id', 'record_id_contacts', 'record_id_contact',
+      'contact_id', 'person_id', 'attio_id', 'apollo_id', 'apollo_contact_id',
+      'hubspot_contact_id', 'salesforce_contact_id', 'contact_record_id', 'object_record_id', 'external_id', 'external_id__c',
+    ] as const;
+    const personPhoneKeys = [
+      'phone', 'mobilephone', 'phone_number', 'mobile_phone', 'work_phone', 'direct_phone',
+      'corporate_phone', 'work_direct_phone', 'first_phone',
+    ] as const;
+    const personOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'contact_owner'] as const;
     const knownKeys = new Set<string>([
-      'email', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails',
+      ...ALL_RECOGNIZED_EMAIL_COLUMN_KEYS,
       'firstname', 'first_name', 'lastname', 'last_name', 'full_name', 'name', 'person_name',
-      'title', 'job_title', 'role', 'headline',
+      'title', 'job_title', 'jobtitle', 'role', 'headline',
+      ...personPhoneKeys,
+      'lifecyclestage', 'lifecycle_stage', 'hs_lead_status', 'lead_status', 'leadstatus',
+      ...personOwnerKeys,
       'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
       'account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization',
       'groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections',
-      'id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id',
+      ...personAssocCompanyIdKeys,
+      ...personExtIdKeys,
       ...OPT_OUT_FLAG_COLUMNS,
       ...BOUNCE_INDICATOR_COLUMNS,
       ...CONSENT_STATUS_COLUMNS,
     ]);
-    for (const r of parsed.rows) {
-      const email = extractFirstEmail(
-        firstNonEmpty(r, ['email', 'primary_email', 'primary_email_address', 'email_address', 'email_addresses', 'emails']),
-      );
-      if (!email) {
+    const listSlugByCanonicalName = new Map<string, { slug: string; displayName: string }>();
+    const listOwnerBySlug = new Map<string, { canonicalName: string; displayName: string }>();
+    const takenListSlugs = new Set<string>();
+
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const r = parsed.rows[rowIdx]!;
+      const rawEntries = parsed.rawRows[rowIdx] ?? [];
+      const identities = extractContactEmailIdentitiesFromRow(r, rawEntries);
+      const email = identities.primaryEmail ?? undefined;
+      const secondaryEmails = identities.secondaryEmails;
+      const allEmails = identities.allEmails;
+      const extId = firstNonEmpty(r, personExtIdKeys);
+      if (!email && !extId) {
         warnings.push(`${source}: skipped contact row without email`);
         continue;
       }
@@ -937,7 +1978,24 @@ export function parseIncumbentCrmExport(
         firstName = split.first_name;
         lastName = split.last_name ?? '';
       }
-      const title = firstNonEmpty(r, ['title', 'job_title', 'role', 'headline']) || undefined;
+      const title = firstNonEmpty(r, ['title', 'job_title', 'jobtitle', 'role', 'headline']) || undefined;
+      const phones: string[] = [];
+      const seenPhones = new Set<string>();
+      for (const pk of personPhoneKeys) {
+        const rawPhone = r[pk];
+        if (rawPhone === undefined || rawPhone === null) continue;
+        for (const piece of String(rawPhone).split(/[;,|]+/)) {
+          const cleaned = piece.trim();
+          if (cleaned && !seenPhones.has(cleaned)) {
+            seenPhones.add(cleaned);
+            phones.push(cleaned);
+          }
+        }
+      }
+      const lifecycleStage = firstNonEmpty(r, ['lifecyclestage', 'lifecycle_stage']) || undefined;
+      const leadStatus = firstNonEmpty(r, ['hs_lead_status', 'lead_status', 'leadstatus']) || undefined;
+      const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
+      const sourceOwnerId = firstNonEmpty(r, personOwnerKeys) || undefined;
       const companyDomain = extractFirstDomain(
         firstNonEmpty(r, [
           'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
@@ -946,16 +2004,43 @@ export function parseIncumbentCrmExport(
       const companyName =
         firstNonEmpty(r, ['account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization']) ||
         undefined;
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id']);
-      const consentState = resolveRowConsentState(r, source, email, warnings);
+      const associatedCompanyIds = collectAssociationIds(r, personAssocCompanyIdKeys);
+      const consentEntries: Array<readonly [string, unknown]> =
+        rawEntries.length > 0
+          ? rawEntries.map((entry) => [entry.normalizedHeader, entry.value] as const)
+          : Object.entries(r);
+      const consentState = resolveConsentEntries(consentEntries, source, email ?? extId, warnings);
+      const consentNotOptedOut =
+        consentState !== 'withdrawn' && hasExplicitNonWithdrawnConsentEntries(consentEntries);
 
-      // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists
+      // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists with collision-safe slugs
       const groupsRaw = firstNonEmpty(r, ['groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections']);
-      if (groupsRaw) {
+      if (groupsRaw && email) {
         for (const g of groupsRaw.split(/[;,|]/).map((x) => x.trim()).filter(Boolean)) {
+          const canonicalName = g.toLowerCase();
+          let assigned = listSlugByCanonicalName.get(canonicalName);
+          if (!assigned) {
+            const baseSlug = normalizeBaseListSlug(g);
+            const existingOwner = listOwnerBySlug.get(baseSlug);
+            if (!existingOwner) {
+              assigned = { slug: baseSlug, displayName: g };
+              listSlugByCanonicalName.set(canonicalName, assigned);
+              listOwnerBySlug.set(baseSlug, { canonicalName, displayName: g });
+              takenListSlugs.add(baseSlug);
+            } else {
+              const disambiguated = disambiguateListSlug(g, takenListSlugs, baseSlug);
+              assigned = { slug: disambiguated, displayName: g };
+              listSlugByCanonicalName.set(canonicalName, assigned);
+              listOwnerBySlug.set(disambiguated, { canonicalName, displayName: g });
+              takenListSlugs.add(disambiguated);
+              warnings.push(
+                `${source}: List slug collision disambiguated: "${g}" -> "${disambiguated}" (collided with "${existingOwner.displayName}" on slug "${baseSlug}")`,
+              );
+            }
+          }
           listAssignments.push({
-            listSlug: slugify(g, { prefix: 'l', maxLength: 62, fallback: 'imported_list', collapseUnderscores: true }),
-            listName: g,
+            listSlug: assigned.slug,
+            listName: assigned.displayName,
             email,
           });
         }
@@ -963,25 +2048,50 @@ export function parseIncumbentCrmExport(
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
-        if (!knownKeys.has(k) && v !== undefined && v !== '') customFields[k] = v;
+        if (!knownKeys.has(k) && !isConsentImportColumn(k) && !isRecognizedEmailColumn(k) && v !== undefined && v !== '') {
+          customFields[k] = v;
+        }
+      }
+      if (secondaryEmails.length > 0) {
+        customFields.secondary_emails = secondaryEmails;
+        warnings.push(
+          `${source}: Preserved ${secondaryEmails.length} secondary email(s) on custom_fields.secondary_emails for ${email ?? extId}`,
+        );
       }
 
-      const presentFields: string[] = ['primary_email_norm'];
+      const presentFields: string[] = [];
+      if (email) presentFields.push('primary_email_norm');
+      if (allEmails.length > 0) presentFields.push('emails_json');
+      if (phones.length > 0) presentFields.push('phones_json');
       if (firstName) presentFields.push('first_name');
       if (lastName) presentFields.push('last_name');
       if (title) presentFields.push('title');
+      if (lifecycleStage) presentFields.push('lifecycle_stage');
+      if (leadStatus) presentFields.push('lead_status');
+      if (explicitOwnerId) presentFields.push('owner_id');
+      if (sourceOwnerId) presentFields.push('source_owner_id');
       if (companyDomain) presentFields.push('company_domain');
       if (companyName) presentFields.push('company_name');
+      if (associatedCompanyIds.length > 0) presentFields.push('associated_company_ids');
       if (consentState) presentFields.push('consent_state');
 
       people.push({
         first_name: firstName || undefined,
         last_name: lastName || undefined,
+        ...(extId ? { external_id: extId } : {}),
         primary_email_norm: email,
+        ...(allEmails.length > 0 ? { emails_json: allEmails } : {}),
+        ...(phones.length > 0 ? { phones_json: phones } : {}),
         title,
+        ...(lifecycleStage ? { lifecycle_stage: lifecycleStage } : {}),
+        ...(leadStatus ? { lead_status: leadStatus } : {}),
+        ...(explicitOwnerId ? { owner_id: explicitOwnerId } : {}),
+        ...(sourceOwnerId ? { source_owner_id: sourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
+        ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
         consent_state: consentState,
+        ...(consentNotOptedOut ? { consent_not_opted_out: true } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,
@@ -990,26 +2100,56 @@ export function parseIncumbentCrmExport(
   }
 
   if (files.dealsCsv?.trim()) {
-    const parsed = parseCsvRecords(files.dealsCsv, 'raw_import');
-    const knownKeys = new Set([
-      'name', 'opportunity_name', 'deal_name', 'title', 'record_name',
+    const parsed = parseStrictMigrationCsv(files.dealsCsv, 'deal', 'deals_csv');
+    const dealAssocCompanyIdKeys = [
+      'associated_company_ids', 'associated_company_id', 'associatedcompanyid', 'associated_account_ids', 'associated_account_id',
+      'record_id_companies', 'record_id_company',
+      'company_id', 'account_id', 'accountid', 'primary_company_id',
+    ] as const;
+    const dealAssocContactIdKeys = [
+      'associated_contact_ids', 'associated_contact_id', 'associatedcontactid', 'associatedvids', 'associated_person_ids', 'associated_person_id',
+      'record_id_contacts', 'record_id_contact',
+      'contact_id', 'contactid', 'primary_contact_id', 'primary_person_id',
+    ] as const;
+    const dealExtIdKeys = [
+      'id', 'hs_object_id', 'record_id', 'record_id_deals', 'record_id_deal',
+      'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'apollo_deal_id',
+      'hubspot_deal_id', 'salesforce_opportunity_id', 'deal_record_id', 'object_record_id', 'external_id', 'external_id__c',
+    ] as const;
+    const dealTitleKeys = [
+      'name', 'opportunity_name', 'opportunityname', 'deal_name', 'dealname', 'title', 'record_name', 'recordname',
+    ] as const;
+    const dealStageKeys = [
+      'stage_slug', 'stagename', 'deal_stage', 'dealstage', 'stage', 'status', 'pipeline_stage', 'opportunity_stage',
+    ] as const;
+    const dealOwnerKeys = ['owner_id', 'hubspot_owner_id', 'ownerid', 'deal_owner', 'opportunity_owner'] as const;
+    const knownKeys = new Set<string>([
+      ...dealTitleKeys,
       'pipeline', 'pipeline_slug', 'deal_pipeline',
-      'stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage',
+      ...dealStageKeys,
       'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount', 'amount_cents',
-      'currency', 'deal_currency',
+      ...DEAL_RECOGNIZED_CURRENCY_COLUMNS,
       'probability', 'deal_probability', 'win_probability', 'close_probability', 'probability_bps', 'hs_deal_stage_probability',
       'closedate', 'close_date', 'expected_close_date', 'target_close_date',
+      ...dealOwnerKeys,
+      'dealtype', 'deal_type', 'description', 'deal_description',
       'company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains',
       'account_name', 'associated_company', 'associated_company_name', 'company', 'company_name',
       'contact_email', 'primary_contact_email', 'associated_people', 'associated_person_email', 'associated_contacts', 'people_emails', 'email',
-      'id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id',
+      ...dealAssocCompanyIdKeys,
+      ...dealAssocContactIdKeys,
+      ...dealExtIdKeys,
     ]);
-    for (const r of parsed.rows) {
-      const title = firstNonEmpty(r, ['name', 'opportunity_name', 'deal_name', 'title', 'record_name']);
+    for (let rowIdx = 0; rowIdx < parsed.rows.length; rowIdx++) {
+      const r = parsed.rows[rowIdx]!;
+      const sourceRowNumber = parsed.rowSourceNumbers[rowIdx] ?? rowIdx + 1;
+      const lineNumber = parsed.rowLineNumbers[rowIdx];
+      const title = firstNonEmpty(r, dealTitleKeys);
       if (!title) {
         warnings.push(`${source}: skipped deal row without title`);
         continue;
       }
+      const extId = firstNonEmpty(r, dealExtIdKeys);
 
       const rawPipeline = firstNonEmpty(r, ['pipeline', 'pipeline_slug', 'deal_pipeline']);
       let explicitCsvPipeline: string | undefined;
@@ -1033,23 +2173,31 @@ export function parseIncumbentCrmExport(
 
       const targetPipelineForStage = explicitCsvPipeline ?? defaultPipeline;
       const stagesForRow = opts.validStagesByPipeline?.get(targetPipelineForStage) ?? opts.validStages;
-      const rawStage = firstNonEmpty(r, ['stagename', 'deal_stage', 'stage', 'status', 'pipeline_stage']);
+      const rawStage = firstNonEmpty(r, dealStageKeys);
       let stageSlug: string | undefined;
       let status: 'open' | 'won' | 'lost' | undefined;
+      let stageMatchKind: StageMatchKind | undefined;
       let stageWarningDeferred = false;
+      let unmappedStageConflict: { reason: 'unmapped_stage' | 'ambiguous_stage'; message: string } | undefined;
+
       if (rawStage) {
-        const baseMapped = mapStageName(rawStage, targetPipelineForStage, stagesForRow);
-        const mapped = stagesForRow?.length
-          ? resolveImportedDealStage({ ...baseMapped, rawStage, pipelineSlug: targetPipelineForStage }, stagesForRow)
-          : { stageSlug: baseMapped.stageSlug, status: baseMapped.status };
-        stageSlug = mapped.stageSlug;
-        status = mapped.status;
-        if (!baseMapped.matched) {
+        const baseMapped = mapStageName(rawStage, targetPipelineForStage, stagesForRow, opts.stageMap);
+        if (baseMapped.matched) {
+          const mapped = stagesForRow?.length
+            ? resolveImportedDealStage(
+                { ...baseMapped, rawStage, pipelineSlug: targetPipelineForStage, stageMap: opts.stageMap },
+                stagesForRow,
+              )
+            : { stageSlug: baseMapped.stageSlug, status: baseMapped.status };
+          stageSlug = mapped.stageSlug;
+          status = mapped.status;
+          stageMatchKind = baseMapped.matchKind;
+        } else {
           let matchedOtherPipeline = false;
           if (!explicitCsvPipeline && opts.validStagesByPipeline) {
             for (const [otherSlug, otherStages] of opts.validStagesByPipeline.entries()) {
               if (otherSlug === targetPipelineForStage) continue;
-              if (mapStageName(rawStage, otherSlug, otherStages).matched) {
+              if (mapStageName(rawStage, otherSlug, otherStages, opts.stageMap).matched) {
                 matchedOtherPipeline = true;
                 break;
               }
@@ -1057,53 +2205,114 @@ export function parseIncumbentCrmExport(
           }
           if (matchedOtherPipeline) {
             stageWarningDeferred = true;
+            stageMatchKind = 'unmapped';
           } else {
-            warnings.push(
-              `${source}: unmapped deal stage "${rawStage}" for deal "${title}" (defaulted to "${mapped.stageSlug}")`,
-            );
+            const reason = baseMapped.reason ?? 'unmapped_stage';
+            const label = reason === 'ambiguous_stage' ? 'ambiguous/negated' : 'unmapped';
+            const msg = `${source}: quarantined deal "${title}" with ${label} stage "${rawStage}" (provide explicit stage_map; never inferred as closed_won or qualification)`;
+            warnings.push(msg);
+            unmappedStageConflict = { reason, message: msg };
           }
         }
       }
 
-      const currencyRaw = firstNonEmpty(r, ['currency', 'deal_currency']).toUpperCase();
-      let currency: string | undefined;
-      if (currencyRaw) {
-        if (KNOWN_ISO_CURRENCIES.has(currencyRaw)) {
-          currency = currencyRaw;
-        } else {
-          warnings.push(`${source}: unknown currency "${currencyRaw}" for deal "${title}"`);
-        }
+      const amountPresent = firstPresentValue(r, ['amount_cents', 'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount']);
+      const dealRawEntries =
+        parsed.rawRows[rowIdx] && parsed.rawRows[rowIdx]!.length > 0
+          ? parsed.rawRows[rowIdx]!
+          : Object.entries(r).map(([k, v]) => ({ rawHeader: k, normalizedHeader: k, value: v }));
+      const dealCurrencyRes = resolveMigrationRowCurrency({
+        rawEntries: dealRawEntries,
+        recognizedCurrencyColumns: DEAL_RECOGNIZED_CURRENCY_SET,
+        hasMonetaryAmount: Boolean(amountPresent),
+        source,
+        objectLabel: 'deal',
+        recordLabel: title,
+      });
+      for (const w of dealCurrencyRes.warnings) warnings.push(w);
+      let currency: string | undefined = dealCurrencyRes.ok ? dealCurrencyRes.currency : undefined;
+      const currencyConflict = !dealCurrencyRes.ok ? dealCurrencyRes.conflict : undefined;
+      if (currencyConflict) {
+        warnings.push(currencyConflict.message);
       }
 
       let amountCents: number | undefined;
-      const amountPresent = firstPresentValue(r, ['amount_cents', 'amount', 'deal_value', 'value', 'estimated_value', 'deal_amount']);
+      let rawAmountText: string | undefined;
+      let amountIsMinorUnits = false;
+      let amountDeferredError:
+        | { reason: 'currency_conflict' | 'invalid_amount'; message: string; rawAmount: string }
+        | undefined;
+      let invalidAmountConflict:
+        | { reason: 'currency_conflict' | 'invalid_amount'; message: string; rawAmount: string; detectedCcy?: string }
+        | undefined;
       if (amountPresent) {
-        const amountParsed = parseMoneyCentsDetailed(amountPresent.value, {
+        rawAmountText = String(amountPresent.value).trim();
+        amountIsMinorUnits = amountPresent.key === 'amount_cents';
+        const amountParsed = parseCanonicalMoney({
+          rawAmount: amountPresent.value,
+          rawCurrency: currencyConflict ? undefined : currency,
           numberFormat,
-          currency,
-          alreadyCents: amountPresent.key === 'amount_cents',
+          alreadyMinorUnits: amountIsMinorUnits,
         });
-        if (amountParsed.warning) {
-          warnings.push(`${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.warning}`);
-        }
-        if (amountParsed.cents !== undefined) {
-          amountCents = amountParsed.cents;
-          if (!currency) {
-            currency = inferUnambiguousCurrency(amountPresent.value, amountParsed);
+        if (!amountParsed.ok) {
+          const msg = `${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.error ?? amountParsed.warning ?? 'invalid monetary value'}`;
+          if (
+            opts.deferUnqualifiedMoneyPrecision &&
+            !currency &&
+            !currencyConflict &&
+            !amountIsMinorUnits &&
+            (amountParsed.errorCode === 'AMBIGUOUS_NUMBER_FORMAT' ||
+              amountParsed.errorCode === 'EXCESS_FRACTIONAL_DIGITS')
+          ) {
+            amountDeferredError = {
+              reason: 'invalid_amount',
+              message: msg,
+              rawAmount: rawAmountText,
+            };
+          } else {
+            warnings.push(msg);
+            invalidAmountConflict = {
+              reason: amountParsed.errorCode === 'CURRENCY_CONFLICT' ? 'currency_conflict' : 'invalid_amount',
+              message: msg,
+              rawAmount: String(amountPresent.value),
+              detectedCcy: amountParsed.detectedCurrency,
+            };
+          }
+        } else {
+          if (amountParsed.warning) {
+            warnings.push(`${source}: deal "${title}" (${amountPresent.key}): ${amountParsed.warning}`);
+          }
+          if (amountParsed.minorUnits !== undefined) {
+            amountCents = amountParsed.minorUnits;
+            if (!currency && !currencyConflict && amountParsed.currency) {
+              currency = amountParsed.currency;
+            }
           }
         }
       }
+      const dealCurrencyExplicit = currency !== undefined;
 
       const probabilityBps = parseProbabilityBps(r, source, title, warnings);
 
       const closeRaw = firstNonEmpty(r, ['closedate', 'close_date', 'expected_close_date', 'target_close_date']);
       let closeDate: string | undefined;
+      let ambiguousDateConflict: { message: string } | undefined;
       if (closeRaw) {
-        closeDate = parseIsoDate(closeRaw);
-        if (!closeDate) {
+        const parsedDate = parseImportDate(closeRaw, dateFormat);
+        if (parsedDate.ok) {
+          closeDate = parsedDate.date;
+        } else if (parsedDate.code === 'AMBIGUOUS_DATE_FORMAT') {
+          const msg = `${source}: ambiguous close date "${closeRaw}" for deal "${title}" (AMBIGUOUS_DATE_FORMAT: ${parsedDate.message ?? 'select mdy or dmy'})`;
+          warnings.push(msg);
+          ambiguousDateConflict = { message: msg };
+        } else {
           warnings.push(`${source}: invalid close date "${closeRaw}" for deal "${title}"`);
         }
       }
+      const dealType = firstNonEmpty(r, ['dealtype', 'deal_type']) || undefined;
+      const description = firstNonEmpty(r, ['description', 'deal_description']) || undefined;
+      const explicitOwnerId = firstNonEmpty(r, ['owner_id']) || undefined;
+      const sourceOwnerId = firstNonEmpty(r, dealOwnerKeys) || undefined;
 
       const companyDomain = extractFirstDomain(
         firstNonEmpty(r, ['company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains']),
@@ -1117,7 +2326,86 @@ export function parseIncumbentCrmExport(
           'associated_contacts', 'people_emails', 'email',
         ]),
       );
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id']);
+      const associatedCompanyIds = collectAssociationIds(r, dealAssocCompanyIdKeys);
+      const associatedContactIds = collectAssociationIds(r, dealAssocContactIdKeys);
+
+      if (currencyConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: currencyConflict.reason,
+          code: currencyConflict.code,
+          currency_columns: currencyConflict.currencyColumns,
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_currency: currencyConflict.incomingCurrency,
+          ...(rawAmountText ? { incoming_amount: rawAmountText } : {}),
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: currencyConflict.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
+      if (invalidAmountConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: invalidAmountConflict.reason,
+          ...(invalidAmountConflict.reason === 'currency_conflict' ? { code: 'CURRENCY_CONFLICT' as const } : {}),
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_currency: currency ?? invalidAmountConflict.detectedCcy,
+          incoming_amount: invalidAmountConflict.rawAmount,
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: invalidAmountConflict.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
+      if (unmappedStageConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: unmappedStageConflict.reason,
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_stage: rawStage,
+          ...(currency ? { incoming_currency: currency } : {}),
+          ...(amountCents !== undefined ? { incoming_amount_cents: amountCents } : {}),
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: unmappedStageConflict.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
+
+      if (ambiguousDateConflict) {
+        conflicts.push({
+          object: 'deal',
+          reason: 'ambiguous_date',
+          code: 'AMBIGUOUS_DATE_FORMAT',
+          incoming_title: title,
+          incoming_external_id: extId || null,
+          incoming_close_date: closeRaw,
+          ...(currency ? { incoming_currency: currency } : {}),
+          ...(amountCents !== undefined ? { incoming_amount_cents: amountCents } : {}),
+          source_row_number: sourceRowNumber,
+          line: lineNumber,
+          message: ambiguousDateConflict.message,
+          matched_ids: [],
+          existing_external_ids: [],
+          action: 'skipped',
+        });
+        continue;
+      }
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {
@@ -1132,29 +2420,60 @@ export function parseIncumbentCrmExport(
 
       const presentFields: string[] = ['title'];
       if (explicitCsvPipeline) presentFields.push('pipeline_slug');
-      if (stageSlug !== undefined) presentFields.push('stage_slug', 'status');
-      if (amountCents !== undefined) presentFields.push('amount_cents');
+      if (stageSlug !== undefined || stageWarningDeferred) presentFields.push('stage_slug', 'status');
+      if (amountCents !== undefined || amountDeferredError) presentFields.push('amount_cents');
       if (currency !== undefined) presentFields.push('currency');
       if (probabilityBps !== undefined) presentFields.push('probability_bps');
       if (closeDate !== undefined) presentFields.push('close_date');
+      if (dealType !== undefined) presentFields.push('deal_type');
+      if (description !== undefined) presentFields.push('description');
+      if (explicitOwnerId !== undefined) presentFields.push('owner_id');
+      if (sourceOwnerId !== undefined) presentFields.push('source_owner_id');
       if (companyDomain !== undefined) presentFields.push('company_domain');
       if (companyName !== undefined) presentFields.push('company_name');
       if (contactEmail !== undefined) presentFields.push('contact_email');
+      if (associatedCompanyIds.length > 0) presentFields.push('associated_company_ids');
+      if (associatedContactIds.length > 0) presentFields.push('associated_contact_ids');
+
+      if (status === 'won') {
+        const wonCcy = currency ?? 'USD';
+        const wonAmt = amountCents ?? 0;
+        const quarter = closeDate ? toFiscalQuarter(closeDate) : null;
+        if (quarter) {
+          wonRevenueByQuarterRaw[quarter] ??= {};
+          wonRevenueByQuarterRaw[quarter]![wonCcy] = (wonRevenueByQuarterRaw[quarter]![wonCcy] ?? 0) + wonAmt;
+        } else {
+          wonRevenueByQuarterRaw.unattributed ??= {};
+          wonRevenueByQuarterRaw.unattributed[wonCcy] = (wonRevenueByQuarterRaw.unattributed[wonCcy] ?? 0) + wonAmt;
+          unattributedWonCents += wonAmt;
+        }
+      }
 
       deals.push({
         title,
+        ...(extId ? { external_id: extId } : {}),
         pipeline_slug: pipelineSlug,
         stage_slug: stageSlug,
         status,
         ...(rawStage ? { source_stage: rawStage } : {}),
+        ...(stageMatchKind ? { stage_match_kind: stageMatchKind } : {}),
         ...(stageWarningDeferred ? { stage_warning_deferred: true } : {}),
         amount_cents: amountCents,
         currency,
+        currency_explicit: dealCurrencyExplicit,
+        ...(rawAmountText !== undefined ? { raw_amount_text: rawAmountText, amount_is_minor_units: amountIsMinorUnits } : {}),
+        ...(amountDeferredError ? { amount_deferred_error: amountDeferredError } : {}),
         probability_bps: probabilityBps,
         close_date: closeDate,
+        ...(dealType !== undefined ? { deal_type: dealType } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(explicitOwnerId !== undefined ? { owner_id: explicitOwnerId } : {}),
+        ...(sourceOwnerId !== undefined ? { source_owner_id: sourceOwnerId } : {}),
         company_domain: companyDomain,
         company_name: companyName,
         contact_email: contactEmail,
+        ...(associatedCompanyIds.length > 0 ? { associated_company_ids: associatedCompanyIds } : {}),
+        ...(associatedContactIds.length > 0 ? { associated_contact_ids: associatedContactIds } : {}),
         present_fields: presentFields,
         external_refs: extId ? { [`${source}_id`]: extId } : {},
         custom_fields: customFields,
@@ -1162,5 +2481,15 @@ export function parseIncumbentCrmExport(
     }
   }
 
-  return { source, companies, people, deals, listAssignments, warnings };
+  return {
+    source,
+    companies,
+    people,
+    deals,
+    listAssignments,
+    won_revenue_by_quarter: sortWonRevenueByQuarter(wonRevenueByQuarterRaw),
+    unattributed_won_cents: unattributedWonCents,
+    conflicts,
+    warnings,
+  };
 }

@@ -10,6 +10,13 @@ import { useDraftTabGuard, useDraftNavigation } from '@/lib/draft-navigation';
 import { EmailRetry } from './EmailRetry';
 
 import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
+import {
+  buildComposeEmailHeaders,
+  createDraftIdempotencyState,
+  resolveDraftIdempotencyKey,
+  rotateDraftIdempotencyState,
+  type DraftIdempotencyState,
+} from '@/lib/composer-idempotency';
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
@@ -38,7 +45,14 @@ import { formatCurrencyCents, formatWorkDate, formatHumanLabel, formatRelativeTi
 
 type InboxPerson = { id: string; first_name?: string; last_name?: string; consent_state?: string; primary_email_norm?: string; company_name?: string };
 type InboxTab = 'threads' | 'templates' | 'sequences';
-type EmailSubmission = {to_email: string; subject: string; text: string};
+type EmailSubmission = {
+  to_email: string;
+  subject: string;
+  text: string;
+  mailbox_id?: string;
+  thread_id?: string;
+  in_reply_to_message_id?: string;
+};
 
 const THREAD_FILTERS = [
   { value: 'open', label: 'Open' },
@@ -70,6 +84,9 @@ interface InboxMessage {
   actor_kind: string;
   actor_name?: string | null;
   occurred_at: string;
+  mailbox_id?: string | null;
+  external_message_id?: string | null;
+  simulated?: boolean;
 }
 
 type TriageStatus = 'open' | 'snoozed' | 'closed';
@@ -133,6 +150,7 @@ interface CopilotDraft {
 interface ReplyDraft {
   preview?: boolean;
   template?: string;
+  mailboxId?: string;
   recipient?: string;
   subject?: string;
   body?: string;
@@ -156,6 +174,12 @@ interface InboxThread {
   record_id: string;
   record_title: string;
   contact_email: string | null;
+  mailbox_id?: string | null;
+  mailbox_email?: string | null;
+  mailbox_provider?: string | null;
+  provider_thread_id?: string | null;
+  thread_id?: string | null;
+  in_reply_to_message_id?: string | null;
   latest_direction: 'inbound' | 'outbound';
   latest_subject: string;
   latest_occurred_at: string;
@@ -308,7 +332,39 @@ function formatWakeTime(iso: string | null | undefined): string {
 }
 
 function threadSubject(subject: string) {
-  return subject.replace(/^(Inbound reply from |Email to )[^:\n]+:\s*/i, '');
+  return subject
+    .replace(/^\[Simulated \([^)]+\)\]\s*/i, '')
+    .replace(/^(?:Inbound reply from |Email from |Email via [^\n:]+ to |Email to )[^:\n]+:\s*/i, '')
+    .trim();
+}
+
+function extractOriginalEmailSubject(
+  thread?: { latest_subject?: string | null } | null,
+): string {
+  if (!thread) return '';
+  const rawLatest = (thread.latest_subject ?? '').trim();
+  const isRedacted =
+    !rawLatest ||
+    /\[subject redacted\b/i.test(rawLatest) ||
+    /^Email details are restricted by your role policy$/i.test(rawLatest);
+  if (isRedacted) return '';
+  const cleanLatest = threadSubject(rawLatest);
+  if (!cleanLatest || /^\(no subject\)$/i.test(cleanLatest)) return '';
+  return cleanLatest;
+}
+
+export function hasOriginalEmailSubject(
+  thread?: { latest_subject?: string | null } | null,
+): boolean {
+  return extractOriginalEmailSubject(thread).length > 0;
+}
+
+export function resolveDefaultReplySubject(
+  thread?: { latest_subject?: string | null; record_title?: string | null } | null,
+): string {
+  const cleanLatest = extractOriginalEmailSubject(thread);
+  if (!cleanLatest) return '';
+  return /^re:\s*/i.test(cleanLatest) ? cleanLatest : `Re: ${cleanLatest}`;
 }
 
 function messageLabel(message: InboxMessage): string {
@@ -363,6 +419,10 @@ export function InboxWorkspace({
   }, []);
   const [threadsKnown, setThreadsKnown] = useState(hasInitial);
   const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
+  const [nextCursor, setNextCursor] = useState<string | null>(
+    hasInitial && typeof initialData?.next_cursor === 'string' ? initialData.next_cursor : null,
+  );
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
   const [inboxSequenceCount, setInboxSequenceCount] = useState<number | null>(
     hasInitial && Array.isArray(initialData!.sequence_templates) ? initialData!.sequence_templates.length : null,
@@ -375,8 +435,12 @@ export function InboxWorkspace({
   const [people, setPeople] = useState<InboxPerson[]>(initialPeople);
   const [deals, setDeals] = useState<InboxDeal[]>(initialDeals);
   const [loading, setLoading] = useState(!hasInitial);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNoticeState] = useState<{ text: string; tone: 'ok' | 'simulated' } | null>(null);
+  const setNotice = useCallback((text: string | null, tone: 'ok' | 'simulated' = 'ok') => {
+    setNoticeState(text ? { text, tone } : null);
+  }, []);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [replyReconnectRequired, setReplyReconnectRequired] = useState(false);
 
   /** `null` until someone picks a filter. */
   const [pickedFilter, setPickedFilter] = useState<ThreadFilter | null>(null);
@@ -402,7 +466,10 @@ export function InboxWorkspace({
   const [deleting, setDeleting] = useState(false);
   const [savingTriage, setSavingTriage] = useState(false);
 
-  const [deliveryWarnings, setDeliveryWarnings] = useState<Record<string, EmailSubmission>>({});
+  const [deliveryWarnings, setDeliveryWarnings] = useState<
+    Record<string, EmailSubmission & { idempotencyKey: string }>
+  >({});
+  const replyDraftIdemKeysRef = useRef<Record<string, DraftIdempotencyState>>({});
   const [sendingReply, setSendingReply] = useState(false);
   /** The Deal Room thread being answered by email. Any other Deal Room thread is answered in the room. */
   const [emailThreadKey, setEmailThreadKey] = useState<string | null>(null);
@@ -472,6 +539,7 @@ export function InboxWorkspace({
         setTransport(asObject(bootRes.integrations?.mail_transport));
         const loadedThreads: InboxThread[] = bootRes.threads;
         setThreads(loadedThreads);
+        setNextCursor(typeof bootRes.next_cursor === 'string' ? bootRes.next_cursor : null);
         setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
         if (Array.isArray(bootRes.templates)) setTemplates(bootRes.templates);
         setInboxSequenceCount(Array.isArray(bootRes.sequence_templates) ? bootRes.sequence_templates.length : null);
@@ -523,6 +591,7 @@ export function InboxWorkspace({
       }
       const loadedThreads: InboxThread[] = Array.isArray(tRes?.threads) ? tRes.threads : [];
       setThreads(loadedThreads);
+      setNextCursor(typeof tRes?.next_cursor === 'string' ? tRes.next_cursor : null);
       setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
 
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
@@ -580,11 +649,53 @@ export function InboxWorkspace({
   const replyDraft = (activeKey && replyDrafts[activeKey]) || {};
   const replyToEmail = replyDraft.recipient ?? activeThread?.contact_email ?? '';
   const senderEmail = asText(transport.from);
-  const replySubject = replyDraft.subject ?? `Re: ${activeThread?.record_title ?? ''}`;
+  const transportProvider = asText(transport.provider).toLowerCase();
+  const sendableMailboxes = useMemo(
+    () => mailboxes.filter((m) => m.provider.toLowerCase() !== 'bcc' && (m.status ?? 'active') === 'active'),
+    [mailboxes],
+  );
+  const selectedReplyMailboxId = resolveReplyMailboxId(mailboxes, activeThread?.mailbox_id, replyDraft.mailboxId);
+  const selectedReplyMailbox =
+    mailboxes.find((m) => m.id === selectedReplyMailboxId && m.provider.toLowerCase() !== 'bcc') ?? null;
+  const effectiveReplySenderEmail = selectedReplyMailbox?.email_address ?? senderEmail;
+  const effectiveReplyProvider = selectedReplyMailbox?.provider ?? transportProvider;
+  const replyIsShadowTransport = transportProvider === 'shadow_sink' || transportProvider === 'shadow';
+  const replyIsSimulatedTransport =
+    replyIsShadowTransport || (!selectedReplyMailbox && transportProvider === 'sandbox');
+  const loadMoreThreads = async () => {
+    if (!nextCursor || loadingMoreThreads) return;
+    setLoadingMoreThreads(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/crm/inbox/threads?cursor=${encodeURIComponent(nextCursor)}&limit=50`);
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        threads?: InboxThread[];
+        next_cursor?: string | null;
+      } | null;
+      if (!res.ok || !json?.ok || !Array.isArray(json.threads)) {
+        setErrorMsg('Unable to load additional threads.');
+        return;
+      }
+      setThreads((prev) => {
+        const seen = new Set(prev.map((t) => t.thread_key));
+        const appended = json.threads!.filter((t) => !seen.has(t.thread_key));
+        return [...prev, ...appended];
+      });
+      setNextCursor(typeof json.next_cursor === 'string' ? json.next_cursor : null);
+    } catch {
+      setErrorMsg('Unable to load additional threads.');
+    } finally {
+      setLoadingMoreThreads(false);
+    }
+  };
+
+  const activeThreadHasOriginalSubject = hasOriginalEmailSubject(activeThread);
+  const replySubject = replyDraft.subject ?? resolveDefaultReplySubject(activeThread);
   const replyBody = replyDraft.body ?? '';
   const retainedEmail = activeThread ? deliveryWarnings[activeThread.thread_key] : undefined;
   const unresolvedReplyFields = extractTemplateVariables(`${replySubject}\n${replyBody}`);
-  const ready = Boolean(replyBody.trim() && senderEmail && /^[^\s@]+@[^\s@]+$/.test(replyToEmail) && replySubject.trim()
+  const ready = Boolean(replyBody.trim() && effectiveReplySenderEmail && /^[^\s@]+@[^\s@]+$/.test(replyToEmail) && replySubject.trim()
     && !retainedEmail && unresolvedReplyFields.length === 0);
   const preview = ready && replyDraft.preview;
   const updateReplyDraft = (threadKey: string, patch: ReplyDraft) =>
@@ -620,19 +731,14 @@ export function InboxWorkspace({
     });
   };
 
-  const appendSentMessage = (threadKey: string, message: InboxMessage) => {
+  const appendSentMessage = (
+    threadKey: string,
+    message: InboxMessage,
+    opts?: { preserveThread?: boolean },
+  ) => {
     setThreads((prev) =>
       prev.map((t) =>
-        t.thread_key === threadKey
-          ? {
-              ...t,
-              latest_direction: 'outbound',
-              latest_subject: message.summary,
-              latest_occurred_at: message.occurred_at,
-              message_count: t.message_count + 1,
-              messages: [...t.messages, message],
-            }
-          : t,
+        t.thread_key === threadKey ? applySentMessageToThread(t, message, opts) : t,
       ),
     );
   };
@@ -655,43 +761,90 @@ export function InboxWorkspace({
 
   const handleSendReply = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!activeThread || !senderEmail || sending.current || sendingReply || unresolvedReplyFields.length ||
+    if (!activeThread || !effectiveReplySenderEmail || sending.current || sendingReply || unresolvedReplyFields.length ||
       (e && deliveryWarnings[activeThread.thread_key]) || !replyToEmail.trim() || !replySubject.trim() || !replyBody.trim()) return;
-    const submission = retainedEmail ?? {to_email:replyToEmail.trim(), subject:replySubject.trim(), text:replyBody.trim()};
-    const warn = () => setDeliveryWarnings(prev => ({...prev, [activeThread.thread_key]:submission}));
+    const threadKey = activeThread.thread_key;
+    const submission: EmailSubmission = retainedEmail
+      ? {
+          to_email: retainedEmail.to_email,
+          subject: retainedEmail.subject,
+          text: retainedEmail.text,
+          ...(retainedEmail.mailbox_id ? { mailbox_id: retainedEmail.mailbox_id } : {}),
+          ...(retainedEmail.thread_id ? { thread_id: retainedEmail.thread_id } : {}),
+          ...(retainedEmail.in_reply_to_message_id
+            ? { in_reply_to_message_id: retainedEmail.in_reply_to_message_id }
+            : {}),
+        }
+      : buildInboxReplyPayload({
+          toEmail: replyToEmail,
+          subject: replySubject,
+          text: replyBody,
+          mailboxId: selectedReplyMailboxId || undefined,
+          threadMailboxId: activeThread.mailbox_id ?? null,
+          threadId: activeThread.provider_thread_id ?? activeThread.thread_id ?? undefined,
+          inReplyToMessageId: activeThread.in_reply_to_message_id ?? undefined,
+          preserveThread: activeThreadHasOriginalSubject,
+        });
+    let idempotencyKey: string;
+    if (retainedEmail) {
+      idempotencyKey = retainedEmail.idempotencyKey;
+    } else {
+      const resolved = resolveDraftIdempotencyKey(
+        replyDraftIdemKeysRef.current[threadKey],
+        submission as unknown as Record<string, unknown>,
+        'inbox_reply',
+      );
+      replyDraftIdemKeysRef.current[threadKey] = resolved.nextState;
+      idempotencyKey = resolved.key;
+    }
+    const warn = () =>
+      setDeliveryWarnings((prev) => ({ ...prev, [threadKey]: { ...submission, idempotencyKey } }));
     sending.current = true;
     setSendingReply(true);
     setErrorMsg(null);
+    setReplyReconnectRequired(false);
     setNotice(null);
     try {
       const res = await fetch(
         `/api/crm/objects/${encodeURIComponent(activeThread.object_slug)}/records/${encodeURIComponent(activeThread.record_id)}/compose-email`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: buildComposeEmailHeaders(idempotencyKey),
           body: JSON.stringify(submission),
         },
       );
-      const json = (await res.json()) as { ok?: boolean; provider?:string; providerMessageId?:string; activity?:unknown; error?: { message?: string } };
-      const failure = emailFailure(res,json);
-      if (failure) {
-        if (failure === unconfirmedEmail) warn();
-        else setErrorMsg(failure);
+      const json = (await res.json().catch(() => null)) as MailboxSendApiResponse | null;
+      const outcome = classifyInboxReplyResponse(res.status, res.ok, json, submission.to_email, res);
+      if (outcome.kind === 'unconfirmed') {
+        warn();
+        return;
+      }
+      if (outcome.kind === 'error') {
+        setReplyReconnectRequired(outcome.reconnectRequired);
+        setErrorMsg(outcome.message);
         return;
       }
       const newMsg: InboxMessage = {
         id: `local-msg-${Date.now()}`,
         direction: 'outbound',
-        summary: `Email to ${submission.to_email}: ${submission.subject}`,
+        summary: outcome.simulated
+          ? `[Simulated (${(json?.provider ?? effectiveReplyProvider) || 'sandbox'})] Email to ${submission.to_email}: ${submission.subject}`
+          : `Email to ${submission.to_email}: ${submission.subject}`,
         body_text: submission.text,
         actor_id: currentActorId,
         actor_kind: 'user',
         occurred_at: new Date().toISOString(),
+        ...(outcome.simulated ? { simulated: true } : {}),
       };
-      appendSentMessage(activeThread.thread_key, newMsg);
-      setReplyDrafts((prev) => ({ ...prev, [activeThread.thread_key]: {} }));
-      setDeliveryWarnings(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== activeThread.thread_key)));
-      setNotice(json.provider === 'sandbox' ? 'Sample reply. No message sent.' : `Sent reply to ${submission.to_email}.`);
+      appendSentMessage(threadKey, newMsg, {
+        preserveThread: activeThreadHasOriginalSubject,
+      });
+      setReplyDrafts((prev) => ({ ...prev, [threadKey]: {} }));
+      setDeliveryWarnings((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([key]) => key !== threadKey)),
+      );
+      replyDraftIdemKeysRef.current[threadKey] = rotateDraftIdempotencyState('inbox_reply');
+      setNotice(outcome.notice, outcome.simulated ? 'simulated' : 'ok');
     } catch {
       warn();
     } finally {
@@ -997,10 +1150,6 @@ export function InboxWorkspace({
   useDraftNavigation(templateChanged);
   useDraftNavigation(Object.values(replyDrafts).some(draft => !!(draft.body || draft.subject || draft.recipient !== undefined)) ||
     Object.values(noteDrafts).some(Boolean));
-  const sendableMailboxes = useMemo(
-    () => mailboxes.filter((m) => m.provider !== 'bcc' && (m.status ?? 'active') === 'active'),
-    [mailboxes],
-  );
   const canComposeStandalone = sendableMailboxes.length > 0 || Boolean(senderEmail);
 
   const routing = activeThread && <TriageToolbar key={activeThread.thread_key} state={activeThread.triage_state ?? DEFAULT_TRIAGE}
@@ -1053,24 +1202,32 @@ export function InboxWorkspace({
           templates={templates}
           workspaceSender={senderEmail}
           onClose={() => setNewEmailOpen(false)}
-          onSent={(summary) => {
+          onSent={(summary, meta) => {
             setNewEmailOpen(false);
-            setNotice(summary);
+            setNotice(summary, meta?.simulated ? 'simulated' : 'ok');
             void loadAll();
           }}
         />
       )}
 
-      {notice && (
+      {noticeState && (
         <div
           className="crm-subtle-banner"
           role="status"
-          style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+          style={
+            noticeState.tone === 'simulated'
+              ? { backgroundColor: 'var(--ds-warn-soft, #fef3c7)', color: 'var(--ds-warn, #92400e)' }
+              : { backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }
+          }
         >
-          <span>{notice}</span>
+          <span>{noticeState.text}</span>
         </div>
       )}
-      {errorMsg && !(tab === 'sequences' && panel === 'contact') && <div className="crm-gate-callout" role="alert">{errorMsg}</div>}
+      {errorMsg && !(tab === 'sequences' && panel === 'contact') && (
+        replyReconnectRequired
+          ? <MailboxSendErrorBanner message={errorMsg} reconnectRequired />
+          : <div className="crm-gate-callout" role="alert">{errorMsg}</div>
+      )}
 
       {tab === 'threads' && (<>
         {!canComposeStandalone && !loading && <Notice error title="Mailboxes could not load." action={<Button variant="secondary" size="sm" onClick={() => void loadAll()}>Refresh</Button>}>
@@ -1111,6 +1268,14 @@ export function InboxWorkspace({
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.375rem' }}>
                 {filteredThreads.map((t) => {
                   const selected = activeThread?.thread_key === t.thread_key;
+                  const threadReplyMailboxId = resolveReplyMailboxId(
+                    mailboxes,
+                    t.mailbox_id,
+                    replyDrafts[t.thread_key]?.mailboxId,
+                  );
+                  const threadEffectiveReplySenderEmail =
+                    mailboxes.find((m) => m.id === threadReplyMailboxId && m.provider.toLowerCase() !== 'bcc')
+                      ?.email_address ?? senderEmail;
                   return (
                     <button
                       key={t.thread_key}
@@ -1137,14 +1302,24 @@ export function InboxWorkspace({
                       </div>
 
                       {replyDrafts[t.thread_key]?.body?.trim() && !deliveryWarnings[t.thread_key] &&
-                        (replyDrafts[t.thread_key]?.recipient ?? t.contact_email) && senderEmail &&
-                        (replyDrafts[t.thread_key]?.subject ?? t.record_title).trim() &&
+                        (replyDrafts[t.thread_key]?.recipient ?? t.contact_email) && threadEffectiveReplySenderEmail &&
+                        (replyDrafts[t.thread_key]?.subject ?? resolveDefaultReplySubject(t)).trim() &&
                         !extractTemplateVariables([replyDrafts[t.thread_key]?.body, replyDrafts[t.thread_key]?.subject].join(' ')).length ? <small><span className="crm-assistant-mark" aria-hidden>A</span> Reply ready</small> :
                         t.latest_direction === 'inbound' && triageStatus(t.triage_state ?? DEFAULT_TRIAGE) === 'open' && <small className="crm-state" data-tone="warn">Needs a reply</small>}
                       <TriageBadges thread={t} />
                     </button>
                   );
                 })}
+                {nextCursor && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={loadingMoreThreads}
+                    onClick={() => void loadMoreThreads()}
+                  >
+                    {loadingMoreThreads ? 'Loading more…' : 'Load more conversations'}
+                  </Button>
+                )}
               </div>
             )}
           </div>
@@ -1277,11 +1452,20 @@ export function InboxWorkspace({
                           aria-label="Reply subject"
                           className="crm-input"
                           required
-                          placeholder="Subject line"
+                          placeholder={
+                            activeThreadHasOriginalSubject
+                              ? 'Subject line'
+                              : 'Enter a subject to start a new thread'
+                          }
                           value={replySubject}
                           readOnly={Boolean(retainedEmail) || sendingReply}
                           onChange={(e) => updateReplyDraft(activeThread.thread_key, { subject: e.target.value })}
                         />
+                        {!activeThreadHasOriginalSubject && (
+                          <small className="crm-help">
+                            No original email subject available — enter a subject to start a new thread.
+                          </small>
+                        )}
                       </div>
                     </div>
                     <div className="crm-form-field">
@@ -1299,11 +1483,48 @@ export function InboxWorkspace({
                     </div>
                     </>}
                     <div className="crm-form-footer crm-reply-footer">
-                      <small>To {replyToEmail || 'address required'}{senderEmail ? ` · From ${senderEmail}` : ''}</small>
-                      {transport.provider === 'sandbox' && <small>Test mode. No email goes to the buyer.</small>}
+                      {sendableMailboxes.length > 0 && (
+                        <CrmSelect
+                          ariaLabel="Reply from mailbox"
+                          size="sm"
+                          prefix="From"
+                          value={selectedReplyMailboxId}
+                          disabled={Boolean(retainedEmail) || sendingReply}
+                          options={[
+                            ...sendableMailboxes.map((m) => ({
+                              value: m.id,
+                              label: m.email_address,
+                              hint: formatHumanLabel(m.provider),
+                            })),
+                            ...(senderEmail
+                              ? [{ value: '', label: senderEmail, hint: transportProvider ? formatHumanLabel(transportProvider) : 'Workspace' }]
+                              : []),
+                          ]}
+                          onChange={(val) => updateReplyDraft(activeThread.thread_key, { mailboxId: val })}
+                        />
+                      )}
+                      <small>
+                        To {replyToEmail || 'address required'}
+                        {effectiveReplySenderEmail
+                          ? ` · From ${effectiveReplySenderEmail}${selectedReplyMailbox ? ` (${formatHumanLabel(selectedReplyMailbox.provider)})` : ''}`
+                          : ''}
+                      </small>
+                      {replyIsSimulatedTransport && (
+                        <small>
+                          {transportProvider === 'sandbox'
+                            ? 'Test mode. No email goes to the buyer.'
+                            : 'Simulated mode (shadow sink). No external email will be sent.'}
+                        </small>
+                      )}
                       {unresolvedReplyFields.length > 0 && <p role="status">Fill in the remaining template fields before sending.</p>}
-                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm crm-reply-submit" disabled={!senderEmail || Boolean(retainedEmail) || unresolvedReplyFields.length > 0 || sendingReply || draftingKey === activeThread.thread_key}>
-                         {sendingReply ? 'Sending...' : transport.provider === 'sandbox' ? 'Test reply' : 'Send reply'}
+                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm crm-reply-submit" disabled={!effectiveReplySenderEmail || Boolean(retainedEmail) || unresolvedReplyFields.length > 0 || sendingReply || draftingKey === activeThread.thread_key}>
+                         {sendingReply
+                           ? 'Sending...'
+                           : !selectedReplyMailbox && transportProvider === 'sandbox'
+                             ? 'Test reply'
+                             : replyIsSimulatedTransport
+                               ? 'Simulate reply'
+                               : 'Send reply'}
                       </button>
                     {preview ? <Button type="button" variant="secondary" disabled={sendingReply} onClick={()=>updateReplyDraft(activeThread.thread_key,{preview:false})}>Edit</Button>
                       : ready && <Button type="button" variant="secondary" onClick={()=>updateReplyDraft(activeThread.thread_key,{preview:true})}>Review reply</Button>}
@@ -1311,7 +1532,7 @@ export function InboxWorkspace({
                     </div>
                     {retainedEmail && <EmailRetry recipient={retainedEmail.to_email} subject={retainedEmail.subject}
                       historyHref={`/records/${encodeURIComponent(activeThread.object_slug)}/${encodeURIComponent(activeThread.record_id)}`}
-                      busy={!senderEmail || sendingReply || draftingKey === activeThread.thread_key} onConfirm={() => handleSendReply()} />}
+                      busy={!effectiveReplySenderEmail || sendingReply || draftingKey === activeThread.thread_key} onConfirm={() => handleSendReply()} />}
                   </form>
                 )}
                 </div>
@@ -1755,6 +1976,360 @@ const TOOL_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems:
 const TOOL_CONTROL: CSSProperties = { minHeight: '1.875rem', paddingBlock: '0.1875rem', fontSize: '0.75rem', maxWidth: '100%' };
 const WRAP_PILL: CSSProperties = { maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' };
 
+export const MAILBOX_RECONNECT_HREF = '/governance?section=mailboxes';
+
+export interface MailboxSendApiResponse {
+  ok?: boolean;
+  provider?: string | null;
+  transport_provider?: string | null;
+  sender_email?: string | null;
+  mailbox_id?: string | null;
+  thread_id?: string | null;
+  providerMessageId?: string | null;
+  external_message_id?: string | null;
+  activity?: unknown;
+  delivery_status?: 'simulated' | 'queued' | 'provider_accepted' | 'delivered' | 'failed' | 'unknown';
+  simulated?: boolean;
+  error?: {
+    code?: string;
+    message?: string;
+    details?: { reconnect_required?: boolean };
+  };
+}
+
+export function isSimulatedEmailResponse(body?: {
+  simulated?: boolean;
+  delivery_status?: string | null;
+  provider?: string | null;
+  transport_provider?: string | null;
+} | null): boolean {
+  if (!body) return false;
+  const provider = (body.provider ?? '').trim().toLowerCase();
+  const transport = (body.transport_provider ?? '').trim().toLowerCase();
+  return (
+    body.simulated === true ||
+    body.delivery_status === 'simulated' ||
+    provider === 'sandbox' ||
+    provider === 'shadow_sink' ||
+    provider === 'shadow' ||
+    transport === 'sandbox' ||
+    transport === 'shadow_sink' ||
+    transport === 'shadow'
+  );
+}
+
+export function resolveReplyMailboxId(
+  mailboxes: readonly { id: string; provider: string }[],
+  threadMailboxId?: string | null,
+  draftMailboxId?: string,
+): string {
+  const isSelectable = (id: string | null | undefined): id is string =>
+    Boolean(id && mailboxes.some((m) => m.id === id && m.provider.toLowerCase() !== 'bcc'));
+  if (draftMailboxId !== undefined) {
+    return isSelectable(draftMailboxId) ? draftMailboxId : '';
+  }
+  return isSelectable(threadMailboxId) ? threadMailboxId : '';
+}
+
+export function isRfc5322MessageId(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /^imap:/i.test(trimmed)) return false;
+  const inner = trimmed.replace(/^<|>$/g, '');
+  return /^[\x21-\x3b\x3d\x3f-\x7e]+@[\x21-\x3b\x3d\x3f-\x7e]+$/.test(inner);
+}
+
+export function applySentMessageToThread<
+  T extends Pick<
+    InboxThread,
+    | 'latest_direction'
+    | 'latest_subject'
+    | 'latest_occurred_at'
+    | 'message_count'
+    | 'messages'
+    | 'provider_thread_id'
+    | 'thread_id'
+    | 'in_reply_to_message_id'
+  >,
+>(
+  thread: T,
+  message: InboxMessage,
+  opts?: { preserveThread?: boolean },
+): T {
+  const preserveThread = opts?.preserveThread !== false;
+  if (!preserveThread) {
+    return {
+      ...thread,
+      latest_direction: 'outbound',
+      latest_occurred_at: message.occurred_at,
+      message_count: thread.message_count + 1,
+      messages: [...thread.messages, message],
+      provider_thread_id: null,
+      thread_id: null,
+      in_reply_to_message_id: null,
+    };
+  }
+  return {
+    ...thread,
+    latest_direction: 'outbound',
+    latest_subject: message.summary,
+    latest_occurred_at: message.occurred_at,
+    message_count: thread.message_count + 1,
+    messages: [...thread.messages, message],
+  };
+}
+
+export function buildInboxReplyPayload(input: {
+  toEmail: string;
+  subject: string;
+  text: string;
+  mailboxId?: string | null;
+  threadMailboxId?: string | null;
+  threadId?: string | null;
+  inReplyToMessageId?: string | null;
+  preserveThread?: boolean;
+}): EmailSubmission {
+  const payload: EmailSubmission = {
+    to_email: input.toEmail.trim(),
+    subject: input.subject.trim(),
+    text: input.text.trim(),
+  };
+  const mailboxId = input.mailboxId?.trim();
+  const threadMailboxId = input.threadMailboxId?.trim();
+  const threadId = input.threadId?.trim();
+  const inReplyTo = input.inReplyToMessageId?.trim();
+  const preserveThread = input.preserveThread !== false;
+  const sameMailbox =
+    input.threadMailboxId === undefined
+      ? Boolean(mailboxId)
+      : Boolean(mailboxId && threadMailboxId && mailboxId === threadMailboxId);
+  if (mailboxId) payload.mailbox_id = mailboxId;
+  if (preserveThread && sameMailbox && threadId) payload.thread_id = threadId;
+  if (preserveThread && sameMailbox && inReplyTo && isRfc5322MessageId(inReplyTo)) {
+    payload.in_reply_to_message_id = inReplyTo;
+  }
+  return payload;
+}
+
+export type InboxReplyUiOutcome =
+  | { kind: 'sent'; notice: string; simulated: false }
+  | { kind: 'simulated'; notice: string; simulated: true }
+  | { kind: 'error'; message: string; reconnectRequired: boolean; reconnectHref?: string }
+  | { kind: 'unconfirmed' };
+
+export function classifyInboxReplyResponse(
+  status: number,
+  ok: boolean,
+  body: MailboxSendApiResponse | null,
+  recipient: string,
+  response?: Response,
+): InboxReplyUiOutcome {
+  const errorCode = body?.error?.code;
+  const reconnectFlag = body?.error?.details?.reconnect_required === true;
+  if (!ok || !body?.ok) {
+    if (
+      errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' ||
+      errorCode === 'MAILBOX_INSUFFICIENT_SCOPE' ||
+      reconnectFlag
+    ) {
+      return {
+        kind: 'error',
+        message:
+          body?.error?.message?.trim() ||
+          (errorCode === 'MAILBOX_INSUFFICIENT_SCOPE'
+            ? 'Mailbox connection lacks required send permissions. Reconnect and re-consent this mailbox before sending.'
+            : 'Mailbox credentials are unavailable or disconnected. Reconnect this mailbox before sending.'),
+        reconnectRequired: true,
+        reconnectHref: MAILBOX_RECONNECT_HREF,
+      };
+    }
+    if (errorCode === 'EMAIL_DELIVERY_UNCERTAIN' || errorCode === 'MAILBOX_SEND_DELIVERY_UNCERTAIN') {
+      return { kind: 'unconfirmed' };
+    }
+    const failure = response
+      ? emailFailure(response, {
+          ok: body?.ok,
+          providerMessageId: body?.providerMessageId ?? undefined,
+          activity: body?.activity,
+          error: body?.error,
+        })
+      : [400, 401, 403, 404, 422].includes(status) && body?.error?.message
+        ? body.error.message
+        : unconfirmedEmail;
+    if (failure === unconfirmedEmail) return { kind: 'unconfirmed' };
+    return { kind: 'error', message: failure ?? unconfirmedEmail, reconnectRequired: false };
+  }
+
+  const identified =
+    (typeof body.providerMessageId === 'string' && body.providerMessageId.trim().length > 0) ||
+    (typeof body.external_message_id === 'string' && body.external_message_id.trim().length > 0);
+  const logged = Boolean(body.activity && typeof body.activity === 'object' && 'id' in body.activity && (body.activity as { id?: unknown }).id);
+  if (!identified && !logged) {
+    return { kind: 'unconfirmed' };
+  }
+
+  if (body.delivery_status === 'failed') {
+    return {
+      kind: 'error',
+      message: body.error?.message?.trim() || 'Email delivery failed.',
+      reconnectRequired: reconnectFlag,
+      ...(reconnectFlag ? { reconnectHref: MAILBOX_RECONNECT_HREF } : {}),
+    };
+  }
+
+  if (isSimulatedEmailResponse(body)) {
+    return {
+      kind: 'simulated',
+      simulated: true,
+      notice: 'Simulated only - no external email was sent.',
+    };
+  }
+
+  return {
+    kind: 'sent',
+    simulated: false,
+    notice: `Sent reply to ${recipient}.`,
+  };
+}
+
+export type MailboxSendUiOutcome =
+  | { kind: 'sent'; notice: string; simulated: false }
+  | { kind: 'simulated'; notice: string; simulated: true }
+  | { kind: 'error'; message: string; reconnectRequired: boolean; reconnectHref?: string };
+
+export function classifyMailboxSendResponse(
+  status: number,
+  ok: boolean,
+  body: MailboxSendApiResponse | null,
+  recipient: string,
+): MailboxSendUiOutcome {
+  const errorCode = body?.error?.code;
+  const errorMessageText = body?.error?.message?.trim();
+  const reconnectFlag = body?.error?.details?.reconnect_required === true;
+  if (!ok || !body?.ok) {
+    const reconnectRequired =
+      errorCode === 'MAILBOX_CREDENTIALS_UNAVAILABLE' ||
+      errorCode === 'MAILBOX_INSUFFICIENT_SCOPE' ||
+      (status === 503 && errorCode !== 'UPSTREAM_UNAVAILABLE') ||
+      reconnectFlag;
+    return {
+      kind: 'error',
+      message:
+        errorMessageText ||
+        (reconnectRequired
+          ? 'Mailbox credentials are unavailable or disconnected. Reconnect this mailbox before sending.'
+          : `Could not send email (${status}).`),
+      reconnectRequired,
+      ...(reconnectRequired ? { reconnectHref: MAILBOX_RECONNECT_HREF } : {}),
+    };
+  }
+
+  if (body.delivery_status === 'failed') {
+    return {
+      kind: 'error',
+      message: errorMessageText || 'Email delivery failed.',
+      reconnectRequired: reconnectFlag,
+      ...(reconnectFlag ? { reconnectHref: MAILBOX_RECONNECT_HREF } : {}),
+    };
+  }
+
+  if (isSimulatedEmailResponse(body)) {
+    return {
+      kind: 'simulated',
+      simulated: true,
+      notice: `Simulated delivery to ${recipient} (not sent to an external inbox).`,
+    };
+  }
+
+  return {
+    kind: 'sent',
+    simulated: false,
+    notice: `Email sent to ${recipient}.`,
+  };
+}
+
+export async function submitMailboxOrContactEmail(input: {
+  mailboxId: string;
+  contactId: string;
+  toEmail: string;
+  subject: string;
+  body: string;
+  idempotencyKey?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<MailboxSendUiOutcome> {
+  const recipient = input.toEmail.trim();
+  const cleanSubject = input.subject.trim();
+  const cleanBody = input.body.trim();
+  const idempotencyKey =
+    input.idempotencyKey ?? `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const doFetch = input.fetchImpl ?? fetch;
+
+  try {
+    const res = input.mailboxId
+      ? await doFetch(`/api/crm/mailboxes/${encodeURIComponent(input.mailboxId)}/send`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            to_email: recipient,
+            subject: cleanSubject,
+            text: cleanBody,
+            idempotency_key: idempotencyKey,
+          }),
+        })
+      : await doFetch(`/api/crm/objects/person/records/${encodeURIComponent(input.contactId)}/compose-email`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            to_email: recipient,
+            subject: cleanSubject,
+            text: cleanBody,
+          }),
+        });
+    const json = (await res.json().catch(() => null)) as MailboxSendApiResponse | null;
+    return classifyMailboxSendResponse(res.status, res.ok, json, recipient);
+  } catch {
+    return {
+      kind: 'error',
+      message: 'Could not confirm email delivery. Check Threads before sending again.',
+      reconnectRequired: false,
+    };
+  }
+}
+
+export function MailboxSendErrorBanner({
+  message,
+  reconnectRequired,
+}: {
+  message: string;
+  reconnectRequired: boolean;
+}) {
+  return (
+    <div
+      className="crm-gate-callout"
+      role="alert"
+      style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '0.5rem',
+      }}
+    >
+      <span>{message}</span>
+      {reconnectRequired && (
+        <Link className="crm-btn" href={MAILBOX_RECONNECT_HREF}>
+          Reconnect mailbox
+        </Link>
+      )}
+    </div>
+  );
+}
+
 function NewEmailPanel({
   people,
   mailboxes,
@@ -1768,7 +2343,7 @@ function NewEmailPanel({
   templates: readonly EmailTemplateRow[];
   workspaceSender: string;
   onClose: () => void;
-  onSent: (summary: string) => void;
+  onSent: (summary: string, meta?: { simulated: boolean }) => void;
 }) {
   const fieldId = useId();
   const [contactId, setContactId] = useState('');
@@ -1778,7 +2353,8 @@ function NewEmailPanel({
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; reconnectRequired: boolean } | null>(null);
+  const newEmailIdemRef = useRef<DraftIdempotencyState>(createDraftIdempotencyState('inbox_new'));
 
   useEffect(() => {
     if (!mailboxId && mailboxes[0]?.id) {
@@ -1873,53 +2449,35 @@ function NewEmailPanel({
   const handleSend = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
+    const resolved = resolveDraftIdempotencyKey(
+      newEmailIdemRef.current,
+      {
+        mailboxId,
+        contactId,
+        toEmail: toEmail.trim(),
+        subject: subject.trim(),
+        body: body.trim(),
+      },
+      'inbox_new',
+    );
+    newEmailIdemRef.current = resolved.nextState;
     setSending(true);
     setError(null);
-    const recipient = toEmail.trim();
-    const cleanSubject = subject.trim();
-    const cleanBody = body.trim();
-    const idempotencyKey = `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     try {
-      let res: Response;
-      if (mailboxId) {
-        res = await fetch(`/api/crm/mailboxes/${encodeURIComponent(mailboxId)}/send`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            to_email: recipient,
-            subject: cleanSubject,
-            text: cleanBody,
-            idempotency_key: idempotencyKey,
-          }),
-        });
-      } else {
-        res = await fetch(`/api/crm/objects/person/records/${encodeURIComponent(contactId)}/compose-email`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            to_email: recipient,
-            subject: cleanSubject,
-            text: cleanBody,
-          }),
-        });
-      }
-      const json = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: { message?: string };
-      } | null;
-      if (!res.ok || !json?.ok) {
-        setError(json?.error?.message ?? `Could not send email (${res.status}).`);
+      const outcome = await submitMailboxOrContactEmail({
+        mailboxId,
+        contactId,
+        toEmail,
+        subject,
+        body,
+        idempotencyKey: resolved.key,
+      });
+      if (outcome.kind === 'error') {
+        setError({ message: outcome.message, reconnectRequired: outcome.reconnectRequired });
         return;
       }
-      onSent(`Email sent to ${recipient}.`);
-    } catch {
-      setError('Could not confirm email delivery. Check Threads before sending again.');
+      newEmailIdemRef.current = rotateDraftIdempotencyState('inbox_new');
+      onSent(outcome.notice, { simulated: outcome.simulated });
     } finally {
       setSending(false);
     }
@@ -1937,9 +2495,10 @@ function NewEmailPanel({
     >
       <div style={{ display: 'grid', gap: '0.75rem' }}>
         {error && (
-          <div className="crm-gate-callout" role="alert">
-            {error}
-          </div>
+          <MailboxSendErrorBanner
+            message={error.message}
+            reconnectRequired={error.reconnectRequired}
+          />
         )}
         <div className="crm-form-field">
           <label htmlFor={`${fieldId}-contact`} className="crm-form-label">Contact (optional)</label>

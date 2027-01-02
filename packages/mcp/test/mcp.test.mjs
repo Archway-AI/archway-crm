@@ -267,6 +267,34 @@ describe('@archwayai/crm-mcp', () => {
     assert.equal(queuedProposal.result.structuredContent.proposal.id, 'prop_1');
     assert.equal(queuedProposal.result.structuredContent.inbox_url, '/today');
 
+    // P0-8: crm_queue_proposal schema excludes 'cadence_send' and rejects forged cadence_send calls fail-closed
+    const queueToolSpec = scopedList.result.tools.find((t) => t.name === 'crm_queue_proposal');
+    assert.ok(queueToolSpec, 'Expected crm_queue_proposal in tools/list');
+    assert.ok(
+      !queueToolSpec.inputSchema.properties.kind.enum.includes('cadence_send'),
+      'crm_queue_proposal inputSchema must exclude system-only cadence_send kind',
+    );
+    const forgedCadenceProposal = await handleCrmMcpRequest(runtime, shadowCtx, {
+      jsonrpc: '2.0',
+      id: 2081,
+      method: 'tools/call',
+      params: {
+        name: 'crm_queue_proposal',
+        arguments: {
+          kind: 'cadence_send',
+          object_slug: 'person',
+          record_id: '00000000-0000-0000-0000-000000000001',
+          headline: 'Forged cadence approval',
+          rationale: 'Attempt to forge cadence_send externally',
+        },
+      },
+    });
+    assert.equal(forgedCadenceProposal.result.isError, true);
+    assert.ok(
+      forgedCadenceProposal.result.content[0].text.includes('CADENCE_PROPOSAL_SYSTEM_ONLY'),
+      `Expected CADENCE_PROPOSAL_SYSTEM_ONLY, got: ${forgedCadenceProposal.result.content[0].text}`,
+    );
+
     const createdRec = await handleCrmMcpRequest(runtime, baseCtx, {
       jsonrpc: '2.0',
       id: 209,
@@ -889,5 +917,48 @@ describe('@archwayai/crm-mcp', () => {
     assert.equal(attempts.length, 1);
     assert.equal(attempts[0].attempt.delivery_status, 'simulated');
     assert.equal(events.filter((e) => e.eventName === 'crm_quote_issued').length, 0);
+  });
+
+  it('handles MCP 2025-06-18 ping requests and notifications/* without -32601 errors', async () => {
+    const runtime = {
+      repo: {},
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890',
+    };
+
+    const pingRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 'ping-1',
+      method: 'ping',
+    });
+    assert.deepEqual(pingRes, { jsonrpc: '2.0', id: 'ping-1', result: {} });
+
+    const initNotif = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+    });
+    assert.equal(initNotif, null);
+
+    const cancelNotif = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { requestId: 'req-1', reason: 'timeout' },
+    });
+    assert.equal(cancelNotif, null);
+
+    const rootsNotif = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      method: 'notifications/roots/list_changed',
+    });
+    assert.equal(rootsNotif, null);
+
+    const initNotifWithId = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 77,
+      method: 'notifications/initialized',
+    });
+    assert.deepEqual(initNotifWithId, { jsonrpc: '2.0', id: 77, result: {} });
   });
 });

@@ -275,6 +275,48 @@ test('deploy migration digest parity and Compose mail provider env parity fail o
     const passRes = runCli(sqlDir);
     assert.equal(passRes.status, 0, `expected CLI pass, got stderr=${passRes.stderr}`);
     assert.match(passRes.stdout, /Invariants OK:/);
+
+    // 3. When Slack connector exists, CRM_SLACK_* env vars must be forwarded to crm-api and crm-worker.
+    const workersDir = path.join(dir, 'packages/workers/src');
+    mkdirSync(workersDir, { recursive: true });
+    writeFileSync(path.join(workersDir, 'slack-connector.ts'), 'export const ALLOWED_SLACK_ENV_PREFIX = "CRM_SLACK_";\n');
+
+    const slackFailRes = runCli(sqlDir);
+    assert.equal(slackFailRes.status, 1, `expected Slack Compose parity failure, got status=${slackFailRes.status}`);
+    assert.match(slackFailRes.stderr, /\[compose-env\].*crm-api.*CRM_SLACK_BOT_TOKEN/);
+    assert.match(slackFailRes.stderr, /\[compose-env\].*crm-api.*CRM_SLACK_SIGNING_SECRET/);
+    assert.match(slackFailRes.stderr, /\[compose-env\].*crm-worker.*CRM_SLACK_WEBHOOK_URL/);
+
+    writeFileSync(
+      path.join(deployDir, 'docker-compose.prod.yml'),
+      [
+        'services:',
+        '  crm-api:',
+        '    environment:',
+        '      RESEND_API_KEY: ${RESEND_API_KEY:-}',
+        '      AWS_SES_REGION: ${AWS_SES_REGION:-}',
+        '      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID:-}',
+        '      AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY:-}',
+        '      AWS_SES_SESSION_TOKEN: ${AWS_SES_SESSION_TOKEN:-}',
+        '      CRM_SLACK_BOT_TOKEN: ${CRM_SLACK_BOT_TOKEN:-}',
+        '      CRM_SLACK_SIGNING_SECRET: ${CRM_SLACK_SIGNING_SECRET:-}',
+        '      CRM_SLACK_WEBHOOK_URL: ${CRM_SLACK_WEBHOOK_URL:-}',
+        '  crm-worker:',
+        '    environment:',
+        '      RESEND_API_KEY: ${RESEND_API_KEY:-}',
+        '      AWS_SES_REGION: ${AWS_SES_REGION:-}',
+        '      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID:-}',
+        '      AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY:-}',
+        '      AWS_SES_SESSION_TOKEN: ${AWS_SES_SESSION_TOKEN:-}',
+        '      CRM_SLACK_BOT_TOKEN: ${CRM_SLACK_BOT_TOKEN:-}',
+        '      CRM_SLACK_SIGNING_SECRET: ${CRM_SLACK_SIGNING_SECRET:-}',
+        '      CRM_SLACK_WEBHOOK_URL: ${CRM_SLACK_WEBHOOK_URL:-}',
+      ].join('\n'),
+    );
+
+    const slackPassRes = runCli(sqlDir);
+    assert.equal(slackPassRes.status, 0, `expected Slack Compose parity pass, got stderr=${slackPassRes.stderr}`);
+    assert.match(slackPassRes.stdout, /Invariants OK:/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
