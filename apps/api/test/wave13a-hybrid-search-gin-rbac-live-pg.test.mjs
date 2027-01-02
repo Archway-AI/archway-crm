@@ -227,6 +227,35 @@ describe(
       assert.equal(hitIds.length, 2, `Expected exactly 2 visible hits for rep_alice, got ${hitIds.length}`);
       assert.ok(hitIds.includes(aliceAct1.id));
       assert.ok(hitIds.includes(aliceAct2.id));
+
+      // 1d. Adversarial direct SQL calls against crm_hybrid_search_candidate_ids as crm_app never
+      // crash with 22023 (invalid_parameter_value), 54001 (statement_too_complex), or 42601 (syntax_error).
+      const hugeOrTsquery = `${'a | '.repeat(40_000)}b`;
+      const deepDistinctOrTsquery = Array.from({ length: 5000 }, (_, i) => `tok${i}`).join(' | ');
+      const hugeWordsQuery = 'HeliosCryo '.repeat(40_000);
+      await withOrgRead(appPool, ORG_A, async (client) => {
+        for (const [label, qText, expTsquery, expectMatch] of [
+          ['invalid proximity 22023', 'HeliosCryo', 'foo <999999> bar', true],
+          ['40k OR stack depth 54001', 'HeliosCryo', hugeOrTsquery, true],
+          ['5k distinct OR AST depth', 'HeliosCryo', deepDistinctOrTsquery, true],
+          ['syntax error 42601', 'HeliosCryo', '((( | &&&', true],
+          ['40k-word p_query 54001', hugeWordsQuery, null, true],
+        ]) {
+          const r = await client.query(
+            `SELECT object_slug, record_id::text
+             FROM public.crm_hybrid_search_candidate_ids(
+               ARRAY['company']::text[], $1::text, $2::text, true, 'admin_1', ARRAY[]::uuid[]
+             )`,
+            [qText, expTsquery],
+          );
+          if (expectMatch) {
+            assert.ok(
+              r.rows.some((row) => row.record_id === compA.id),
+              `Expected fallback match for adversarial case '${label}', got ${JSON.stringify(r.rows)}`,
+            );
+          }
+        }
+      });
     });
 
     it('2. hybridSearch preserves FTS, trigram, concept expansion, company-name deal match, archived exclusion, and fast bounded zero-match fallback', async () => {
@@ -262,9 +291,42 @@ describe(
           },
         })
       ).json.record;
-      await withOrgTx(appPool, ORG_A, (client) =>
-        client.query(`UPDATE public.crm_deals SET archived_at = now() WHERE id = $1`, [archivedDeal.id]),
-      );
+      const archivedDealQuote = (
+        await apiJson(`/v1/deals/${archivedDeal.id}/quotes`, {
+          method: 'POST',
+          body: {
+            title: 'PhantomArchivedDealQuoteToken Order Form',
+            currency: 'USD',
+            line_items: [{ name: 'Seats', quantity: 1, unit_price_cents: 1_000_000 }],
+          },
+        })
+      ).json.quote;
+      assert.ok(archivedDealQuote?.id, 'Expected quote created on deal before archiving');
+
+      const archivedComp = (
+        await apiJson('/v1/objects/company/records', {
+          method: 'POST',
+          body: { name: 'ArchivedParentCorpToken LLC', domain_norm: 'archived-parent.example' },
+        })
+      ).json.record;
+      const dealUnderArchivedComp = (
+        await apiJson('/v1/objects/deal/records', {
+          method: 'POST',
+          body: {
+            title: 'Standalone Quiet Deal Title',
+            pipeline_slug: 'sales',
+            stage_slug: 'proposal',
+            company_id: archivedComp.id,
+            amount_cents: 2_000_000,
+            currency: 'USD',
+          },
+        })
+      ).json.record;
+
+      await withOrgTx(appPool, ORG_A, async (client) => {
+        await client.query(`UPDATE public.crm_deals SET archived_at = now() WHERE id = $1`, [archivedDeal.id]);
+        await client.query(`UPDATE public.crm_companies SET archived_at = now() WHERE id = $1`, [archivedComp.id]);
+      });
 
       // Company-name match surfaces linked deal via split UNION branch, excludes archived deal
       const byCompany = await wave6.hybridSearch(
@@ -273,6 +335,38 @@ describe(
       );
       assert.ok(byCompany.hits.some((h) => h.record_id === deal.id), 'Deal must match via linked company name');
       assert.equal(byCompany.hits.some((h) => h.record_id === archivedDeal.id), false, 'Archived deal must be excluded');
+
+      // Archived deal's quote is excluded from quote search (definer + outer query), and archived
+      // company's name does not match its deal via the company-match branch.
+      const archivedQuoteRes = await wave6.hybridSearch(
+        { orgId: ORG_A, actorId: 'admin_1', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+        { query: 'PhantomArchivedDealQuoteToken', objectSlugs: ['quote'], limit: 10 },
+      );
+      assert.equal(
+        archivedQuoteRes.hits.some((h) => h.record_id === archivedDealQuote.id),
+        false,
+        'Quote attached to an archived deal must be excluded from hybrid search',
+      );
+      const archivedCompDealRes = await wave6.hybridSearch(
+        { orgId: ORG_A, actorId: 'admin_1', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+        { query: 'ArchivedParentCorpToken', objectSlugs: ['deal'], limit: 10 },
+      );
+      assert.equal(
+        archivedCompDealRes.hits.some((h) => h.record_id === dealUnderArchivedComp.id && h.fts_rank !== null),
+        false,
+        'Archived company must not match deal via company-match branch',
+      );
+      const archivedCompCands = await withOrgRead(appPool, ORG_A, async (client) => {
+        const r = await client.query(
+          `SELECT object_slug, record_id::text
+           FROM public.crm_hybrid_search_candidate_ids(
+             ARRAY['deal', 'quote']::text[], 'ArchivedParentCorpToken', 'archivedparentcorptoken | phantomarchiveddealquotetoken', true, 'admin_1', ARRAY[]::uuid[]
+           )`,
+        );
+        return r.rows;
+      });
+      assert.equal(archivedCompCands.some((r) => r.record_id === dealUnderArchivedComp.id), false);
+      assert.equal(archivedCompCands.some((r) => r.record_id === archivedDealQuote.id), false);
 
       // Concept expansion ("logistics" expands to "cold"/"chain"/"pallet")
       const byConcept = await wave6.hybridSearch(
@@ -493,6 +587,29 @@ describe(
       });
       assert.equal(q2Res.status, 201, JSON.stringify(q2Res.json));
 
+      // Seed a real canonical active subscription ($120,000 ARR = 12_000_000 cents) so
+      // /v1/analytics/saas-metrics, /v1/analytics/renewals, and /v1/reports/bootstrap emit
+      // populated by_currency[0] buckets with both active_arr_cents and arpa_cents.
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const nextYearIso = new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
+      const subRes = await apiJson('/v1/subscriptions', {
+        method: 'POST',
+        body: {
+          company_id: comp.id,
+          plan_name: 'Enterprise Annual Canonical',
+          currency: 'USD',
+          billing_interval: 'annual',
+          status: 'active',
+          current_arr_cents: 12_000_000,
+          current_mrr_cents: 1_000_000,
+          started_on: todayIso,
+          current_term_start: todayIso,
+          current_term_end: nextYearIso,
+          auto_renew: true,
+        },
+      });
+      assert.equal(subRes.status, 201, JSON.stringify(subRes.json));
+
       // Configure 4 distinct role policies
       const policies = [
         {
@@ -534,25 +651,37 @@ describe(
         assert.equal(res.status, 201, JSON.stringify(res.json));
       }
 
-      // 4a. deal.object_access.read=false + row_scope='all' gets 403 RBAC_OBJECT_FORBIDDEN across org-wide analytics
+      // 4a. deal.object_access.read=false + row_scope='all' gets 403 RBAC_OBJECT_FORBIDDEN across all org-wide analytics
       for (const route of [
         '/v1/analytics/revenue',
         '/v1/analytics/renewals',
         '/v1/analytics/saas-metrics',
         '/v1/forecast',
         '/v1/analytics/attribution',
+        '/v1/analytics/origin-buckets',
+        '/v1/analytics/revival-radar',
+        '/v1/analytics/threading-gaps',
+        '/v1/analytics/web-funnel',
       ]) {
         const res = await apiJson(route, { headers: authHeaders(ORG_A, 'rep_no_deal_read', 'rep') });
         assert.equal(res.status, 403, `${route} expected 403, got ${res.status}: ${JSON.stringify(res.json)}`);
         assert.equal(res.json.error.code, 'RBAC_OBJECT_FORBIDDEN', route);
       }
-      const digestBlocked = await apiJson('/v1/reports/executive-digest', {
-        method: 'POST',
-        headers: authHeaders(ORG_A, 'rep_no_deal_read', 'rep'),
-        body: {},
-      });
-      assert.equal(digestBlocked.status, 403);
-      assert.equal(digestBlocked.json.error.code, 'RBAC_OBJECT_FORBIDDEN');
+      for (const postRoute of [
+        '/v1/reports/executive-digest',
+        '/v1/revivals/queue-proposals',
+        '/v1/analytics/threading-gaps/queue-proposals',
+        '/v1/gtm/dream',
+        '/v1/gtm/command-sweep',
+      ]) {
+        const blocked = await apiJson(postRoute, {
+          method: 'POST',
+          headers: authHeaders(ORG_A, 'rep_no_deal_read', 'rep'),
+          body: {},
+        });
+        assert.equal(blocked.status, 403, `${postRoute} expected 403, got ${blocked.status}: ${JSON.stringify(blocked.json)}`);
+        assert.equal(blocked.json.error.code, 'RBAC_OBJECT_FORBIDDEN', postRoute);
+      }
 
       // 4b. deal.hidden_fields=['amount_cents'] conceals deal pipeline/one-time cents on /v1/analytics/renewals
       const hideAmtRenewals = await apiJson('/v1/analytics/renewals', {
@@ -564,7 +693,20 @@ describe(
       assert.equal(hideAmtRenewals.json.renewals.one_time_won_cents, null);
       assert.ok(Array.isArray(hideAmtRenewals.json.redacted_fields));
 
-      // 4c. company.hidden_fields=['arr_cents'] conceals ARR/MRR cents on /v1/analytics/renewals and /v1/analytics/saas-metrics
+      // 4c. company.hidden_fields=['arr_cents'] conceals ARR, MRR, and ARPA cents across
+      // /v1/analytics/saas-metrics, /v1/analytics/renewals, and /v1/reports/bootstrap
+      const hideArrSaas = await apiJson('/v1/analytics/saas-metrics', {
+        headers: authHeaders(ORG_A, 'rep_hide_arr', 'rep'),
+      });
+      assert.equal(hideArrSaas.status, 200);
+      assert.ok(Array.isArray(hideArrSaas.json.metrics.by_currency) && hideArrSaas.json.metrics.by_currency.length >= 1);
+      assert.equal(hideArrSaas.json.metrics.by_currency[0].active_arr_cents, null);
+      assert.equal(hideArrSaas.json.metrics.by_currency[0].arpa_cents, null);
+      assert.ok(Array.isArray(hideArrSaas.json.redacted_fields));
+      assert.ok(hideArrSaas.json.redacted_fields.includes('arpa_cents'));
+      assert.ok(hideArrSaas.json.redacted_fields.includes('active_arr_cents'));
+      assert.equal(JSON.stringify(hideArrSaas.json).includes('12000000'), false, 'saas-metrics leaked hidden ARR/ARPA');
+
       const hideArrRenewals = await apiJson('/v1/analytics/renewals', {
         headers: authHeaders(ORG_A, 'rep_hide_arr', 'rep'),
       });
@@ -572,16 +714,22 @@ describe(
       assert.equal(hideArrRenewals.json.renewals.active_arr_cents, null);
       assert.equal(hideArrRenewals.json.renewals.implied_mrr_cents, null);
       assert.equal(hideArrRenewals.json.renewals.at_risk_renewal_arr_cents, null);
+      assert.ok(Array.isArray(hideArrRenewals.json.renewals.by_currency) && hideArrRenewals.json.renewals.by_currency.length >= 1);
+      assert.equal(hideArrRenewals.json.renewals.by_currency[0].active_arr_cents, null);
+      assert.equal(hideArrRenewals.json.renewals.by_currency[0].arpa_cents, null);
       for (const item of hideArrRenewals.json.renewals.upcoming_renewals) {
         assert.equal(item.arr_cents, null);
       }
-      assert.ok(!JSON.stringify(hideArrRenewals.json).includes('12000000'));
+      assert.equal(JSON.stringify(hideArrRenewals.json).includes('12000000'), false, 'renewals leaked hidden ARR/ARPA');
 
-      const hideArrSaas = await apiJson('/v1/analytics/saas-metrics', {
+      const hideArrBootstrap = await apiJson('/v1/reports/bootstrap', {
         headers: authHeaders(ORG_A, 'rep_hide_arr', 'rep'),
       });
-      assert.equal(hideArrSaas.status, 200);
-      assert.ok(Array.isArray(hideArrSaas.json.redacted_fields));
+      assert.equal(hideArrBootstrap.status, 200);
+      assert.ok(Array.isArray(hideArrBootstrap.json.renewals?.by_currency) && hideArrBootstrap.json.renewals.by_currency.length >= 1);
+      assert.equal(hideArrBootstrap.json.renewals.by_currency[0].active_arr_cents, null);
+      assert.equal(hideArrBootstrap.json.renewals.by_currency[0].arpa_cents, null);
+      assert.equal(JSON.stringify(hideArrBootstrap.json).includes('12000000'), false, 'reports/bootstrap leaked hidden ARR/ARPA');
 
       // 4d. deal.row_scope='owned' + hidden_fields=['owner_id'] on /v1/today keeps own quote and strips deal_owner_id
       const todayRes = await apiJson('/v1/today', {
@@ -653,6 +801,18 @@ describe(
           { query: 'Obsidian Cloud', objectSlugs: ['company'] },
         );
         assert.ok(postSearch.hits.some((h) => h.record_id === co.id));
+
+        // Revoking EXECUTE on the definer helper must cause a fresh repository to fall back cleanly
+        // to the indexed path via has_function_privilege instead of throwing 42501.
+        await upgAdmin.query(
+          `REVOKE EXECUTE ON FUNCTION public.crm_hybrid_search_candidate_ids(text[], text, text, boolean, text, uuid[]) FROM "${upgRole}"`,
+        );
+        const noExecWave6 = new CrmWave6Repository(upgApp);
+        const noExecSearch = await noExecWave6.hybridSearch(
+          { orgId: upgOrg, actorId: 'admin_1', actorKind: 'person', sourceKind: 'api', role: 'admin' },
+          { query: 'Obsidian Cloud', objectSlugs: ['company'] },
+        );
+        assert.ok(noExecSearch.hits.some((h) => h.record_id === co.id));
       } finally {
         await upgApp?.end().catch(() => {});
         await upgAdmin?.end().catch(() => {});

@@ -1050,6 +1050,7 @@ describe('filterAndMaskRevenueReport', () => {
             currency: 'USD',
             active_arr_cents: 12_000_000,
             active_mrr_cents: 1_000_000,
+            arpa_cents: 12_000_000,
             bookings_recurring_cents: 8_000_000,
             bookings_one_time_cents: 500_000,
           },
@@ -1058,16 +1059,22 @@ describe('filterAndMaskRevenueReport', () => {
       },
     };
 
-    const hiddenArr = pure(RENEWALS_WRAP, (r) => filterAndMaskRevenueReport(r, hide('company', 'arr_cents')));
-    assert.equal(hiddenArr.renewals.active_arr_cents, null);
-    assert.equal(hiddenArr.renewals.net_new_arr_cents, null);
-    assert.equal(hiddenArr.renewals.implied_mrr_cents, null);
-    assert.equal(hiddenArr.renewals.at_risk_renewal_arr_cents, null);
-    assert.equal(hiddenArr.renewals.by_currency[0].active_arr_cents, null);
-    assert.equal(hiddenArr.renewals.by_currency[0].active_mrr_cents, null);
-    assert.equal(hiddenArr.renewals.upcoming_renewals[0].arr_cents, null);
-    assert.equal(hiddenArr.renewals.renewal_pipeline_cents, 6_000_000);
-    assert.equal(hiddenArr.renewals.one_time_won_cents, 500_000);
+    for (const policy of [hide('company', 'arr_cents'), noRead('company')]) {
+      const hiddenArr = pure(RENEWALS_WRAP, (r) => filterAndMaskRevenueReport(r, policy));
+      assert.equal(hiddenArr.renewals.active_arr_cents, null);
+      assert.equal(hiddenArr.renewals.net_new_arr_cents, null);
+      assert.equal(hiddenArr.renewals.implied_mrr_cents, null);
+      assert.equal(hiddenArr.renewals.at_risk_renewal_arr_cents, null);
+      assert.equal(hiddenArr.renewals.by_currency[0].active_arr_cents, null);
+      assert.equal(hiddenArr.renewals.by_currency[0].active_mrr_cents, null);
+      assert.equal(hiddenArr.renewals.by_currency[0].arpa_cents, null);
+      assert.equal(hiddenArr.renewals.upcoming_renewals[0].arr_cents, null);
+      assert.ok(hiddenArr.redacted_fields.includes('arpa_cents'));
+      assert.ok(hiddenArr.redacted_fields.includes('active_arr_cents'));
+      assertNoLeak(hiddenArr, 12_000_000, 3_000_000);
+      assert.equal(hiddenArr.renewals.renewal_pipeline_cents, 6_000_000);
+      assert.equal(hiddenArr.renewals.one_time_won_cents, 500_000);
+    }
 
     const hiddenDeal = pure(RENEWALS_WRAP, (r) => filterAndMaskRevenueReport(r, hide('deal', 'amount_cents')));
     assert.equal(hiddenDeal.renewals.one_time_won_cents, null);
@@ -1077,5 +1084,6 @@ describe('filterAndMaskRevenueReport', () => {
     assert.equal(hiddenDeal.renewals.by_currency[0].bookings_recurring_cents, null);
     assert.equal(hiddenDeal.renewals.by_currency[0].bookings_one_time_cents, null);
     assert.equal(hiddenDeal.renewals.active_arr_cents, 12_000_000);
+    assert.equal(hiddenDeal.renewals.by_currency[0].arpa_cents, 12_000_000);
   });
 });

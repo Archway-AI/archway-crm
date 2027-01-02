@@ -306,14 +306,24 @@ export class CrmWave6Repository {
       const res = await withOrgReadQuery<{ available: boolean }>(
         this.pool,
         orgId,
-        `SELECT pg_catalog.to_regprocedure('public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])') IS NOT NULL AS available`,
+        `SELECT
+           CASE
+             WHEN fn_oid IS NULL THEN false
+             ELSE pg_catalog.has_function_privilege(current_user, fn_oid, 'EXECUTE')
+           END AS available
+         FROM (
+           SELECT pg_catalog.to_regprocedure(
+             'public.crm_hybrid_search_candidate_ids(text[],text,text,boolean,text,uuid[])'
+           ) AS fn_oid
+         ) t`,
         [],
       );
-      this.hybridDefinerAvailable = res.rows[0]?.available === true;
+      const available = res.rows[0]?.available === true;
+      this.hybridDefinerAvailable = available;
+      return available;
     } catch {
-      this.hybridDefinerAvailable = false;
+      return false;
     }
-    return this.hybridDefinerAvailable;
   }
 
   /**
@@ -469,6 +479,7 @@ export class CrmWave6Repository {
                 FROM public.crm_companies c
                 JOIN public.crm_deals d ON d.org_id = c.org_id AND d.company_id = c.id
                 ${whereClause(
+                  'c.archived_at IS NULL',
                   'd.archived_at IS NULL',
                   'd.company_id IS NOT NULL',
                   vis.deal,
@@ -690,11 +701,12 @@ export class CrmWave6Repository {
                 ? `FROM candidate_ids ci
                    JOIN public.crm_quotes qt ON qt.id = ci.record_id
                    LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
-                   ${whereClause(`ci.object_slug = 'quote'`, vis.quote)}`
+                   ${whereClause(`ci.object_slug = 'quote'`, '(d.id IS NULL OR d.archived_at IS NULL)', vis.quote)}`
                 : mode === 'indexed'
                   ? `FROM public.crm_quotes qt
                      LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
                      ${whereClause(
+                       '(d.id IS NULL OR d.archived_at IS NULL)',
                        `(to_tsvector('english', COALESCE(qt.title, '')) @@ ${tsqExpSql} OR $1::text <% qt.title)`,
                        vis.quote,
                      )}`
@@ -702,7 +714,7 @@ export class CrmWave6Repository {
                        SELECT qt.*
                        FROM public.crm_quotes qt
                        LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
-                       ${whereClause(vis.quote)}
+                       ${whereClause('(d.id IS NULL OR d.archived_at IS NULL)', vis.quote)}
                        ORDER BY qt.updated_at DESC
                        LIMIT 200
                      ) qt

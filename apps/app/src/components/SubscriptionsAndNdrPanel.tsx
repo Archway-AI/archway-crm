@@ -25,31 +25,31 @@ export interface SaasCurrencyBucketView {
   currency: string;
   active_subscriptions: number;
   active_customers: number;
-  active_arr_cents: number;
-  active_mrr_cents: number;
-  arpa_cents: number;
-  beginning_arr_cents: number;
-  new_arr_cents: number;
-  expansion_arr_cents: number;
-  reactivation_arr_cents: number;
-  contraction_arr_cents: number;
-  churn_arr_cents: number;
-  net_new_arr_cents: number;
-  ending_arr_cents: number;
-  cohort_starting_arr_cents: number;
-  cohort_ending_arr_cents: number;
+  active_arr_cents: number | null;
+  active_mrr_cents: number | null;
+  arpa_cents: number | null;
+  beginning_arr_cents: number | null;
+  new_arr_cents: number | null;
+  expansion_arr_cents: number | null;
+  reactivation_arr_cents: number | null;
+  contraction_arr_cents: number | null;
+  churn_arr_cents: number | null;
+  net_new_arr_cents: number | null;
+  ending_arr_cents: number | null;
+  cohort_starting_arr_cents: number | null;
+  cohort_ending_arr_cents: number | null;
   ndr_bps: number | null;
   grr_bps: number | null;
   logo_retention_bps: number | null;
   unavailable_reason: 'no_starting_cohort' | null;
-  recurring_bookings_cents: number;
-  one_time_bookings_cents: number;
+  recurring_bookings_cents: number | null;
+  one_time_bookings_cents: number | null;
   bookings?: {
     closed_won_deals_count: number;
-    closed_won_bookings_cents: number;
-    recurring_bookings_cents: number;
-    one_time_bookings_cents: number;
-    unclassified_bookings_cents: number;
+    closed_won_bookings_cents: number | null;
+    recurring_bookings_cents: number | null;
+    one_time_bookings_cents: number | null;
+    unclassified_bookings_cents: number | null;
   };
 }
 
@@ -59,7 +59,7 @@ export interface SaasCohortPeriodCellView {
   as_of_date: string;
   retained_subscriptions: number;
   retained_customers: number;
-  retained_arr_cents: number;
+  retained_arr_cents: number | null;
   ndr_bps: number | null;
   grr_bps: number | null;
 }
@@ -70,10 +70,10 @@ export interface SaasCohortRowView {
   currency: string;
   starting_subscriptions: number;
   starting_customers: number;
-  starting_arr_cents: number;
+  starting_arr_cents: number | null;
   retained_subscriptions: number;
   retained_customers: number;
-  current_arr_cents: number;
+  current_arr_cents: number | null;
   logo_retention_bps: number | null;
   grr_bps: number | null;
   ndr_bps: number | null;
@@ -182,6 +182,21 @@ export function formatSignedSaasMoney(minorUnits: number | null | undefined, cur
 export function formatRetentionBps(bps: number | null | undefined): string {
   if (bps === null || bps === undefined || !Number.isFinite(bps)) return 'Unavailable';
   return `${(bps / 100).toFixed(1)}%`;
+}
+
+function sumNullableCents(
+  a: number | null | undefined,
+  b: number | null | undefined,
+): number | null {
+  if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) {
+    return null;
+  }
+  return a + b;
+}
+
+function negateNullableCents(minorUnits: number | null | undefined): number | null {
+  if (typeof minorUnits !== 'number' || !Number.isFinite(minorUnits)) return null;
+  return -minorUnits;
 }
 
 function statusBadgeTone(status: SubscriptionRowView['status']): 'ok' | 'warn' | 'bad' | 'idle' {
@@ -653,7 +668,7 @@ export function SubscriptionsAndNdrPanel({
                   {
                     label: 'Closed-Won Bookings',
                     value: formatSaasMoney(
-                      bucket.recurring_bookings_cents + bucket.one_time_bookings_cents,
+                      sumNullableCents(bucket.recurring_bookings_cents, bucket.one_time_bookings_cents),
                       bucket.currency,
                     ),
                     caption: `Recurring ${formatSaasMoney(bucket.recurring_bookings_cents, bucket.currency)} · One-time ${formatSaasMoney(bucket.one_time_bookings_cents, bucket.currency)}`,
@@ -680,8 +695,8 @@ export function SubscriptionsAndNdrPanel({
                       <td>{formatSignedSaasMoney(bucket.new_arr_cents, bucket.currency)}</td>
                       <td>{formatSignedSaasMoney(bucket.expansion_arr_cents, bucket.currency)}</td>
                       <td>{formatSignedSaasMoney(bucket.reactivation_arr_cents, bucket.currency)}</td>
-                      <td>{formatSaasMoney(-bucket.contraction_arr_cents, bucket.currency)}</td>
-                      <td>{formatSaasMoney(-bucket.churn_arr_cents, bucket.currency)}</td>
+                      <td>{formatSaasMoney(negateNullableCents(bucket.contraction_arr_cents), bucket.currency)}</td>
+                      <td>{formatSaasMoney(negateNullableCents(bucket.churn_arr_cents), bucket.currency)}</td>
                       <td>
                         <strong>{formatSaasMoney(bucket.ending_arr_cents, bucket.currency)}</strong>
                       </td>

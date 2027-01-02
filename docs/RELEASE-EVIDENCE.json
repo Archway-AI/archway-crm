@@ -26,7 +26,7 @@
     }
   },
   "migrations_count": 41,
-  "migrations_sha256": "b0b32228eae2160d3da6eaad03ddb52ac1e66bde154378de021f361a8ab0aa98",
+  "migrations_sha256": "7dae3d61a97909afb1f1bd768a4b94c6df862cdcb59c290392edbc4e3730847d",
   "migrations_range": "0001..0041",
   "rls_tenant_tables": 111,
   "public_tables": 112,
@@ -60,7 +60,7 @@
     "browser_e2e_lines": 3711
   },
   "module_lines": {
-    "app.ts": 14406,
+    "app.ts": 14414,
     "repository.ts": 9552,
     "route.ts": 4716,
     "phase4.ts": 126

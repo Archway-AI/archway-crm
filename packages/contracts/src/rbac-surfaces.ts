@@ -22,7 +22,7 @@ import {
 type Row = Record<string, unknown>;
 
 const CENTS_KEY = /(_cents|Cents)$/;
-const ARR_KEY = /(^|_)(arr|mrr)(_|Cents$)/;
+const ARR_KEY = /(^|_)(arr|mrr|arpa)(_|Cents$)/;
 const WEIGHTED_KEY = /weighted|forecast/i;
 
 /** Columns that a query copies from another object, and the field each one exposes. */

@@ -9996,6 +9996,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/origin-buckets', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10014,6 +10015,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/revival-radar', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10031,6 +10033,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue revival check-in proposals');
     }
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10321,6 +10324,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/threading-gaps', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10340,6 +10344,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue multi-threading proposals');
     }
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -10421,6 +10426,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/gtm/dream', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',
@@ -13618,6 +13624,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/analytics/web-funnel', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
     const funnel = canViewOrgAnalytics ? await phase2.getWebsiteFunnelAnalytics(actor) : null;
     return c.json({ ok: true, funnel });
@@ -13626,6 +13633,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/gtm/command-sweep', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
     if (getObjectRule(policy, 'deal').row_scope !== 'all') {
       throw new RbacDeniedError(
         'RBAC_OBJECT_FORBIDDEN',

@@ -99,3 +99,101 @@ it('hybrid search preserves exact known cents before masking and omits uncertain
     assert.equal(hit.subtitle, rows[i].subtitle + cases[i][3]);
   }
 });
+
+describe('CrmWave6Repository hasHybridDefinerHelper resilience and EXECUTE privilege probe', () => {
+  const sampleRow = {
+    object_slug: 'company',
+    record_id: 'c1',
+    href: '/records/company/c1',
+    title: 'Helios Cloud',
+    subtitle: 'helios.example',
+    snippet: 'Helios Cloud',
+    searchable_text: 'Helios Cloud',
+    fts_score: 0.9,
+    trgm_score: 0.9,
+    metadata_json: { domain_norm: 'helios.example', owner_id: 'rep_1' },
+  };
+
+  it('does not cache false on transient probe errors and upgrades to definer once probe succeeds', async () => {
+    let probeAttempts = 0;
+    const searchSqlModes = [];
+    const client = {
+      async query(sql) {
+        if (sql.includes('to_regprocedure')) {
+          assert.match(sql, /has_function_privilege\s*\(\s*current_user\s*,\s*fn_oid\s*,\s*'EXECUTE'\s*\)/i);
+          probeAttempts += 1;
+          if (probeAttempts === 1) {
+            throw new Error('transient connection reset');
+          }
+          return { rows: [{ available: true }] };
+        }
+        if (sql.includes('company_rows AS')) {
+          searchSqlModes.push(sql.includes('crm_hybrid_search_candidate_ids') ? 'definer' : 'indexed');
+          return { rows: [sampleRow] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+
+    const repo = new CrmWave6Repository({ connect: async () => client });
+    const ctx = { orgId: 'org_probe', actorId: 'admin_1', role: 'admin' };
+
+    // 1st call: transient error during probe falls back to 'indexed' without caching false.
+    const r1 = await repo.hybridSearch(ctx, { query: 'Helios', objectSlugs: ['company'] });
+    assert.equal(r1.hits.length, 1);
+    assert.equal(probeAttempts, 1);
+    assert.deepEqual(searchSqlModes, ['indexed']);
+
+    // 2nd call: retries probe, sees available=true, uses 'definer', and caches true.
+    const r2 = await repo.hybridSearch(ctx, { query: 'Helios', objectSlugs: ['company'] });
+    assert.equal(r2.hits.length, 1);
+    assert.equal(probeAttempts, 2);
+    assert.deepEqual(searchSqlModes, ['indexed', 'definer']);
+
+    // 3rd call: uses cached true without re-probing.
+    const r3 = await repo.hybridSearch(ctx, { query: 'Helios', objectSlugs: ['company'] });
+    assert.equal(r3.hits.length, 1);
+    assert.equal(probeAttempts, 2);
+    assert.deepEqual(searchSqlModes, ['indexed', 'definer', 'definer']);
+  });
+
+  it('falls back to indexed when current_user lacks EXECUTE privilege instead of throwing 42501', async () => {
+    let probeAttempts = 0;
+    const searchSqlModes = [];
+    const client = {
+      async query(sql) {
+        if (sql.includes('to_regprocedure')) {
+          assert.match(sql, /has_function_privilege\s*\(\s*current_user\s*,\s*fn_oid\s*,\s*'EXECUTE'\s*\)/i);
+          probeAttempts += 1;
+          return { rows: [{ available: false }] };
+        }
+        if (sql.includes('crm_hybrid_search_candidate_ids')) {
+          const err = new Error('permission denied for function crm_hybrid_search_candidate_ids');
+          err.code = '42501';
+          throw err;
+        }
+        if (sql.includes('company_rows AS')) {
+          searchSqlModes.push('indexed');
+          return { rows: [sampleRow] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+
+    const repo = new CrmWave6Repository({ connect: async () => client });
+    const ctx = { orgId: 'org_noexec', actorId: 'admin_1', role: 'admin' };
+
+    const r1 = await repo.hybridSearch(ctx, { query: 'Helios', objectSlugs: ['company'] });
+    assert.equal(r1.hits.length, 1);
+    assert.equal(probeAttempts, 1);
+    assert.deepEqual(searchSqlModes, ['indexed']);
+
+    // Clean available=false result is cached so subsequent calls go straight to indexed.
+    const r2 = await repo.hybridSearch(ctx, { query: 'Helios', objectSlugs: ['company'] });
+    assert.equal(r2.hits.length, 1);
+    assert.equal(probeAttempts, 1);
+    assert.deepEqual(searchSqlModes, ['indexed', 'indexed']);
+  });
+});

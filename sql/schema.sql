@@ -153,7 +153,7 @@ BEGIN
     RETURN;
   END IF;
 
-  v_query := pg_catalog.btrim(COALESCE(p_query, ''));
+  v_query := pg_catalog.left(pg_catalog.btrim(COALESCE(p_query, '')), 1024);
   IF v_query = '' THEN
     RETURN;
   END IF;
@@ -166,11 +166,22 @@ BEGIN
     RETURN;
   END IF;
 
-  v_tsq_rank := pg_catalog.websearch_to_tsquery('english', v_query);
+  BEGIN
+    v_tsq_rank := pg_catalog.websearch_to_tsquery('english', v_query);
+    IF pg_catalog.numnode(v_tsq_rank) > 256 THEN
+      v_tsq_rank := pg_catalog.plainto_tsquery('english', pg_catalog.left(v_query, 256));
+    END IF;
+  EXCEPTION WHEN syntax_error OR invalid_parameter_value OR program_limit_exceeded OR statement_too_complex THEN
+    v_tsq_rank := pg_catalog.plainto_tsquery('english', pg_catalog.left(v_query, 256));
+  END;
+
   IF NULLIF(pg_catalog.btrim(COALESCE(p_expanded_tsquery, '')), '') IS NOT NULL THEN
     BEGIN
       v_tsq_exp := pg_catalog.to_tsquery('english', pg_catalog.btrim(p_expanded_tsquery));
-    EXCEPTION WHEN syntax_error THEN
+      IF pg_catalog.numnode(v_tsq_exp) > 128 THEN
+        v_tsq_exp := v_tsq_rank;
+      END IF;
+    EXCEPTION WHEN syntax_error OR invalid_parameter_value OR program_limit_exceeded OR statement_too_complex THEN
       v_tsq_exp := v_tsq_rank;
     END;
   ELSE
@@ -201,6 +212,7 @@ BEGIN
         ON d.org_id = c.org_id
        AND d.company_id = c.id
       WHERE c.org_id = v_org_id
+        AND c.archived_at IS NULL
         AND d.org_id = v_org_id
         AND d.archived_at IS NULL
         AND d.company_id IS NOT NULL
@@ -343,6 +355,7 @@ BEGIN
       ON d.org_id = qt.org_id
      AND d.id = qt.deal_id
     WHERE qt.org_id = v_org_id
+      AND (d.id IS NULL OR d.archived_at IS NULL)
       AND (
         d.id IS NULL
         OR v_is_admin

@@ -242,6 +242,59 @@ describe('Wave 12D UI: SubscriptionsAndNdrPanel multi-currency ISO-4217 formatti
     assert.doesNotMatch(errorHtml, /No canonical subscriptions recorded yet/);
   });
 
+  it('renders Unavailable instead of $0 when RBAC redacts ARR, ARPA, waterfall, or booking cents to null', () => {
+    const html = renderToStaticMarkup(
+      createElement(SubscriptionsAndNdrPanel, {
+        mode: 'org',
+        initialMetrics: {
+          generated_at: '2026-03-31T00:00:00.000Z',
+          start_date: '2026-01-01',
+          end_date: '2026-03-31',
+          cohort_grain: 'quarter',
+          target_currency: null,
+          fx_conversion_complete: true,
+          missing_fx_pairs: [],
+          data_source: 'canonical_subscriptions',
+          by_currency: [
+            {
+              currency: 'USD',
+              active_subscriptions: 1,
+              active_customers: 1,
+              active_arr_cents: null,
+              active_mrr_cents: null,
+              arpa_cents: null,
+              beginning_arr_cents: null,
+              new_arr_cents: null,
+              expansion_arr_cents: null,
+              reactivation_arr_cents: null,
+              contraction_arr_cents: null,
+              churn_arr_cents: null,
+              net_new_arr_cents: null,
+              ending_arr_cents: null,
+              cohort_starting_arr_cents: null,
+              cohort_ending_arr_cents: null,
+              ndr_bps: 10000,
+              grr_bps: 10000,
+              logo_retention_bps: 10000,
+              unavailable_reason: null,
+              recurring_bookings_cents: null,
+              one_time_bookings_cents: null,
+            },
+          ],
+          consolidated: null,
+          cohorts: [],
+          consolidated_cohorts: null,
+        },
+        initialSubscriptions: [],
+      }),
+    );
+
+    assert.match(html, /ARPA Unavailable/);
+    assert.match(html, /Recurring Unavailable · One-time Unavailable/);
+    assert.doesNotMatch(html, /\$0\b/);
+    assert.doesNotMatch(html, /-\$0\b/);
+  });
+
   it('computes interval-aware default current_term_end for monthly, quarterly, annual, and multi_year', () => {
     assert.equal(computeDefaultTermEndIso('2026-01-15', 'monthly'), '2026-02-15');
     assert.equal(computeDefaultTermEndIso('2026-01-31', 'monthly'), '2026-02-28');
