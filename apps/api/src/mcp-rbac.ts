@@ -261,7 +261,11 @@ export function createRbacEnforcedRepo(deps: RbacEnforcementDeps): CrmRepository
         canSearchCompanyName: companyRule.object_access.read && !companyRule.hidden_fields.includes('name'),
         canSearchTitle: !dealRule.hidden_fields.includes('title'),
       };
-      const briefing = await repo.getTodayBriefing(ctx, { ...opts, rbacScope });
+      const briefing = await repo.getTodayBriefing(ctx, {
+        ...opts,
+        rbacScope,
+        concealAmount: opts?.concealAmount ?? dealRule.hidden_fields.includes('amount_cents'),
+      });
       return filterAndMaskTodayBriefing(
         briefing as unknown as Record<string, unknown>,
         policy,

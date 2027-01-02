@@ -2124,6 +2124,20 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return { filtered, sort };
   };
 
+  const summarizePreviewTotals = (
+    totalsByCurrency: Record<string, { dealCount: number; rawCents: number; weightedCents: number; rottingCount: number }>,
+  ) => {
+    const codes = Object.keys(totalsByCurrency);
+    if (codes.length === 0) {
+      return { rawCents: 0 as number | null, weightedCents: 0 as number | null, currency: 'USD' as string | null };
+    }
+    if (codes.length === 1) {
+      const only = totalsByCurrency[codes[0]!]!;
+      return { rawCents: only.rawCents as number | null, weightedCents: only.weightedCents as number | null, currency: codes[0]! as string | null };
+    }
+    return { rawCents: null as number | null, weightedCents: null as number | null, currency: null as string | null };
+  };
+
   const boardSlugMatch = /^pipelines\/([^/]+)\/board$/.exec(joined);
   if ((joined === 'pipelines/board' || boardSlugMatch) && req.method === 'GET') {
     const base = getDemoPipelineBoard();
@@ -2141,6 +2155,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       const { filtered } = filterAndSortPreviewDeals(col.deals as Array<Record<string, unknown>>, sp);
       allFiltered.push(...filtered);
       const totalsByCurrency = buildPreviewTotalsByCurrency(filtered);
+      const colSummary = summarizePreviewTotals(totalsByCurrency);
       const page = stageLimit === 0 ? [] : filtered.slice(0, stageLimit);
       const hasMore = stageLimit === 0 ? filtered.length > 0 : filtered.length > stageLimit;
       const nextCursor =
@@ -2151,6 +2166,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         ...col,
         dealCount: filtered.length,
         rottingCount: filtered.filter((d) => Boolean(d.is_rotting)).length,
+        rawCents: colSummary.rawCents,
+        weightedCents: colSummary.weightedCents,
         totalsByCurrency,
         nextCursor,
         hasMore,
@@ -2158,6 +2175,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       };
     });
     const openFiltered = allFiltered.filter((d) => d.status === 'open');
+    const allTotalsByCurrency = buildPreviewTotalsByCurrency(allFiltered);
+    const allSummary = summarizePreviewTotals(allTotalsByCurrency);
     return NextResponse.json({
       ok: true,
       previewMode: true,
@@ -2172,7 +2191,10 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         dealCount: allFiltered.length,
         openDealCount: openFiltered.length,
         rottingCount: allFiltered.filter((d) => Boolean(d.is_rotting)).length,
-        totalsByCurrency: buildPreviewTotalsByCurrency(allFiltered),
+        rawCents: allSummary.rawCents,
+        weightedCents: allSummary.weightedCents,
+        currency: allSummary.currency,
+        totalsByCurrency: allTotalsByCurrency,
         openTotalsByCurrency: buildPreviewTotalsByCurrency(openFiltered),
       },
       columns,

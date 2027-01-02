@@ -10,7 +10,7 @@ import { Button, CardContent, EmptyState, Card, CardHeader, CardTitle, SidePanel
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -90,16 +90,22 @@ interface BoardData {
   columns: StageColumn[];
 }
 
-function adjustCurrencyTotals(
+function hasKnownDealAmount(deal: Record<string, unknown>): boolean {
+  return deal.amount_cents !== undefined && deal.amount_cents !== null && Number.isFinite(Number(deal.amount_cents));
+}
+
+export function adjustCurrencyTotals(
   map: Record<string, CurrencyTotalsEntry> | undefined,
   currencyRaw: unknown,
   deltaCount: number,
   deltaRaw: number,
   deltaWeighted: number,
   deltaRotting = 0,
+  amountVisible = true,
 ): Record<string, CurrencyTotalsEntry> | undefined {
-  if (!map) return undefined;
-  const code = typeof currencyRaw === 'string' && currencyRaw.trim() ? currencyRaw.trim().toUpperCase() : 'USD';
+  if (!map || !amountVisible) return map;
+  const code = typeof currencyRaw === 'string' ? currencyRaw.trim().toUpperCase() : '';
+  if (!/^[A-Z]{3}$/.test(code)) return map;
   const next: Record<string, CurrencyTotalsEntry> = { ...map };
   const cur = next[code] ?? { dealCount: 0, rawCents: 0, weightedCents: 0, rottingCount: 0 };
   const updatedCount = Math.max(0, cur.dealCount + deltaCount);
@@ -347,7 +353,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const refreshBoardData = useCallback(() => {
+    if (hasServerFilterFetchedRef.current) {
+      setFilterRefreshNonce((n) => n + 1);
+    } else {
+      router.refresh();
+    }
+  }, [router]);
+
   useEffect(() => {
+    if (hasServerFilterFetchedRef.current) return;
     setColumns(initialBoard.columns);
     setBoardTotals(initialBoard.totals);
     setAvailableOwners(initialBoard.availableOwners ?? []);
@@ -465,7 +480,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     enabled: initialBoard.source === 'live',
     onEvent: () => {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = setTimeout(() => router.refresh(), 300);
+      refreshTimerRef.current = setTimeout(() => refreshBoardData(), 300);
     },
   });
 
@@ -519,13 +534,19 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     const dealId = String(deal.id);
     const sourceStageSlug = String(deal.stage_slug ?? '');
     const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
-    const oldAmount = Number(deal.amount_cents ?? 0);
+    const oldAmountVisible = hasKnownDealAmount(deal);
+    const oldAmount = oldAmountVisible ? Number(deal.amount_cents) : 0;
     const oldWeighted = Number(deal.weighted_cents ?? 0);
     const oldCcy = deal.currency;
     const oldStatus = String(deal.status ?? 'open');
     const wasRotting = Boolean(deal.is_rotting);
-    const mergedAmount =
-      extraPatch.amount_cents !== undefined ? Number(extraPatch.amount_cents) : oldAmount;
+    const newAmountVisible =
+      extraPatch.amount_cents !== undefined
+        ? extraPatch.amount_cents !== null && Number.isFinite(Number(extraPatch.amount_cents))
+        : oldAmountVisible;
+    const mergedAmount = newAmountVisible
+      ? Number(extraPatch.amount_cents !== undefined ? extraPatch.amount_cents : deal.amount_cents)
+      : 0;
     const newCcy = extraPatch.currency !== undefined ? extraPatch.currency : oldCcy;
     let mergedProb: number;
     let weightedCents: number;
@@ -564,8 +585,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         const filtered = col.deals.filter((d) => String(d.id) !== dealId);
         if (stSlug === sourceStageSlug && stSlug === targetStageSlug) {
           const nextDeals = [updatedDeal, ...filtered];
-          const dec = adjustCurrencyTotals(col.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0);
-          const inc = adjustCurrencyTotals(dec, newCcy, 1, mergedAmount, weightedCents, 0);
+          const dec = adjustCurrencyTotals(col.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible);
+          const inc = adjustCurrencyTotals(dec, newCcy, 1, mergedAmount, weightedCents, 0, newAmountVisible);
           return {
             ...col,
             rottingCount: col.rottingCount !== undefined ? Math.max(0, col.rottingCount - (wasRotting ? 1 : 0)) : undefined,
@@ -579,7 +600,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             dealCount: Math.max(0, col.dealCount - (hadDeal ? 1 : 0)),
             rottingCount: col.rottingCount !== undefined ? Math.max(0, col.rottingCount - (wasRotting ? 1 : 0)) : undefined,
             totalsByCurrency: hadDeal
-              ? adjustCurrencyTotals(col.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0)
+              ? adjustCurrencyTotals(col.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible)
               : col.totalsByCurrency,
             deals: filtered,
           };
@@ -589,7 +610,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           return {
             ...col,
             dealCount: col.dealCount + (hadDeal ? 0 : 1),
-            totalsByCurrency: adjustCurrencyTotals(col.totalsByCurrency, newCcy, hadDeal ? 0 : 1, mergedAmount, weightedCents, 0),
+            totalsByCurrency: adjustCurrencyTotals(col.totalsByCurrency, newCcy, hadDeal ? 0 : 1, mergedAmount, weightedCents, 0, newAmountVisible),
             deals: nextDeals,
           };
         }
@@ -600,21 +621,22 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     setBoardTotals((prev) => {
       if (!prev) return prev;
       const nextTotalsByCurrency = adjustCurrencyTotals(
-        adjustCurrencyTotals(prev.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0),
+        adjustCurrencyTotals(prev.totalsByCurrency, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible),
         newCcy,
         1,
         mergedAmount,
         weightedCents,
         0,
+        newAmountVisible,
       );
       let nextOpenTotals = prev.openTotalsByCurrency;
       let openCountDelta = 0;
       if (oldStatus === 'open') {
-        nextOpenTotals = adjustCurrencyTotals(nextOpenTotals, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0);
+        nextOpenTotals = adjustCurrencyTotals(nextOpenTotals, oldCcy, -1, -oldAmount, -oldWeighted, wasRotting ? -1 : 0, oldAmountVisible);
         openCountDelta -= 1;
       }
       if (nextStatus === 'open') {
-        nextOpenTotals = adjustCurrencyTotals(nextOpenTotals, newCcy, 1, mergedAmount, weightedCents, 0);
+        nextOpenTotals = adjustCurrencyTotals(nextOpenTotals, newCcy, 1, mergedAmount, weightedCents, 0, newAmountVisible);
         openCountDelta += 1;
       }
       return {
@@ -628,13 +650,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
     if (initialBoard.source === 'live') {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = setTimeout(() => {
-        if (hasServerFilterFetchedRef.current) {
-          setFilterRefreshNonce((n) => n + 1);
-        } else {
-          router.refresh();
-        }
-      }, 400);
+      refreshTimerRef.current = setTimeout(() => refreshBoardData(), 400);
     }
   };
 
@@ -962,7 +978,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         }
         return true;
       });
-      return { ...column, deals, dealCount: deals.length };
+      return { ...column, deals, dealCount: deals.length, hasMore: false, nextCursor: null };
     });
   }, [allDeals, columns, hasBoardFilters, normalizedSearch, owner, ownerNames, rottingOnly, useLocalFiltering]);
   const visibleDealCount = useMemo(
@@ -1892,7 +1908,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           if (slug !== "deal") return;
           const targetStage = String(rec.stage_slug ?? stageList[0]?.slug ?? 'qualification');
           const targetMeta = stageList.find((s) => s.slug === targetStage);
-          const amt = Number(rec.amount_cents ?? 0);
+          const createdAmountVisible = hasKnownDealAmount(rec);
+          const amt = createdAmountVisible ? Number(rec.amount_cents) : 0;
           const prob =
             targetMeta?.stageCategory === 'lost'
               ? 0
@@ -1905,18 +1922,63 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               : targetMeta?.stageCategory === 'won'
                 ? amt
                 : Math.round((amt * prob) / 10000);
+          const isOpen =
+            targetMeta?.stageCategory !== 'won' &&
+            targetMeta?.stageCategory !== 'lost' &&
+            String(rec.status ?? 'open') === 'open';
           setColumns((prev) =>
             prev.map((col) => {
               if (String(col.stage.slug) !== targetStage) return col;
               const nextDeals = [{ ...rec, probability_bps: prob, weighted_cents: weighted }, ...col.deals];
+              const nextTotalsByCurrency = adjustCurrencyTotals(
+                col.totalsByCurrency,
+                rec.currency,
+                1,
+                amt,
+                weighted,
+                0,
+                createdAmountVisible,
+              );
               return {
                 ...col,
                 deals: nextDeals,
-                dealCount: nextDeals.length,
+                dealCount: col.dealCount + 1,
+                ...(nextTotalsByCurrency !== undefined ? { totalsByCurrency: nextTotalsByCurrency } : {}),
               };
             }),
           );
-          router.refresh();
+          setBoardTotals((prev) => {
+            if (!prev) return prev;
+            const nextTotalsByCurrency = adjustCurrencyTotals(
+              prev.totalsByCurrency,
+              rec.currency,
+              1,
+              amt,
+              weighted,
+              0,
+              createdAmountVisible,
+            );
+            const nextOpenTotals = isOpen
+              ? adjustCurrencyTotals(
+                  prev.openTotalsByCurrency,
+                  rec.currency,
+                  1,
+                  amt,
+                  weighted,
+                  0,
+                  createdAmountVisible,
+                )
+              : prev.openTotalsByCurrency;
+            return {
+              ...prev,
+              dealCount: prev.dealCount + 1,
+              openDealCount:
+                prev.openDealCount !== undefined ? prev.openDealCount + (isOpen ? 1 : 0) : undefined,
+              totalsByCurrency: nextTotalsByCurrency,
+              openTotalsByCurrency: nextOpenTotals,
+            };
+          });
+          refreshBoardData();
         }}
       />
 
@@ -1931,7 +1993,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             if (nextSlug && nextSlug !== String(initialBoard.pipeline.slug)) {
               router.push(`/pipeline?pipeline=${encodeURIComponent(nextSlug)}`);
             } else {
-              router.refresh();
+              refreshBoardData();
             }
           }}
         />
@@ -1948,7 +2010,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           onClose={() => setOutcomePrompt(null)}
           onRecorded={() => {
             setOutcomePrompt(null);
-            router.refresh();
+            refreshBoardData();
           }}
         />
       )}

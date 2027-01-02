@@ -484,7 +484,7 @@ function makeContractApp(opts = {}) {
         paginated: true,
         stageLimit: 25,
         sort: 'amount_desc',
-        availableOwners: [],
+        availableOwners: ['standalone_operator'],
         pipeline: { slug: 'default', name: 'Default' },
         availablePipelines: [],
         columns: [],

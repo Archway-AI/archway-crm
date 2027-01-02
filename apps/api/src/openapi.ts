@@ -893,6 +893,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
     TodayBriefingResponse: reqEnv(
       {
         generatedAt: { type: 'string', format: 'date-time' },
+        sqlScopedSummary: { type: 'boolean' },
         summary: anyObj,
         pendingQuotes: anyArr,
         agentProposals: anyArr,
@@ -1697,7 +1698,7 @@ function buildComponentSchemas(): Record<string, OpenApiSchema> {
         paginated: { type: 'boolean' },
         stageLimit: { type: 'integer' },
         sort: { type: 'string', enum: ['amount_desc', 'updated_desc'] },
-        availableOwners: anyArr,
+        availableOwners: strArr,
         pipeline: anyObj,
         availablePipelines: anyArr,
         columns: anyArr,

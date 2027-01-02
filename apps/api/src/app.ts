@@ -2355,7 +2355,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecastRaw,
       raw360Focused,
     ] = await Promise.all([
-        cfg.repo.getTodayBriefing(ctx, { rbacScope: buildDealRbacScope(ctx, policy) }).catch(() => null),
+        cfg.repo
+          .getTodayBriefing(ctx, {
+            rbacScope: buildDealRbacScope(ctx, policy),
+            concealAmount: getObjectRule(policy, 'deal').hidden_fields.includes('amount_cents'),
+          })
+          .catch(() => null),
         canReadDeals
           ? cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch((err: unknown) => {
               dealQueryError = err instanceof Error ? err.message : 'Deal query failed';
@@ -5394,6 +5399,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const policy = await resolveActorPolicy(actor);
     const briefing = await cfg.repo.getTodayBriefing(actor, {
       rbacScope: buildDealRbacScope(actor, policy),
+      concealAmount: getObjectRule(policy, 'deal').hidden_fields.includes('amount_cents'),
     });
     const filtered = filterAndMaskTodayBriefing(
       briefing as unknown as Record<string, unknown>,
@@ -13625,6 +13631,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cfg.repo
         .getPipelineBoard(actor, undefined, {
           stageLimit: 25,
+          sort: parsePipelineSort(undefined, policy),
           rbacScope: buildDealRbacScope(actor, policy),
         })
         .catch(() => null),
@@ -13742,6 +13749,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cfg.repo
         .getPipelineBoard(actor, undefined, {
           stageLimit: 25,
+          sort: parsePipelineSort(undefined, policy),
           rbacScope: buildDealRbacScope(actor, policy),
         })
         .catch(() => null),

@@ -261,7 +261,41 @@ describe('filterAndMaskPipelineBoard', () => {
     assert.equal(hiddenAmount.columns[0].rawCents, 0);
     assert.equal(hiddenAmount.columns[0].weightedCents, 0);
     assert.equal(hiddenAmount.columns[0].totalsByCurrency.USD.rawCents, 0);
+    assert.equal(hiddenAmount.columns[0].nextCursor, null);
     assertNoLeak(hiddenAmount, 90_000_000, 80_000_000, 60_000_000, 10_000_000, 500_000);
+
+    // Defense in depth: even if board.sort is omitted or updated_desc, scrub any amount_desc cursor
+    // while preserving safe updated_desc cursors for concealed amount_cents actors
+    const encodedAmountCursor = Buffer.from(
+      JSON.stringify({ s: 'amount_desc', v: 98_765_432, id: '00000000-0000-4000-8000-000000000001' }),
+      'utf8',
+    ).toString('base64url');
+    const encodedUpdatedCursor = Buffer.from(
+      JSON.stringify({ s: 'updated_desc', v: '2026-12-01T12:00:00.000000Z', id: '00000000-0000-4000-8000-000000000001' }),
+      'utf8',
+    ).toString('base64url');
+    const mixedCursorBoard = {
+      ...paginatedBoard,
+      sort: 'updated_desc',
+      columns: [
+        { ...paginatedBoard.columns[0], nextCursor: encodedAmountCursor },
+        { ...paginatedBoard.columns[0], stage: { slug: 'negotiation', probability_bps: 8000 }, nextCursor: encodedUpdatedCursor },
+      ],
+    };
+    const scrubbed = pure(mixedCursorBoard, (b) => filterAndMaskPipelineBoard(b, hide('deal', 'amount_cents'), ME));
+    assert.equal(scrubbed.columns[0].nextCursor, null);
+    assert.equal(scrubbed.columns[1].nextCursor, encodedUpdatedCursor);
+    assertNoLeak(scrubbed, encodedAmountCursor, 98_765_432);
+
+    // Non-sqlScopedAggregates boards also scrub amount_desc cursors when amount_cents is concealed
+    const legacyCursorBoard = {
+      ...BOARD,
+      sort: 'amount_desc',
+      columns: [{ ...BOARD.columns[0], nextCursor: encodedAmountCursor, hasMore: true }],
+    };
+    const legacyScrubbed = pure(legacyCursorBoard, (b) => filterAndMaskPipelineBoard(b, hide('deal', 'amount_cents'), ME));
+    assert.equal(legacyScrubbed.columns[0].nextCursor, null);
+    assertNoLeak(legacyScrubbed, encodedAmountCursor);
 
     // Concealed weighted_cents zeroes weightedCents only while preserving rawCents
     const hiddenWeighted = pure(paginatedBoard, (b) => filterAndMaskPipelineBoard(b, hide('deal', 'weighted_cents'), ME));

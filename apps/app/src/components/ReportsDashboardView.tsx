@@ -32,9 +32,23 @@ interface RevenueMeasures {
   bookings_confirmed: number;
 }
 
+interface StageCurrencyTotalsEntry {
+  dealCount: number;
+  rawCents: number;
+  weightedCents: number;
+  rottingCount?: number;
+}
+
+interface BoardCurrencyTotals {
+  totalsByCurrency?: Record<string, StageCurrencyTotalsEntry>;
+  openTotalsByCurrency?: Record<string, StageCurrencyTotalsEntry>;
+}
+
 interface StageSummary {
   amounts?: string[];
   deals: {currency?: string | null; status?: string}[];
+  stage_category?: string;
+  totals_by_currency?: Record<string, StageCurrencyTotalsEntry>;
   slug: string;
   name: string;
   probability_bps: number;
@@ -358,38 +372,168 @@ function readOverdueDeals(board: Record<string, unknown> | null | undefined) {
     })) : []);
 }
 
+function parseTotalsByCurrencyMap(raw: unknown): Record<string, StageCurrencyTotalsEntry> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, StageCurrencyTotalsEntry> = {};
+  for (const [rawCode, rawEntry] of Object.entries(raw as Record<string, unknown>)) {
+    const code = rawCode.trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(code) || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const dealCount = Number(entry.dealCount ?? 0);
+    const rawCents = Number(entry.rawCents ?? NaN);
+    const weightedCents = Number(entry.weightedCents ?? 0);
+    if (!Number.isFinite(dealCount) || !Number.isFinite(rawCents)) continue;
+    out[code] = {
+      dealCount,
+      rawCents,
+      weightedCents: Number.isFinite(weightedCents) ? weightedCents : 0,
+      ...(entry.rottingCount !== undefined && Number.isFinite(Number(entry.rottingCount))
+        ? { rottingCount: Number(entry.rottingCount) }
+        : {}),
+    };
+  }
+  return out;
+}
+
 function stageAmounts(deals: unknown): string[] | undefined {
   if (!Array.isArray(deals) || !deals.length) return;
   return pipelineAmounts(deals, 'amount_cents', true);
 }
 
-function parseBoardStages(boardObj: Record<string, unknown> | null | undefined): StageSummary[] {
+function stageAmountsFromTotals(
+  totalsByCurrency: Record<string, StageCurrencyTotalsEntry> | undefined,
+  deals: unknown,
+): string[] | undefined {
+  if (totalsByCurrency) {
+    const amountConcealed =
+      Array.isArray(deals) &&
+      deals.length > 0 &&
+      deals.every((d) => d && typeof d === 'object' && !('amount_cents' in (d as Record<string, unknown>)));
+    if (!amountConcealed) {
+      const parts = Object.entries(totalsByCurrency)
+        .filter(([code, entry]) => /^[A-Z]{3}$/.test(code) && entry.dealCount > 0 && Number.isFinite(entry.rawCents))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([code, entry]) => `${formatCurrencyCents(entry.rawCents, code)} ${code}`);
+      if (parts.length > 0) return parts;
+    }
+  }
+  return stageAmounts(deals);
+}
+
+export function parseBoardCurrencyTotals(
+  boardObj: Record<string, unknown> | null | undefined,
+): BoardCurrencyTotals | null {
+  if (!boardObj || typeof boardObj.totals !== 'object' || boardObj.totals === null) return null;
+  const totals = boardObj.totals as Record<string, unknown>;
+  const totalsByCurrency = parseTotalsByCurrencyMap(totals.totalsByCurrency);
+  const openTotalsByCurrency = parseTotalsByCurrencyMap(totals.openTotalsByCurrency);
+  if (!totalsByCurrency && !openTotalsByCurrency) return null;
+  return { totalsByCurrency, openTotalsByCurrency };
+}
+
+function activeCurrencyCodes(map: Record<string, StageCurrencyTotalsEntry> | undefined): string[] {
+  if (!map) return [];
+  return Object.entries(map)
+    .filter(([code, entry]) => /^[A-Z]{3}$/.test(code) && entry.dealCount > 0)
+    .map(([code]) => code);
+}
+
+export function detectMixedBoardCurrencies(
+  stages: readonly StageSummary[],
+  boardTotals: BoardCurrencyTotals | null | undefined,
+): { mixedOpen: boolean; mixedWon: boolean } {
+  const deals = stages.flatMap((stage) => stage.deals);
+  const openCodes = new Set<string>();
+  for (const deal of deals) {
+    if (deal.status !== 'open') continue;
+    const code = deal.currency?.trim().toUpperCase();
+    if (code && /^[A-Z]{3}$/.test(code)) openCodes.add(code);
+  }
+  if (boardTotals?.openTotalsByCurrency) {
+    for (const code of activeCurrencyCodes(boardTotals.openTotalsByCurrency)) openCodes.add(code);
+  } else {
+    for (const stage of stages) {
+      if (
+        stage.stage_category === 'won' ||
+        stage.stage_category === 'lost' ||
+        stage.slug === 'closed_won' ||
+        stage.slug === 'closed_lost'
+      ) {
+        continue;
+      }
+      for (const code of activeCurrencyCodes(stage.totals_by_currency)) openCodes.add(code);
+    }
+  }
+
+  const wonCodes = new Set<string>();
+  for (const deal of deals) {
+    if (deal.status !== 'won') continue;
+    const code = deal.currency?.trim().toUpperCase();
+    if (code && /^[A-Z]{3}$/.test(code)) wonCodes.add(code);
+  }
+  const lostStageCounts = new Map<string, number>();
+  for (const stage of stages) {
+    if (stage.stage_category === 'won' || stage.slug === 'closed_won') {
+      for (const code of activeCurrencyCodes(stage.totals_by_currency)) wonCodes.add(code);
+    } else if (stage.stage_category === 'lost' || stage.slug === 'closed_lost') {
+      for (const [code, entry] of Object.entries(stage.totals_by_currency ?? {})) {
+        if (/^[A-Z]{3}$/.test(code) && entry.dealCount > 0) {
+          lostStageCounts.set(code, (lostStageCounts.get(code) ?? 0) + entry.dealCount);
+        }
+      }
+    }
+  }
+  if (boardTotals?.totalsByCurrency && boardTotals.openTotalsByCurrency) {
+    for (const [code, entry] of Object.entries(boardTotals.totalsByCurrency)) {
+      if (!/^[A-Z]{3}$/.test(code)) continue;
+      const openCount = boardTotals.openTotalsByCurrency[code]?.dealCount ?? 0;
+      const lostCount = lostStageCounts.get(code) ?? 0;
+      if (entry.dealCount - openCount - lostCount > 0) {
+        wonCodes.add(code);
+      }
+    }
+  }
+
+  return { mixedOpen: openCodes.size > 1, mixedWon: wonCodes.size > 1 };
+}
+
+export function parseBoardStages(boardObj: Record<string, unknown> | null | undefined): StageSummary[] {
   if (!boardObj) return [];
   if (Array.isArray(boardObj.stages)) {
-    return boardObj.stages.map((s: Record<string, unknown>) => ({
-      slug: String(s.slug ?? ''),
-      name: String(s.name ?? s.slug ?? ''),
-      probability_bps: Number(s.probability_bps ?? 0),
-      deal_count: Array.isArray(s.deals) ? s.deals.length : Number(s.deal_count ?? NaN),
-      raw_cents: Number(s.raw_cents ?? NaN),
-      deals: Array.isArray(s.deals) ? s.deals : [],
-      amounts: stageAmounts(s.deals),
-      weighted_cents: Number(s.weighted_cents ?? 0),
-    }));
+    return boardObj.stages.map((s: Record<string, unknown>) => {
+      const totalsByCurrency = parseTotalsByCurrencyMap(s.totalsByCurrency ?? s.totals_by_currency);
+      const deals = Array.isArray(s.deals) ? s.deals : [];
+      return {
+        slug: String(s.slug ?? ''),
+        name: String(s.name ?? s.slug ?? ''),
+        stage_category: typeof s.stage_category === 'string' ? s.stage_category : undefined,
+        probability_bps: Number(s.probability_bps ?? 0),
+        deal_count: Number(s.deal_count ?? deals.length),
+        raw_cents: Number(s.raw_cents ?? NaN),
+        deals,
+        totals_by_currency: totalsByCurrency,
+        amounts: stageAmountsFromTotals(totalsByCurrency, deals),
+        weighted_cents: Number(s.weighted_cents ?? 0),
+      };
+    });
   }
   if (Array.isArray(boardObj.columns)) {
     return boardObj.columns.map((col: Record<string, unknown>) => {
       const st = (col.stage ?? {}) as Record<string, unknown>;
+      const totalsByCurrency = parseTotalsByCurrencyMap(col.totalsByCurrency);
+      const deals = Array.isArray(col.deals) ? col.deals : [];
       return {
         slug: String(st.slug ?? ''),
         name: String(st.name ?? st.slug ?? ''),
-        probability_bps: Number(col.dealCount ?? (Array.isArray(col.deals) ? col.deals.length : NaN)) >= 0
+        stage_category: typeof st.stage_category === 'string' ? st.stage_category : undefined,
+        probability_bps: Number(col.dealCount ?? deals.length) >= 0
           ? Number(st.probability_bps ?? 0)
           : 0,
-        deal_count: Number(col.dealCount ?? (Array.isArray(col.deals) ? col.deals.length : NaN)),
+        deal_count: Number(col.dealCount ?? deals.length),
         raw_cents: Number(col.rawCents ?? NaN),
-        deals: Array.isArray(col.deals) ? col.deals : [],
-        amounts: stageAmounts(col.deals),
+        deals,
+        totals_by_currency: totalsByCurrency,
+        amounts: stageAmountsFromTotals(totalsByCurrency, deals),
         weighted_cents: Number(col.weightedCents ?? 0),
       };
     });
@@ -529,6 +673,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [stages, setStages] = useState<StageSummary[]>(
     hasInitial ? parseBoardStages(initialData?.board as Record<string, unknown> | null) : [],
   );
+  const [boardTotals, setBoardTotals] = useState<BoardCurrencyTotals | null>(() =>
+    hasInitial ? parseBoardCurrencyTotals(initialData?.board as Record<string, unknown> | null) : null,
+  );
   const [overdueDeals, setOverdueDeals] = useState(() => readOverdueDeals(initialData?.board as Record<string, unknown> | null));
   const [forecast, setForecast] = useState<ForecastData | null>(
     hasInitial && initialData?.forecast ? (initialData.forecast as ForecastData) : null,
@@ -610,6 +757,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       if (bootRes?.ok) {
         setMeasures(bootRes.measures ?? null);
         setStages(parseBoardStages(bootRes.board));
+        setBoardTotals(parseBoardCurrencyTotals(bootRes.board));
         setOverdueDeals(readOverdueDeals(bootRes.board));
         setForecast(bootRes.forecast ?? null);
         setAttribution(bootRes.attribution?.by_channel ?? null);
@@ -643,6 +791,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       if (request !== requestId.current) return;
       setMeasures(revRes?.measures ?? null);
       setStages(parseBoardStages(boardRes));
+      setBoardTotals(parseBoardCurrencyTotals(boardRes));
       setOverdueDeals(readOverdueDeals(boardRes));
       setForecast(fcRes?.forecast ?? null);
       setAttribution(attrRes?.attribution?.by_channel ?? null);
@@ -857,9 +1006,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const openCount = measures && [measures.deals_created, measures.deals_won, measures.deals_lost].every(Number.isFinite)
     ? measures.deals_created - measures.deals_won - measures.deals_lost : null;
   const totals = forecast?.totals;
-  const deals = stages.flatMap(stage => stage.deals);
-  const mixedOpen = mixedCurrencies(deals.filter(deal => deal.status === 'open'));
-  const mixedWon = mixedCurrencies(deals.filter(deal => deal.status === 'won'));
+  const { mixedOpen, mixedWon } = detectMixedBoardCurrencies(stages, boardTotals);
   const upcomingCount = renewals && Number.isSafeInteger(renewals.counts.total_upcoming) && Number.isSafeInteger(renewals.counts.overdue)
     ? renewals.counts.total_upcoming - renewals.counts.overdue : NaN;
   const [renewalCompany, setRenewalCompany] = useState<{id:string; name:string} | null>(null);

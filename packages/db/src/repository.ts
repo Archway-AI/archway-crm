@@ -284,6 +284,7 @@ export interface PipelineStageDealsOptions {
 export interface TodayBriefingOptions {
   rbacScope?: PipelineRbacScope;
   dealsLimit?: number;
+  concealAmount?: boolean;
 }
 
 export interface PipelineStageCursor {
@@ -293,8 +294,11 @@ export interface PipelineStageCursor {
 }
 
 const PIPELINE_CURSOR_B64_RE = /^[A-Za-z0-9_-]{1,512}$/;
-const PIPELINE_CURSOR_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const PIPELINE_CURSOR_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const PIPELINE_CURSOR_BIGINT_RE = /^-?\d{1,19}$/;
+const PG_BIGINT_MIN = -9223372036854775808n;
+const PG_BIGINT_MAX = 9223372036854775807n;
 
 export function encodePipelineStageCursor(cursor: PipelineStageCursor): string {
   return Buffer.from(JSON.stringify({ s: cursor.s, v: cursor.v, id: cursor.id }), 'utf8').toString('base64url');
@@ -337,9 +341,57 @@ export function decodePipelineStageCursor(
     if (!validNum && !validStr) {
       throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid amount_desc pagination cursor value');
     }
-    return { sort: 'amount_desc', amountCents: String(obj.v), updatedAt: null, id: obj.id };
+    let parsedBigInt: bigint;
+    try {
+      parsedBigInt = BigInt(obj.v as number | string);
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid amount_desc pagination cursor value');
+    }
+    if (parsedBigInt < PG_BIGINT_MIN || parsedBigInt > PG_BIGINT_MAX) {
+      throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid amount_desc pagination cursor value');
+    }
+    return { sort: 'amount_desc', amountCents: parsedBigInt.toString(), updatedAt: null, id: obj.id };
   }
-  if (typeof obj.v !== 'string' || !PIPELINE_CURSOR_ISO_RE.test(obj.v) || !Number.isFinite(Date.parse(obj.v))) {
+  if (typeof obj.v !== 'string') {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  const isoMatch = PIPELINE_CURSOR_ISO_RE.exec(obj.v);
+  if (!isoMatch) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  const year = Number(isoMatch[1]);
+  const month = Number(isoMatch[2]);
+  const day = Number(isoMatch[3]);
+  const hour = Number(isoMatch[4]);
+  const minute = Number(isoMatch[5]);
+  const second = Number(isoMatch[6]);
+  const tzHour = isoMatch[9] !== undefined ? Number(isoMatch[9]) : 0;
+  const tzMinute = isoMatch[10] !== undefined ? Number(isoMatch[10]) : 0;
+  if (
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59 ||
+    tzHour > 14 ||
+    tzMinute > 59 ||
+    !Number.isFinite(Date.parse(obj.v))
+  ) {
+    throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
+  }
+  const checkDate = new Date(0);
+  checkDate.setUTCFullYear(year, month - 1, day);
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
     throw new CrmDomainError(400, 'INVALID_CURSOR', 'Invalid updated_desc pagination cursor value');
   }
   return { sort: 'updated_desc', amountCents: null, updatedAt: obj.v, id: obj.id };
@@ -6970,6 +7022,9 @@ export class CrmRepository {
       opts.dealsLimit === undefined
         ? 50
         : Math.max(0, Math.min(200, Math.trunc(Number(opts.dealsLimit) || 0)));
+    const dealsOrderBySql = opts.concealAmount
+      ? 'sd.updated_at DESC, sd.id DESC'
+      : 'sd.amount_cents DESC, sd.id DESC';
 
     const res = await withOrgReadQuery<{
       payload: {
@@ -6999,7 +7054,7 @@ export class CrmRepository {
              d.amount_cents,
              UPPER(COALESCE(NULLIF(BTRIM(d.currency), ''), 'USD')) AS currency,
              d.probability_bps,
-             d.close_date, d.owner_id, d.stage_entered_at, d.company_id,
+             d.close_date, d.owner_id, d.stage_entered_at, d.updated_at, d.company_id,
              c.name AS company_name,
              COALESCE(s.name, d.stage_slug) AS stage_name,
              COALESCE(s.rotting_days, 14) AS rotting_days,
@@ -7047,11 +7102,11 @@ export class CrmRepository {
              FROM (
                SELECT sd.id, sd.title, sd.pipeline_slug, sd.stage_slug, sd.status,
                       sd.amount_cents::text AS amount_cents, sd.currency,
-                      sd.probability_bps, sd.close_date, sd.owner_id, sd.stage_entered_at, sd.company_id,
+                      sd.probability_bps, sd.close_date, sd.owner_id, sd.stage_entered_at, sd.updated_at, sd.company_id,
                       sd.company_name, sd.stage_name, sd.rotting_days, sd.days_in_stage,
                       sd.weighted_cents::text AS weighted_cents
                FROM scoped_open_deals sd
-               ORDER BY sd.amount_cents DESC, sd.id DESC
+               ORDER BY ${dealsOrderBySql}
                LIMIT $6::int
              ) t
            ), '[]'::jsonb),
@@ -7060,12 +7115,12 @@ export class CrmRepository {
              FROM (
                SELECT sd.id, sd.title, sd.pipeline_slug, sd.stage_slug, sd.status,
                       sd.amount_cents::text AS amount_cents, sd.currency,
-                      sd.probability_bps, sd.close_date, sd.owner_id, sd.stage_entered_at, sd.company_id,
+                      sd.probability_bps, sd.close_date, sd.owner_id, sd.stage_entered_at, sd.updated_at, sd.company_id,
                       sd.company_name, sd.stage_name, sd.rotting_days, sd.days_in_stage,
                       sd.weighted_cents::text AS weighted_cents
                FROM scoped_open_deals sd
                WHERE sd.is_rotting
-               ORDER BY sd.amount_cents DESC, sd.id DESC
+               ORDER BY ${dealsOrderBySql}
                LIMIT $6::int
              ) t
            ), '[]'::jsonb),
@@ -7087,23 +7142,27 @@ export class CrmRepository {
            'openTasks', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT id, object_slug, record_id, title, status, priority, assignee_id, due_at, created_at
-               FROM public.crm_tasks
-               WHERE status = 'open'
+               SELECT t.id, t.object_slug, t.record_id, t.title, t.status, t.priority, t.assignee_id, t.due_at, t.created_at,
+                      d.owner_id AS deal_owner_id
+               FROM public.crm_tasks t
+               LEFT JOIN public.crm_deals d ON t.object_slug = 'deal' AND d.org_id = t.org_id AND d.id = t.record_id
+               WHERE t.status = 'open'
                ORDER BY
-                 CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
-                 due_at ASC NULLS LAST,
-                 created_at DESC
+                 CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+                 t.due_at ASC NULLS LAST,
+                 t.created_at DESC
                LIMIT 30
              ) t
            ), '[]'::jsonb),
            'recentActivities', COALESCE((
              SELECT jsonb_agg(row_to_json(t))
              FROM (
-               SELECT id, object_slug, record_id, kind, summary, actor_kind, actor_id,
-                      ledger_action_id, ledger_receipt_id, occurred_at
-               FROM public.crm_activities
-               ORDER BY occurred_at DESC, id DESC
+               SELECT a.id, a.object_slug, a.record_id, a.kind, a.summary, a.actor_kind, a.actor_id,
+                      a.ledger_action_id, a.ledger_receipt_id, a.occurred_at,
+                      d.owner_id AS deal_owner_id
+               FROM public.crm_activities a
+               LEFT JOIN public.crm_deals d ON a.object_slug = 'deal' AND d.org_id = a.org_id AND d.id = a.record_id
+               ORDER BY a.occurred_at DESC, a.id DESC
                LIMIT 25
              ) t
            ), '[]'::jsonb),

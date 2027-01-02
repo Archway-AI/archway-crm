@@ -196,6 +196,28 @@ export function filterAndMaskPipelineStageDeals(
     .map((deal) => maskRecord(deal, policy, 'deal'));
 }
 
+function isAmountDescCursor(cursor: unknown): boolean {
+  if (typeof cursor !== 'string' || !cursor) return false;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    return isRow(parsed) && parsed.s === 'amount_desc';
+  } catch {
+    return false;
+  }
+}
+
+function scrubConcealedCursor(
+  column: Row,
+  boardSort: unknown,
+  concealAmount: boolean,
+): { nextCursor?: null } {
+  if (!concealAmount || !('nextCursor' in column) || column.nextCursor == null) return {};
+  if (boardSort === 'amount_desc' || isAmountDescCursor(column.nextCursor)) {
+    return { nextCursor: null };
+  }
+  return {};
+}
+
 /**
  * Recomputes column and pipeline totals from visible deals only, OR preserves authoritative
  * SQL-scoped aggregates when `board.sqlScopedAggregates === true` while masking deals and
@@ -220,6 +242,7 @@ export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
       const totalsByCurrency = maskTotalsByCurrency(column.totalsByCurrency, concealed, currencyHidden);
       return {
         ...column,
+        ...scrubConcealedCursor(column, board.sort, concealed.amount),
         rawCents: concealed.amount ? 0 : (column.rawCents === undefined ? 0 : column.rawCents),
         weightedCents: concealed.weighted ? 0 : (column.weightedCents === undefined ? 0 : column.weightedCents),
         ...(totalsByCurrency !== undefined ? { totalsByCurrency } : {}),
@@ -254,6 +277,7 @@ export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
     const money = summarizeDealMoney(deals);
     return {
       ...column,
+      ...scrubConcealedCursor(column, board.sort, concealed.amount),
       dealCount: deals.length,
       rawCents: concealed.amount ? 0 : money.rawCents,
       weightedCents: concealed.weighted ? 0 : money.weightedCents,

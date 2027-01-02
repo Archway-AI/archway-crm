@@ -547,6 +547,30 @@ describe('Wave 11 Per-Stage Paginated Pipeline Board & Bounded Today (Live Postg
         sort: 'updated_desc',
         cursor: Buffer.from(JSON.stringify({ s: 'updated_desc', v: 'not-a-date', id: seededDeals[0].id }), 'utf8').toString('base64url'),
       },
+      {
+        sort: 'updated_desc',
+        cursor: Buffer.from(JSON.stringify({ s: 'updated_desc', v: '2026-02-31T12:00:00.000000Z', id: seededDeals[0].id }), 'utf8').toString('base64url'),
+      },
+      {
+        sort: 'updated_desc',
+        cursor: Buffer.from(JSON.stringify({ s: 'updated_desc', v: '2026-04-31T12:00:00.000000Z', id: seededDeals[0].id }), 'utf8').toString('base64url'),
+      },
+      {
+        sort: 'updated_desc',
+        cursor: Buffer.from(JSON.stringify({ s: 'updated_desc', v: '0000-01-01T00:00:00.000000Z', id: seededDeals[0].id }), 'utf8').toString('base64url'),
+      },
+      {
+        sort: 'amount_desc',
+        cursor: Buffer.from(JSON.stringify({ s: 'amount_desc', v: '9999999999999999999', id: seededDeals[0].id }), 'utf8').toString('base64url'),
+      },
+      {
+        sort: 'amount_desc',
+        cursor: Buffer.from(JSON.stringify({ s: 'amount_desc', v: '9223372036854775808', id: seededDeals[0].id }), 'utf8').toString('base64url'),
+      },
+      {
+        sort: 'amount_desc',
+        cursor: Buffer.from(JSON.stringify({ s: 'amount_desc', v: '-9223372036854775809', id: seededDeals[0].id }), 'utf8').toString('base64url'),
+      },
     ];
     for (const tc of invalidCursors) {
       const bad = await apiJson(
@@ -653,6 +677,39 @@ describe('Wave 11 Per-Stage Paginated Pipeline Board & Bounded Today (Live Postg
     assert.equal(probeSort.status, 403);
     assert.equal(probeSort.json.error?.code, 'RBAC_FIELD_FORBIDDEN');
 
+    // 4b. viewer_masked on /v1/reports/bootstrap and /v1/reports/executive-digest NEVER ranks by amount_desc or emits amount_desc cursors
+    const maskedBoot = await apiJson('/v1/reports/bootstrap', {
+      headers: headersFor('viewer_masked', 'rep'),
+    });
+    assert.equal(maskedBoot.status, 200, maskedBoot.text);
+    assert.ok(maskedBoot.json.board, 'expected board in /v1/reports/bootstrap');
+    assert.equal(maskedBoot.json.board.sort, 'updated_desc');
+    assert.equal(maskedBoot.json.board.totals.rawCents, 0);
+    assert.equal(maskedBoot.json.board.totals.weightedCents, 0);
+    const maskedProposal = maskedBoot.json.board.columns.find((c) => c.stage.slug === 'proposal');
+    assert.ok(maskedProposal && maskedProposal.hasMore, 'expected paginated proposal stage in bootstrap');
+    assert.equal(typeof maskedProposal.nextCursor, 'string');
+    for (const col of maskedBoot.json.board.columns) {
+      assert.equal(col.rawCents, 0);
+      assert.equal(col.weightedCents, 0);
+      if (col.nextCursor) {
+        const decoded = JSON.parse(Buffer.from(col.nextCursor, 'base64url').toString('utf8'));
+        assert.equal(decoded.s, 'updated_desc', `bootstrap leaked non-updated_desc cursor: ${col.nextCursor}`);
+      }
+      for (const d of col.deals) {
+        assert.equal('amount_cents' in d, false);
+        assert.equal('weighted_cents' in d, false);
+      }
+    }
+
+    const maskedDigest = await apiJson('/v1/reports/executive-digest', {
+      method: 'POST',
+      headers: headersFor('viewer_masked', 'rep'),
+      body: JSON.stringify({}),
+    });
+    assert.equal(maskedDigest.status, 200, maskedDigest.text);
+    assert.equal(maskedDigest.json.ok, true);
+
     // 5. no_deal_user: deal read forbidden -> 403 on both board and stage deals
     const deniedBoard = await apiJson('/v1/pipelines/sales/board', {
       headers: headersFor('no_deal_user', 'rep'),
@@ -700,7 +757,7 @@ describe('Wave 11 Per-Stage Paginated Pipeline Board & Bounded Today (Live Postg
       summarizeExpected(aliceOpenExpected).totalsByCurrency,
     );
 
-    // Masked amount_cents on /v1/today zeroes all money
+    // Masked amount_cents on /v1/today zeroes all money and orders openDeals by updated_at DESC (not amount_cents DESC)
     const maskedToday = await apiJson('/v1/today', {
       headers: headersFor('viewer_masked', 'rep'),
     });
@@ -710,6 +767,19 @@ describe('Wave 11 Per-Stage Paginated Pipeline Board & Bounded Today (Live Postg
     for (const entry of Object.values(maskedToday.json.summary.openTotalsByCurrency)) {
       assert.equal(entry.rawCents, 0);
       assert.equal(entry.weightedCents, 0);
+    }
+    const seededById = new Map(seededDeals.map((s) => [s.id, s]));
+    assert.ok(maskedToday.json.openDeals.length >= 2);
+    for (let i = 1; i < maskedToday.json.openDeals.length; i += 1) {
+      const prevSpec = seededById.get(String(maskedToday.json.openDeals[i - 1].id));
+      const curSpec = seededById.get(String(maskedToday.json.openDeals[i].id));
+      assert.ok(prevSpec && curSpec);
+      assert.ok(
+        prevSpec.updated_offset_us > curSpec.updated_offset_us ||
+          (prevSpec.updated_offset_us === curSpec.updated_offset_us &&
+            String(maskedToday.json.openDeals[i - 1].id) > String(maskedToday.json.openDeals[i].id)),
+        `masked /v1/today openDeals must order by updated_at DESC, id DESC (violated at index ${i})`,
+      );
     }
 
     // Unreadable deals on /v1/today gracefully returns empty lists and zero totals
@@ -722,5 +792,141 @@ describe('Wave 11 Per-Stage Paginated Pipeline Board & Bounded Today (Live Postg
     assert.deepEqual(noDealsToday.json.summary.openTotalsByCurrency, {});
     assert.deepEqual(noDealsToday.json.openDeals, []);
     assert.deepEqual(noDealsToday.json.rottingDeals, []);
+  });
+
+  it('keeps owned-deal openTasks, recentActivities, and upcomingBookings on deals ranked past top 50 in GET /v1/today', async () => {
+    const extraDealIds = [];
+    let aliceTaskId = '';
+    let bobTaskId = '';
+    let aliceActivityId = '';
+    let bobActivityId = '';
+    let aliceBookingId = '';
+    let bobBookingId = '';
+
+    try {
+      const bobDeal = seededDeals.find((d) => d.owner_id === 'bob' && d.status === 'open');
+      assert.ok(bobDeal, 'expected a bob-owned open deal');
+
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        // Alice already has 22 open deals; add 35 more open deals (total 57 > 55)
+        // with the final deal having the lowest amount_cents = 100 and fresh stage_entered_at (not rotting).
+        const extraSpecs = Array.from({ length: 35 }, (_, idx) => ({
+          title: `Alice Overflow Deal #${idx + 1}`,
+          amount_cents: idx === 34 ? 100 : 1_000_000 + (34 - idx) * 10_000,
+        }));
+        const ins = await client.query(
+          `INSERT INTO public.crm_deals (
+             org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency,
+             probability_bps, company_id, owner_id, visibility_scope, stage_entered_at
+           )
+           SELECT
+             $1, u.title, 'sales', 'proposal', 'open', u.amount_cents, 'USD',
+             5000, $2::uuid, 'alice', 'org', now() - interval '1 day'
+           FROM UNNEST($3::text[], $4::bigint[]) WITH ORDINALITY AS u(title, amount_cents, ord)
+           ORDER BY u.ord
+           RETURNING id`,
+          [ORG_ID, companyNorthstarId, extraSpecs.map((s) => s.title), extraSpecs.map((s) => s.amount_cents)],
+        );
+        for (const r of ins.rows) extraDealIds.push(String(r.id));
+        const deal55PlusId = extraDealIds[extraDealIds.length - 1];
+
+        // Seed 1 unassigned task + 1 buyer email activity + 1 non-host upcoming booking on Alice's Deal #55+
+        // plus matching rows on Bob's deal to prove RBAC still excludes Bob's linked items.
+        const taskIns = await client.query(
+          `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, status, priority, assignee_id)
+           VALUES
+             ($1, 'deal', $2::uuid, 'Follow up on Deal #55 overflow', 'open', 'urgent', NULL),
+             ($1, 'deal', $3::uuid, 'Bob private deal task', 'open', 'urgent', NULL)
+           RETURNING id, record_id`,
+          [ORG_ID, deal55PlusId, bobDeal.id],
+        );
+        for (const r of taskIns.rows) {
+          if (String(r.record_id) === deal55PlusId) aliceTaskId = String(r.id);
+          else bobTaskId = String(r.id);
+        }
+
+        const actIns = await client.query(
+          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, occurred_at)
+           VALUES
+             ($1, 'deal', $2::uuid, 'email', 'Buyer replied on Deal #55', 'person', 'buyer@northstar.example', now()),
+             ($1, 'deal', $3::uuid, 'email', 'Bob buyer email', 'person', 'buyer@helios.example', now())
+           RETURNING id, record_id`,
+          [ORG_ID, deal55PlusId, bobDeal.id],
+        );
+        for (const r of actIns.rows) {
+          if (String(r.record_id) === deal55PlusId) aliceActivityId = String(r.id);
+          else bobActivityId = String(r.id);
+        }
+
+        const bookIns = await client.query(
+          `INSERT INTO public.crm_bookings (
+             org_id, host_owner_id, guest_email_norm, guest_name, company_name,
+             deal_id, slot_start_at, slot_end_at, timezone, status
+           )
+           VALUES
+             ($1, 'se_specialist', 'buyer@northstar.example', 'Maya Deal55', 'Northstar Corp',
+              $2::uuid, now() + interval '2 hours', now() + interval '3 hours', 'UTC', 'confirmed'),
+             ($1, 'se_specialist', 'buyer@helios.example', 'Bob Guest', 'Helios Labs',
+              $3::uuid, now() + interval '4 hours', now() + interval '5 hours', 'UTC', 'confirmed')
+           RETURNING id, deal_id`,
+          [ORG_ID, deal55PlusId, bobDeal.id],
+        );
+        for (const r of bookIns.rows) {
+          if (String(r.deal_id) === deal55PlusId) aliceBookingId = String(r.id);
+          else bobBookingId = String(r.id);
+        }
+      });
+
+      const deal55PlusId = extraDealIds[extraDealIds.length - 1];
+      const aliceToday = await apiJson('/v1/today', {
+        headers: headersFor('alice', 'rep'),
+      });
+      assert.equal(aliceToday.status, 200, aliceToday.text);
+      assert.equal(aliceToday.json.summary.openDealsCount, 57);
+      assert.equal(aliceToday.json.openDeals.length, 50);
+      assert.ok(
+        !aliceToday.json.openDeals.some((d) => String(d.id) === deal55PlusId),
+        'Deal #55+ must fall outside the top-50 openDeals window',
+      );
+      assert.ok(
+        !aliceToday.json.rottingDeals.some((d) => String(d.id) === deal55PlusId),
+        'Deal #55+ must not be in rottingDeals',
+      );
+
+      assert.ok(
+        aliceToday.json.openTasks.some((t) => String(t.id) === aliceTaskId),
+        'expected unassigned task on Deal #55+ to remain visible in /v1/today',
+      );
+      assert.ok(
+        !aliceToday.json.openTasks.some((t) => String(t.id) === bobTaskId),
+        'Bob deal task must remain hidden from alice',
+      );
+      assert.ok(
+        aliceToday.json.recentActivities.some((a) => String(a.id) === aliceActivityId),
+        'expected buyer email activity on Deal #55+ to remain visible in /v1/today',
+      );
+      assert.ok(
+        !aliceToday.json.recentActivities.some((a) => String(a.id) === bobActivityId),
+        'Bob deal activity must remain hidden from alice',
+      );
+      assert.ok(
+        aliceToday.json.upcomingBookings.some((b) => String(b.id) === aliceBookingId),
+        'expected upcoming booking on Deal #55+ to remain visible in /v1/today',
+      );
+      assert.ok(
+        !aliceToday.json.upcomingBookings.some((b) => String(b.id) === bobBookingId),
+        'Bob deal booking must remain hidden from alice',
+      );
+    } finally {
+      await withOrgTx(appPool, ORG_ID, async (client) => {
+        const taskIds = [aliceTaskId, bobTaskId].filter(Boolean);
+        if (taskIds.length) await client.query(`DELETE FROM public.crm_tasks WHERE id = ANY($1::uuid[])`, [taskIds]);
+        const actIds = [aliceActivityId, bobActivityId].filter(Boolean);
+        if (actIds.length) await client.query(`DELETE FROM public.crm_activities WHERE id = ANY($1::uuid[])`, [actIds]);
+        const bookIds = [aliceBookingId, bobBookingId].filter(Boolean);
+        if (bookIds.length) await client.query(`DELETE FROM public.crm_bookings WHERE id = ANY($1::uuid[])`, [bookIds]);
+        if (extraDealIds.length) await client.query(`DELETE FROM public.crm_deals WHERE id = ANY($1::uuid[])`, [extraDealIds]);
+      }).catch(() => {});
+    }
   });
 });
