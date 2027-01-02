@@ -148,6 +148,27 @@ function resolveRef(spec, ref) {
   return cur;
 }
 
+function isStrictMultiKeySchema(spec, schema, visited = new Set()) {
+  if (!schema || typeof schema !== 'object') return false;
+  if (typeof schema.$ref === 'string') {
+    if (visited.has(schema.$ref)) return false;
+    visited.add(schema.$ref);
+    const ok = isStrictMultiKeySchema(spec, resolveRef(spec, schema.$ref), visited);
+    visited.delete(schema.$ref);
+    return ok;
+  }
+  if (Array.isArray(schema.required) && schema.required.length >= 2) {
+    return true;
+  }
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length >= 2) {
+    return schema.anyOf.every((branch) => isStrictMultiKeySchema(spec, branch, visited));
+  }
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length >= 2) {
+    return schema.oneOf.every((branch) => isStrictMultiKeySchema(spec, branch, visited));
+  }
+  return false;
+}
+
 function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
   const hostedSpec = buildCrmOpenApiSpec(HOSTED_OPENAPI_URL);
   const localSpec = buildCrmOpenApiSpec(LOCAL_OPENAPI_URL);
@@ -174,7 +195,7 @@ function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
       v1Operations += 1;
 
       let hasJson2xx = false;
-      let hasMultiKey = false;
+      let allJson2xxStrict = true;
       let isMcpRpc = false;
       let isOkEnvelope = false;
       for (const [code, rawResp] of Object.entries(op?.responses ?? {})) {
@@ -185,14 +206,13 @@ function analyzeOpenApiSpec(buildCrmOpenApiSpec) {
         hasJson2xx = true;
         if (rawSchema.$ref === '#/components/schemas/McpRpcResponse') isMcpRpc = true;
         if (rawSchema.$ref === '#/components/schemas/OkEnvelope') isOkEnvelope = true;
-        const resolved = rawSchema.$ref ? resolveRef(hostedSpec, rawSchema.$ref) : rawSchema;
-        if (Array.isArray(resolved?.required) && resolved.required.length >= 2) {
-          hasMultiKey = true;
+        if (!isStrictMultiKeySchema(hostedSpec, rawSchema)) {
+          allJson2xxStrict = false;
         }
       }
       if (hasJson2xx) {
         v1Json2xx += 1;
-        if (hasMultiKey) {
+        if (allJson2xxStrict) {
           strictMultiKey2xx += 1;
         } else if (isMcpRpc) {
           mcpRpc2xx += 1;
