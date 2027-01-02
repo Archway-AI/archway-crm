@@ -49,6 +49,32 @@ function createFakeWebhookPool() {
       return { rows: [subscription], rowCount: 1 };
     }
     if (text.includes('INSERT INTO public.crm_webhook_deliveries')) {
+      if (text.includes('FROM unnest(')) {
+        const subIds = Array.isArray(params[4]) ? params[4] : [];
+        const maxAttemptsArr = Array.isArray(params[5]) ? params[5] : [];
+        const payload = JSON.parse(params[3]);
+        const inserted = [];
+        for (let i = 0; i < subIds.length; i++) {
+          const id = `del_${++seq}`;
+          const subId = subIds[i];
+          deliveries.set(id, {
+            id,
+            subscription_id: subId,
+            subscription_status: 'active',
+            target_url: subscription.target_url,
+            event_id: params[1],
+            event_name: params[2],
+            payload_json: payload,
+            status: 'pending',
+            http_status: null,
+            attempts: 1,
+            max_attempts: maxAttemptsArr[i],
+            last_error: null,
+          });
+          inserted.push({ id, subscription_id: subId });
+        }
+        return { rows: inserted, rowCount: inserted.length };
+      }
       const id = `del_${++seq}`;
       deliveries.set(id, {
         id,
@@ -71,6 +97,25 @@ function createFakeWebhookPool() {
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
     }
     if (text.includes('UPDATE public.crm_webhook_deliveries')) {
+      if (text.includes('FROM unnest(')) {
+        const ids = Array.isArray(params[0]) ? params[0] : [];
+        const statuses = Array.isArray(params[1]) ? params[1] : [];
+        const httpStatuses = Array.isArray(params[2]) ? params[2] : [];
+        const lastErrors = Array.isArray(params[3]) ? params[3] : [];
+        const nextRetryAts = Array.isArray(params[4]) ? params[4] : [];
+        const updated = [];
+        for (let i = 0; i < ids.length; i++) {
+          const row = deliveries.get(ids[i]);
+          if (row) {
+            row.status = statuses[i];
+            row.http_status = httpStatuses[i];
+            row.last_error = lastErrors[i];
+            row.next_retry_at = nextRetryAts[i];
+            updated.push(row);
+          }
+        }
+        return { rows: updated, rowCount: updated.length };
+      }
       const row = deliveries.get(params[0]);
       if (row) {
         row.status = params[1];

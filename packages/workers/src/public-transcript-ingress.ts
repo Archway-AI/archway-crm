@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { normalizeEmail } from '@archwayai/crm-contracts';
 import { CrmDomainError } from '@archwayai/crm-db';
 import { extractBusinessDomain } from './enrichment.js';
 import {
@@ -95,8 +96,6 @@ export type TranscriptDealResolution =
 
 const CONFIDENCE_BPS: Record<TranscriptMatchKind, number> = { attendee_email: 9600, company_domain: 8800 };
 
-const normalizeEmail = (email: string): string => email.trim().toLowerCase();
-
 interface DealMatch {
   deal: OpenDealMatchCandidate;
   value: string;
@@ -127,8 +126,8 @@ export function resolveTranscriptTargetDeal(
   const internal = (opts.internalDomains ?? []).map((d) => d.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
   const external = new Map<string, string>();
   for (const participant of normalized.participants) {
-    if (!participant.email) continue;
     const email = normalizeEmail(participant.email);
+    if (!email) continue;
     const domain = extractBusinessDomain(null, email);
     if (domain && !internal.some((d) => domain === d || domain.endsWith(`.${d}`))) external.set(email, domain);
   }
@@ -136,7 +135,9 @@ export function resolveTranscriptTargetDeal(
 
   let matchedBy: TranscriptMatchKind = 'attendee_email';
   let matches = matchDeals(candidates, (deal) =>
-    deal.participant_emails.map(normalizeEmail).find((email) => external.has(email)),
+    deal.participant_emails
+      .map((raw) => normalizeEmail(raw))
+      .find((email): email is string => Boolean(email && external.has(email))),
   );
   if (matches.length === 0) {
     matchedBy = 'company_domain';

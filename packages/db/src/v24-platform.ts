@@ -1848,12 +1848,17 @@ export class CrmV24Repository {
           ctx.orgId,
           teamId,
         ]);
+        const dedupedMembers = new Map<string, string>();
         for (const m of input.members) {
+          dedupedMembers.set(m.user_id, m.member_role || 'member');
+        }
+        if (dedupedMembers.size > 0) {
           await client.query(
             `INSERT INTO public.crm_team_members (org_id, team_id, user_id, member_role)
-             VALUES ($1, $2::uuid, $3, $4)
+             SELECT $1, $2::uuid, u.user_id, u.member_role
+             FROM unnest($3::text[], $4::text[]) AS u(user_id, member_role)
              ON CONFLICT (org_id, team_id, user_id) DO UPDATE SET member_role = EXCLUDED.member_role`,
-            [ctx.orgId, teamId, m.user_id, m.member_role || 'member'],
+            [ctx.orgId, teamId, [...dedupedMembers.keys()], [...dedupedMembers.values()]],
           );
         }
       }

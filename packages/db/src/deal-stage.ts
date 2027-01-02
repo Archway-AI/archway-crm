@@ -73,18 +73,26 @@ interface LoadedStageRow {
   stage_gate_json: StageGateConfig | null;
 }
 
-interface LoadedPipeline {
+export interface LoadedPipelineStage {
+  slug: string;
+  name: string;
+  stageCategory: 'open' | 'won' | 'lost';
+  position: number;
+  probabilityBps: number;
+  stageGate: StageGateConfig | null;
+}
+
+export interface LoadedPipeline {
   slug: string;
   name: string;
   archivedAt: string | null;
-  stages: Array<{
-    slug: string;
-    name: string;
-    stageCategory: 'open' | 'won' | 'lost';
-    position: number;
-    probabilityBps: number;
-    stageGate: StageGateConfig | null;
-  }>;
+  stages: LoadedPipelineStage[];
+}
+
+export interface OrgPipelineCatalog {
+  bySlug: Map<string, LoadedPipeline>;
+  activePipelines: LoadedPipeline[];
+  allPipelines: LoadedPipeline[];
 }
 
 function normalizeStageToken(raw: string): string {
@@ -120,23 +128,7 @@ export function extractExplicitDealProbability(data: Record<string, unknown>): {
   return parseExplicitProbability(data.probability_bps);
 }
 
-/**
- * Canonical deal pipeline & stage resolver shared by REST creates/updates, generic CSV imports,
- * bulk upserts, and incumbent CRM migrations.
- *
- * Guarantees:
- * - Rejects unknown `(pipeline_slug, stage_slug)` combinations at the write boundary whenever the
- *   org has configured pipelines (`422 INVALID_PIPELINE_STAGE`, `409 PIPELINE_ARCHIVED`).
- * - Matches exact stage slug, normalized slug, or case-insensitive configured stage name.
- * - Derives omitted `probability_bps` from the resolved stage's `probability_bps` (never silently
- *   defaulting to 2500 when the stage defines a different probability).
- * - Preserves explicit caller `probability_bps` overrides cleanly.
- * - Derives omitted `status` (`open` / `won` / `lost`) from the resolved stage's `stage_category`.
- */
-export async function resolveCanonicalDealStageTx(
-  client: PoolClient,
-  input: ResolveDealStageInput,
-): Promise<ResolvedDealStage> {
+export async function loadOrgPipelineCatalogTx(client: PoolClient): Promise<OrgPipelineCatalog> {
   const res = await client.query<LoadedStageRow>(
     `SELECT p.slug AS pipeline_slug,
             p.name AS pipeline_name,
@@ -192,6 +184,36 @@ export async function resolveCanonicalDealStageTx(
       });
     }
   }
+
+  return { bySlug, activePipelines, allPipelines };
+}
+
+/**
+ * Canonical deal pipeline & stage resolver shared by REST creates/updates, generic CSV imports,
+ * bulk upserts, and incumbent CRM migrations.
+ *
+ * Guarantees:
+ * - Rejects unknown `(pipeline_slug, stage_slug)` combinations at the write boundary whenever the
+ *   org has configured pipelines (`422 INVALID_PIPELINE_STAGE`, `409 PIPELINE_ARCHIVED`).
+ * - Matches exact stage slug, normalized slug, or case-insensitive configured stage name.
+ * - Derives omitted `probability_bps` from the resolved stage's `probability_bps` (never silently
+ *   defaulting to 2500 when the stage defines a different probability).
+ * - Preserves explicit caller `probability_bps` overrides cleanly.
+ * - Derives omitted `status` (`open` / `won` / `lost`) from the resolved stage's `stage_category`.
+ */
+export async function resolveCanonicalDealStageTx(
+  client: PoolClient,
+  input: ResolveDealStageInput,
+): Promise<ResolvedDealStage> {
+  const catalog = await loadOrgPipelineCatalogTx(client);
+  return resolveCanonicalDealStageFromCatalog(catalog, input);
+}
+
+export function resolveCanonicalDealStageFromCatalog(
+  catalog: OrgPipelineCatalog,
+  input: ResolveDealStageInput,
+): ResolvedDealStage {
+  const { activePipelines, allPipelines } = catalog;
 
   const rawPipeline = typeof input.pipelineSlug === 'string' ? input.pipelineSlug.trim() : '';
   const rawStage = typeof input.stageInput === 'string' ? input.stageInput.trim() : '';
